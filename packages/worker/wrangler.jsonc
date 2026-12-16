@@ -1,0 +1,52 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-brain-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "../dashboard/dist",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/mcp/*",
+      "/hooks/*",
+      "/api/*",
+      "/ws/*",
+      "/health"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROJECT_BRAIN",
+        "class_name": "ProjectBrainDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ProjectBrainDO"]
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "vectorize": [
+    {
+      "binding": "MEMORY_INDEX",
+      "index_name": "agent-brain-memory"
+    }
+  ]
+  // Opsiyonel: Hesabınızda R2 aktifleştirilmişse aşağıdaki bloğu açabilirsiniz.
+  // Açık değilse ProjectBrainDO otomatik olarak sıkıştırılmış (gzip) SQLite fallback kullanır.
+  // "r2_buckets": [
+  //   { "binding": "ARTIFACTS_BUCKET", "bucket_name": "agent-brain-artifacts" }
+  // ]
+}

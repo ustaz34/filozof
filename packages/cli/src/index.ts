@@ -1,0 +1,1145 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline/promises";
+import {
+  type AgentBrainConfig,
+  AgentBrainConfigSchema,
+  DEFAULT_AGENT_BRAIN_RULES_BODY,
+  type HandoffPhase,
+  type HandoffSnapshot,
+  type MemoryMigrationCandidate,
+  classifyChangedFiles,
+  parseMemoryCandidatesFromMarkdown,
+  upsertManagedRuleBlock
+} from "@agent-brain/shared";
+import { BrainClient } from "./client.js";
+import { detectProjectLanes, inferProjectSlug } from "./detect.js";
+import {
+  applyPatchText,
+  captureWorkingDiffPatch,
+  commitAndPushWipBranch,
+  createTaskWorktree,
+  fetchRebaseAndPushMain,
+  getBaseMainSha,
+  getChangedFilesAgainstBase,
+  getCurrentBranch,
+  getOriginMainSha,
+  hasOriginRemote,
+  runGit,
+  runShellCommand,
+  tryRunGit
+} from "./git.js";
+import {
+  getGlobalConfigPath,
+  persistBrainApiKeyToOsEnv,
+  readGlobalProfile,
+  readLocalCredentialsHint,
+  writeGlobalProfile
+} from "./profile.js";
+
+const DEFAULT_WORKER_URL = "https://agent-brain-worker.<your-subdomain>.workers.dev";
+
+function parseArgs(argv: string[]): {
+  command: string;
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+} {
+  const command = argv[0] ?? "help";
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx > 2) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      } else {
+        const key = token.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith("--")) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+
+  return { command, positionals, flags };
+}
+
+function loadProjectConfig(cwd: string = process.cwd()): AgentBrainConfig {
+  const configPath = path.join(cwd, ".agent-brain.json");
+  if (!fs.existsSync(configPath)) {
+    throw new Error(
+      `.agent-brain.json bulunamadı (${configPath}). Önce 'agent-brain init' çalıştırın.`
+    );
+  }
+  const rawText = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
+  const raw = JSON.parse(rawText) as unknown;
+  return AgentBrainConfigSchema.parse(raw);
+}
+
+function createClientFromEnv(
+  config: AgentBrainConfig,
+  flags: Record<string, string | boolean>
+): BrainClient {
+  const globalProfile = readGlobalProfile();
+  const baseUrl =
+    (typeof flags.url === "string" ? flags.url : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    config.workerUrl ??
+    globalProfile?.defaultWorkerUrl ??
+    DEFAULT_WORKER_URL;
+
+  const apiKey =
+    (typeof flags["api-key"] === "string" ? flags["api-key"] : undefined) ??
+    process.env.BRAIN_API_KEY ??
+    "";
+
+  if (!apiKey) {
+    throw new Error(
+      "BRAIN_API_KEY ortam değişkeni (veya --api-key parametresi) tanımlı değil. Önce 'agent-brain setup' çalıştırın."
+    );
+  }
+
+  return new BrainClient({
+    baseUrl,
+    projectId: config.projectId,
+    apiKey
+  });
+}
+
+async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const nonInteractive = Boolean(flags.yes || flags.y);
+  const doDeploy = Boolean(flags.deploy);
+
+  const existingProfile = readGlobalProfile();
+  const localHint = readLocalCredentialsHint(cwd);
+
+  let workerUrl =
+    (typeof flags.url === "string" ? flags.url.trim() : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    existingProfile?.defaultWorkerUrl ??
+    localHint?.workerUrl ??
+    "";
+
+  let apiKey =
+    (typeof flags["api-key"] === "string" ? flags["api-key"].trim() : undefined) ??
+    process.env.BRAIN_API_KEY ??
+    localHint?.brainApiKey ??
+    "";
+
+  if (doDeploy) {
+    console.log("[agent-brain] --deploy akışı başlatılıyor (Vectorize + Secrets + Worker deploy)...");
+    const workerDir = fs.existsSync(path.join(cwd, "packages", "worker", "wrangler.jsonc"))
+      ? path.join(cwd, "packages", "worker")
+      : cwd;
+
+    // 1. Vectorize index & metadata indexes (tolerate already existing)
+    for (const args of [
+      ["wrangler", "vectorize", "create", "agent-brain-memory", "--dimensions=1024", "--metric=cosine"],
+      ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=projectId", "--type=string"],
+      ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=status", "--type=string"]
+    ]) {
+      spawnSync("npx", args, { cwd: workerDir, stdio: "inherit", shell: true });
+    }
+
+    // 2. Generate fresh keys if not supplied
+    if (!apiKey) {
+      apiKey = `abk_${crypto.randomBytes(24).toString("hex")}`;
+    }
+    const dashboardToken = `abd_${crypto.randomBytes(24).toString("hex")}`;
+
+    // 3. Deploy Worker + Dashboard
+    const deployCmd = fs.existsSync(path.join(cwd, "packages", "worker", "wrangler.jsonc"))
+      ? "pnpm run deploy"
+      : "npx wrangler deploy";
+    const deployRes = runShellCommand(deployCmd, cwd);
+    if (!deployRes.ok) {
+      console.error(deployRes.output);
+      throw new Error(`Cloudflare deploy başarısız oldu (exit=${deployRes.exitCode}).`);
+    }
+    console.log(deployRes.output);
+
+    const urlMatch = /https:\/\/[a-zA-Z0-9._-]+\.workers\.dev/.exec(deployRes.output);
+    if (urlMatch && !workerUrl) {
+      workerUrl = urlMatch[0];
+    }
+
+    // 4. Upload secrets via stdin (never CLI args)
+    for (const [secretName, secretVal] of [
+      ["BRAIN_API_KEY", apiKey],
+      ["DASHBOARD_TOKEN", dashboardToken]
+    ] as const) {
+      const secRes = spawnSync("npx", ["wrangler", "secret", "put", secretName], {
+        cwd: workerDir,
+        input: `${secretVal}\n`,
+        encoding: "utf8",
+        shell: true
+      });
+      if (secRes.status !== 0) {
+        throw new Error(`Secret yüklenemedi (${secretName}): ${(secRes.stderr ?? "").trim()}`);
+      }
+      console.log(`[agent-brain] Cloudflare Secret yüklendi: ${secretName}`);
+    }
+  }
+
+  if (!nonInteractive && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const defaultUrlHint = workerUrl || DEFAULT_WORKER_URL;
+      const uAns = await rl.question(`AgentBrain Worker URL [${defaultUrlHint}]: `);
+      workerUrl = (uAns.trim() || workerUrl || DEFAULT_WORKER_URL).replace(/\/+$/, "");
+
+      const keyHint = apiKey ? "(mevcut/önerilen değer korunacak)" : "(zorunlu)";
+      const kAns = await rl.question(`BRAIN_API_KEY ${keyHint}: `);
+      if (kAns.trim()) {
+        apiKey = kAns.trim();
+      }
+    } finally {
+      rl.close();
+    }
+  }
+
+  if (!workerUrl || workerUrl.includes("<your-subdomain>")) {
+    throw new Error(
+      "Geçerli bir Worker URL gerekli. Kullanım: agent-brain setup --url https://agent-brain-worker.<alt-alan-adi>.workers.dev --api-key <key>"
+    );
+  }
+
+  const savedProfile = writeGlobalProfile(workerUrl);
+  console.log(`[agent-brain] Global profil kaydedildi: ${savedProfile.path}`);
+  console.log(`  defaultWorkerUrl: ${savedProfile.profile.defaultWorkerUrl}`);
+
+  if (apiKey) {
+    let shouldPersistEnv = true;
+    if (process.platform !== "win32" && !nonInteractive && process.stdin.isTTY) {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const rcName = (process.env.SHELL ?? "").includes("zsh") ? "~/.zshrc" : "~/.bashrc";
+        const ans = await rl.question(
+          `BRAIN_API_KEY değeri ${rcName} dosyasına kalıcı export olarak yazılsın mı? [E/h]: `
+        );
+        if (["h", "hayir", "hayır", "n", "no"].includes(ans.trim().toLowerCase())) {
+          shouldPersistEnv = false;
+        }
+      } finally {
+        rl.close();
+      }
+    }
+
+    if (shouldPersistEnv) {
+      const persisted = persistBrainApiKeyToOsEnv(apiKey);
+      console.log(`[agent-brain] BRAIN_API_KEY işletim sistemi ortamına kaydedildi: ${persisted.target}`);
+      if (process.platform === "win32") {
+        console.log("[agent-brain] Not: Yeni açılacak terminallerde BRAIN_API_KEY otomatik yüklenecektir.");
+      }
+    }
+  } else {
+    console.log(
+      "[agent-brain] Uyarı: BRAIN_API_KEY girilmedi; ortam değişkeni güncellenmedi."
+    );
+  }
+
+  const allowedDomain = new URL(savedProfile.profile.defaultWorkerUrl).hostname;
+  console.log(`[agent-brain] Hazır! Artık herhangi bir projede sadece 'agent-brain init' çalıştırabilirsiniz.`);
+  console.log(`Claude Code Cloud Allowed Domain: ${allowedDomain}`);
+}
+
+function defaultSessionId(flags: Record<string, string | boolean>): string {
+  if (typeof flags.session === "string" && flags.session.trim()) {
+    return flags.session.trim();
+  }
+  return process.env.AGENT_BRAIN_SESSION_ID ?? `cli_${os.hostname()}_${process.pid}`;
+}
+
+async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const nonInteractive = Boolean(flags.yes || flags.y);
+  const skipMigrate = Boolean(flags["skip-migrate"]);
+  const globalProfile = readGlobalProfile();
+
+  let projectId =
+    typeof flags.project === "string" && flags.project.trim()
+      ? flags.project.trim()
+      : inferProjectSlug(cwd);
+  let defaultBranch = typeof flags.branch === "string" ? flags.branch : "main";
+  let workerUrl =
+    (typeof flags.url === "string" ? flags.url.trim() : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    globalProfile?.defaultWorkerUrl ??
+    DEFAULT_WORKER_URL;
+  workerUrl = workerUrl.replace(/\/+$/, "");
+
+  if (!nonInteractive && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const pAns = await rl.question(`Proje kimliği (projectId) [${projectId}]: `);
+      if (pAns.trim()) projectId = pAns.trim();
+
+      const bAns = await rl.question(`Varsayılan dal (defaultBranch) [${defaultBranch}]: `);
+      if (bAns.trim()) defaultBranch = bAns.trim();
+
+      const uAns = await rl.question(`AgentBrain Worker URL [${workerUrl}]: `);
+      if (uAns.trim()) workerUrl = uAns.trim().replace(/\/+$/, "");
+    } finally {
+      rl.close();
+    }
+  }
+
+  const detectedLanes = detectProjectLanes(cwd);
+
+  const config: AgentBrainConfig = AgentBrainConfigSchema.parse({
+    projectId,
+    defaultBranch,
+    workerUrl,
+    lanes: detectedLanes,
+    hotAppendOnlyFiles: ["**/routes.ts", "**/i18n/*.json"],
+    leaseTtlSeconds: 900,
+    landingTokenTtlSeconds: 60,
+    memoryPolicy: {
+      managedRuleFiles: ["CLAUDE.md"],
+      nudgeOnLocalMemoryWrite: true,
+      autoInjectSessionRule: true
+    }
+  });
+
+  const agentBrainPath = path.join(cwd, ".agent-brain.json");
+  fs.writeFileSync(agentBrainPath, JSON.stringify(config, null, 2) + "\n", "utf8");
+
+  const mcpJson = {
+    mcpServers: {
+      "agent-brain": {
+        type: "http",
+        url: `${workerUrl}/mcp/${projectId}`,
+        headers: {
+          Authorization: "Bearer ${BRAIN_API_KEY}"
+        }
+      }
+    }
+  };
+  fs.writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify(mcpJson, null, 2) + "\n", "utf8");
+
+  const claudeDir = path.join(cwd, ".claude");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const claudeSettings = {
+    allowedHttpHookUrls: [`${workerUrl}/hooks/*`],
+    httpHookAllowedEnvVars: ["BRAIN_API_KEY"],
+    hooks: {
+      SessionStart: [
+        {
+          hooks: [
+            {
+              type: "http",
+              url: `${workerUrl}/hooks/${projectId}/session-start`,
+              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
+              allowedEnvVars: ["BRAIN_API_KEY"]
+            }
+          ]
+        }
+      ],
+      PreToolUse: [
+        {
+          matcher: "Edit|MultiEdit|Write",
+          hooks: [
+            {
+              type: "http",
+              url: `${workerUrl}/hooks/${projectId}/pre-edit`,
+              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
+              allowedEnvVars: ["BRAIN_API_KEY"]
+            }
+          ]
+        }
+      ],
+      PostToolUse: [
+        {
+          matcher: "Edit|MultiEdit|Write|Bash|NotebookEdit",
+          hooks: [
+            {
+              type: "http",
+              url: `${workerUrl}/hooks/${projectId}/post-tool`,
+              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
+              allowedEnvVars: ["BRAIN_API_KEY"]
+            }
+          ]
+        }
+      ],
+      Stop: [
+        {
+          hooks: [
+            {
+              type: "http",
+              url: `${workerUrl}/hooks/${projectId}/stop`,
+              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
+              allowedEnvVars: ["BRAIN_API_KEY"]
+            }
+          ]
+        }
+      ]
+    }
+  };
+  fs.writeFileSync(
+    path.join(claudeDir, "settings.json"),
+    JSON.stringify(claudeSettings, null, 2) + "\n",
+    "utf8"
+  );
+
+  // Idempotently create/update managed rule files (e.g. CLAUDE.md) without touching user content
+  const updatedRuleFiles: string[] = [];
+  for (const relRuleFile of config.memoryPolicy.managedRuleFiles) {
+    const targetPath = path.resolve(cwd, relRuleFile);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const existing = fs.existsSync(targetPath)
+      ? fs.readFileSync(targetPath, "utf8").replace(/^\uFEFF/, "")
+      : "";
+    const nextContent = upsertManagedRuleBlock(existing, DEFAULT_AGENT_BRAIN_RULES_BODY);
+    fs.writeFileSync(targetPath, nextContent, "utf8");
+    updatedRuleFiles.push(targetPath);
+  }
+
+  console.log("[agent-brain] Dosyalar oluşturuldu / güncellendi:");
+  console.log(`  - ${agentBrainPath} (${detectedLanes.map((l) => `${l.id}:${l.mode}`).join(", ")})`);
+  console.log(`  - ${path.join(cwd, ".mcp.json")}`);
+  console.log(`  - ${path.join(claudeDir, "settings.json")}`);
+  for (const rf of updatedRuleFiles) {
+    console.log(`  - ${rf} (yönetilen AgentBrain kural bloğu)`);
+  }
+
+  const apiKey =
+    (typeof flags["api-key"] === "string" ? flags["api-key"] : undefined) ??
+    process.env.BRAIN_API_KEY;
+  if (apiKey && !workerUrl.includes("<your-subdomain>")) {
+    const client = new BrainClient({ baseUrl: workerUrl, projectId, apiKey });
+    await client.syncConfig(config);
+    console.log(`[agent-brain] Yapılandırma Worker'a senkronize edildi (${workerUrl}).`);
+  } else {
+    console.log(
+      "[agent-brain] İpucu: 'agent-brain setup' veya BRAIN_API_KEY sonrası 'agent-brain config-sync' ile şerit kurallarını Durable Object'e gönderebilirsiniz."
+    );
+  }
+
+  // Offer local Claude memory migration if local memory files exist
+  if (!skipMigrate) {
+    const localMemFiles = discoverLocalMemoryFiles(cwd);
+    if (localMemFiles.length > 0) {
+      if (nonInteractive && apiKey && !workerUrl.includes("<your-subdomain>")) {
+        console.log(
+          `[agent-brain] ${localMemFiles.length} yerel hafıza dosyası bulundu; otomatik taşınıyor (--yes)...`
+        );
+        await cmdMigrateMemory({ ...flags, yes: true });
+      } else if (!nonInteractive && process.stdin.isTTY) {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          const ans = await rl.question(
+            `Bu projeye ait ${localMemFiles.length} yerel hafıza dosyası bulundu. Ortak hafızaya şimdi taşınsın mı? [e/H]: `
+          );
+          if (["e", "evet", "y", "yes"].includes(ans.trim().toLowerCase())) {
+            await cmdMigrateMemory(flags);
+          }
+        } finally {
+          rl.close();
+        }
+      } else {
+        console.log(
+          `[agent-brain] İpucu: ${localMemFiles.length} yerel hafıza dosyası bulundu; 'agent-brain migrate-memory --dry-run' ile önizleyebilirsiniz.`
+        );
+      }
+    }
+  }
+
+  // Print one-line Claude Code Cloud Allowed Domain summary
+  try {
+    const allowedDomain = new URL(workerUrl).hostname;
+    console.log(`Claude Code Cloud Allowed Domain: ${allowedDomain}`);
+  } catch {
+    console.log(`Claude Code Cloud Allowed Domain: ${workerUrl}`);
+  }
+}
+
+async function cmdWorktree(
+  positionals: string[],
+  flags: Record<string, string | boolean>
+): Promise<void> {
+  const taskId = positionals[0];
+  if (!taskId) {
+    throw new Error("Kullanım: agent-brain worktree <task-id> [--base main]");
+  }
+  let baseBranch = typeof flags.base === "string" ? flags.base : "main";
+  try {
+    const cfg = loadProjectConfig();
+    if (typeof flags.base !== "string") baseBranch = cfg.defaultBranch;
+  } catch {
+    // Allow running worktree even before init
+  }
+
+  const { worktreePath, branchName } = createTaskWorktree(taskId, baseBranch);
+  console.log(`[agent-brain] İzole worktree hazır:`);
+  console.log(`  Dal      : ${branchName}`);
+  console.log(`  Dizin    : ${worktreePath}`);
+}
+
+async function cmdStatus(flags: Record<string, string | boolean>): Promise<void> {
+  const config = loadProjectConfig();
+  const client = createClientFromEnv(config, flags);
+  const scope = typeof flags.scope === "string" ? flags.scope : undefined;
+  const radar = await client.getRadar(scope);
+
+  console.log(`\n=== AGENTBRAIN RADAR [${radar.project_id}] ===`);
+  console.log(`Main SHA : ${radar.latest_main_sha ?? "(henüz kayıt yok)"}`);
+
+  console.log(`\n[AKTİF OTURUMLAR: ${radar.active_sessions.length}]`);
+  for (const s of radar.active_sessions) {
+    console.log(
+      `  - ${s.session_id} (${s.environment}/${s.machine_label ?? "?"}) branch=${s.branch ?? "-"} task=${s.task_id ?? "-"}`
+    );
+  }
+
+  console.log(`\n[SEMBOL RADARI: ${radar.active_claims.length}]`);
+  for (const c of radar.active_claims) {
+    console.log(
+      `  - [${c.severity.toUpperCase()}] ${c.file_path}#${c.symbol_name} by ${c.session_id} -> ${c.intent}`
+    );
+  }
+
+  console.log(`\n[İNİŞ KUYRUĞU: ${radar.landing_queue.length}]`);
+  for (const q of radar.landing_queue) {
+    console.log(
+      `  - ${q.id} lane=${q.lane_id} status=${q.status} session=${q.session_id} base=${q.base_sha.slice(0, 8)}`
+    );
+  }
+
+  console.log(`\n[SON OLAYLAR: ${radar.recent_events.length}]`);
+  for (const e of radar.recent_events.slice(0, 8)) {
+    console.log(`  - [${e.event_type}] (${e.from_session} -> ${e.target_scope}) ${e.summary}`);
+  }
+  console.log("");
+}
+
+async function cmdHandoff(
+  positionals: string[],
+  flags: Record<string, string | boolean>
+): Promise<void> {
+  const taskId = positionals[0];
+  if (!taskId) {
+    throw new Error(
+      "Kullanım: agent-brain handoff <task-id> [--goal <hedef>] [--next <adım>] [--profile <dir>]"
+    );
+  }
+
+  const config = loadProjectConfig();
+  const client = createClientFromEnv(config, flags);
+  const cwd = process.cwd();
+  const baseSha = getBaseMainSha(config.defaultBranch, cwd);
+  const changedFiles = getChangedFilesAgainstBase(config.defaultBranch, cwd);
+  const classification = classifyChangedFiles(config, changedFiles);
+  const patchText = captureWorkingDiffPatch(baseSha, cwd);
+
+  let wipBranch = getCurrentBranch(cwd);
+  if (!flags["no-commit"]) {
+    const wip = commitAndPushWipBranch(taskId, cwd, !flags["no-push"]);
+    wipBranch = wip.branchName;
+    console.log(
+      `[agent-brain] WIP dalı: ${wip.branchName} (commit=${wip.committed}, push=${wip.pushed})`
+    );
+  }
+
+  const phase = (
+    typeof flags.phase === "string" ? flags.phase : "implementation"
+  ) as HandoffPhase;
+  const originalGoal =
+    typeof flags.goal === "string" ? flags.goal : `Görev ${taskId} üzerinde devam eden çalışma`;
+  const nextAction =
+    typeof flags.next === "string"
+      ? flags.next
+      : "Kaydedilen diff ve test çıktısını inceleyip kalan adımları tamamla.";
+  const deadEnds =
+    typeof flags["dead-end"] === "string" ? [flags["dead-end"]] : [];
+
+  const snapshot: HandoffSnapshot = {
+    task_id: taskId,
+    original_goal: originalGoal,
+    current_cursor: {
+      phase,
+      active_file: changedFiles[0],
+      next_immediate_action: nextAction
+    },
+    dead_ends_do_not_repeat: deadEnds,
+    files_touched_and_learned: changedFiles.map((f) => ({
+      path: f,
+      note: `Şerit: ${classification.primaryLane.id}`
+    })),
+    workspace_ref: {
+      wip_branch: wipBranch,
+      base_main_sha: baseSha
+    },
+    updated_at: Date.now()
+  };
+
+  const saved = await client.saveHandoff({
+    task_id: taskId,
+    session_id: defaultSessionId(flags),
+    lane_id: classification.primaryLane.id,
+    status: "paused",
+    snapshot,
+    patch_text: patchText.length > 0 ? patchText : undefined
+  });
+
+  console.log(`[agent-brain] Handoff kaydedildi: task=${saved.task.task_id}`);
+  if (saved.patch_ref) {
+    console.log(`[agent-brain] Patch deposu: ${saved.patch_ref}`);
+  }
+
+  if (typeof flags.profile === "string" && flags.profile.trim()) {
+    const profileDir = path.resolve(flags.profile.trim());
+    const prompt = `AgentBrain MCP üzerinden resume_task(task_id="${taskId}") aracını çağır ve tam kaldığımız yerden devam et.`;
+    console.log(`[agent-brain] Hedef profil başlatılıyor (CLAUDE_CONFIG_DIR=${profileDir})...`);
+    const spawned = spawnSync("claude", [prompt], {
+      cwd,
+      stdio: "inherit",
+      env: { ...process.env, CLAUDE_CONFIG_DIR: profileDir }
+    });
+    if (spawned.error) {
+      console.log(
+        `[agent-brain] 'claude' komutu otomatik başlatılamadı (${spawned.error.message}). Yeni oturumda şu komutu çalıştırın:\n  CLAUDE_CONFIG_DIR="${profileDir}" claude "${prompt}"`
+      );
+    }
+  }
+}
+
+async function cmdResume(
+  positionals: string[],
+  flags: Record<string, string | boolean>
+): Promise<void> {
+  const taskId = positionals[0];
+  if (!taskId) {
+    throw new Error("Kullanım: agent-brain resume <task-id> [--apply-patch]");
+  }
+  const config = loadProjectConfig();
+  const client = createClientFromEnv(config, flags);
+  const cwd = process.cwd();
+
+  const bundle = await client.resumeTask({
+    task_id: taskId,
+    new_session_id: defaultSessionId(flags),
+    environment: "local",
+    machine_label: os.hostname()
+  });
+
+  if (flags["apply-patch"] && bundle.inline_patch) {
+    applyPatchText(bundle.inline_patch, cwd);
+    console.log("[agent-brain] Kayıtlı patch yerel çalışma dizinine uygulandı.");
+  }
+
+  console.log(JSON.stringify(bundle, null, 2));
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
+  const config = loadProjectConfig();
+  const client = createClientFromEnv(config, flags);
+  const cwd = process.cwd();
+  const sessionId = defaultSessionId(flags);
+  const taskId = typeof flags.task === "string" ? flags.task : undefined;
+  const dryRun = Boolean(flags["dry-run"]);
+
+  // Sync latest local `.agent-brain.json` rules so DO evaluates exact lanes
+  await client.syncConfig(config);
+
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const baseSha = getBaseMainSha(config.defaultBranch, cwd);
+    const changedFiles = getChangedFilesAgainstBase(config.defaultBranch, cwd);
+    if (changedFiles.length === 0) {
+      console.log("[agent-brain] Değişen dosya yok, iniş atlandı.");
+      return;
+    }
+
+    const classification = classifyChangedFiles(config, changedFiles);
+    console.log(
+      `[agent-brain] Deneme ${attempt}/${maxAttempts} | Şerit: ${classification.primaryLane.id} (kilit: ${classification.effectiveLockKey}) | ${changedFiles.length} dosya`
+    );
+
+    // 1. Run lane test command(s) in parallel without holding the Landing Token
+    for (const cmd of classification.testCommands) {
+      console.log(`[agent-brain] Şerit testi çalıştırılıyor: ${cmd}`);
+      const res = runShellCommand(cmd, cwd);
+      if (!res.ok) {
+        console.error(res.output);
+        throw new Error(`Şerit testi başarısız oldu (exit=${res.exitCode}): ${cmd}`);
+      }
+      console.log(`[agent-brain] Şerit testi geçti: ${cmd}`);
+    }
+
+    if (dryRun) {
+      console.log("[agent-brain] --dry-run aktif; Landing Token ve push adımı atlandı.");
+      return;
+    }
+
+    // 2. Acquire atomic Landing Token (pass origin_main_sha to detect external pushes)
+    const originMainSha = getOriginMainSha(config.defaultBranch, cwd, true) ?? undefined;
+    let ticket = await client.acquireLandingToken({
+      session_id: sessionId,
+      task_id: taskId,
+      lane_id: classification.primaryLane.id,
+      base_sha: baseSha,
+      origin_main_sha: originMainSha,
+      changed_files: changedFiles
+    });
+
+    // Wait in queue if another lane is currently in its 3s push window
+    let waitCycles = 0;
+    while (ticket.status === "waiting" && waitCycles < 30) {
+      console.log(`[agent-brain] İniş kuyruğunda bekleniyor (${ticket.queue_id})...`);
+      await sleep(1500);
+      const polled = await client.getLandingEntry(ticket.queue_id);
+      ticket = {
+        ...ticket,
+        status: polled.entry.status,
+        token_expires_at: polled.entry.token_expires_at,
+        reverify_required: polled.entry.status === "reverify_required"
+      };
+      waitCycles++;
+    }
+
+    if (ticket.status === "waiting_dependency") {
+      const missingText = (ticket.missing ?? [])
+        .map((m) => `${m.kind}:${m.id} (${m.current_status})`)
+        .join(", ");
+      throw new Error(
+        `Bağımlılık kapısı nedeniyle iniş durduruldu (status=waiting_dependency). Henüz main'e inmemiş bağımlılıklar: ${missingText || ticket.reason || "bilinmiyor"}`
+      );
+    }
+
+    if (ticket.reverify_required || ticket.status === "reverify_required") {
+      console.warn(
+        `[agent-brain] Yeniden doğrulama gerekiyor: ${ticket.reason ?? "main güncellendi"}. Güncel main üzerine rebase yapılıp test tekrarlanıyor...`
+      );
+      if (hasOriginRemote(cwd)) {
+        runGit(["fetch", "origin", config.defaultBranch], cwd);
+        runGit(["rebase", `origin/${config.defaultBranch}`], cwd);
+      }
+      continue;
+    }
+
+    if (ticket.status !== "token_granted") {
+      throw new Error(`Landing Token alınamadı (status=${ticket.status}): ${ticket.reason ?? ""}`);
+    }
+
+    // 3. Atomic rebase + direct push to main while holding Landing Token (always release in finally)
+    let landed = false;
+    try {
+      const { landedSha } = fetchRebaseAndPushMain(config.defaultBranch, cwd);
+      await client.completeLanding({
+        queue_id: ticket.queue_id,
+        landed_sha: landedSha,
+        status: "landed"
+      });
+      landed = true;
+      console.log(
+        `[agent-brain] BAŞARILI! '${classification.primaryLane.id}' şeridi '${config.defaultBranch}' dalına indi (${landedSha.slice(0, 8)}).`
+      );
+      return;
+    } finally {
+      if (!landed) {
+        await client
+          .completeLanding({
+            queue_id: ticket.queue_id,
+            status: "aborted"
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  throw new Error(`İniş ${maxAttempts} deneme sonunda tamamlanamadı.`);
+}
+
+async function cmdConfigSync(flags: Record<string, string | boolean>): Promise<void> {
+  const config = loadProjectConfig();
+  const client = createClientFromEnv(config, flags);
+  await client.syncConfig(config);
+  console.log(`[agent-brain] '${config.projectId}' yapılandırması Durable Object'e senkronize edildi.`);
+}
+
+function discoverLocalMemoryFiles(cwd: string, explicitFrom?: string): string[] {
+  const collectMd = (target: string): string[] => {
+    if (!fs.existsSync(target)) return [];
+    const stat = fs.statSync(target);
+    if (stat.isFile()) {
+      return target.toLowerCase().endsWith(".md") ? [target] : [];
+    }
+    if (stat.isDirectory()) {
+      return fs
+        .readdirSync(target)
+        .filter((f) => f.toLowerCase().endsWith(".md"))
+        .map((f) => path.join(target, f))
+        .filter((p) => fs.statSync(p).isFile());
+    }
+    return [];
+  };
+
+  if (explicitFrom) {
+    const resolved = path.resolve(cwd, explicitFrom);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Belirtilen kaynak bulunamadı: ${resolved}`);
+    }
+    return collectMd(resolved);
+  }
+
+  const found = new Set<string>();
+  const encodedCwd = path.resolve(cwd).replace(/[:\\/\s]+/g, "-").replace(/^-+/, "");
+  const claudeProjectsDir = path.join(os.homedir(), ".claude", "projects");
+
+  if (fs.existsSync(claudeProjectsDir)) {
+    for (const entry of fs.readdirSync(claudeProjectsDir)) {
+      const normEntry = entry.replace(/^-+/, "").toLowerCase();
+      if (normEntry === encodedCwd.toLowerCase()) {
+        const memDir = path.join(claudeProjectsDir, entry, "memory");
+        for (const f of collectMd(memDir)) found.add(f);
+      }
+    }
+  }
+
+  for (const localCandidate of [
+    path.join(cwd, ".claude", "memory"),
+    path.join(cwd, "MEMORY.md")
+  ]) {
+    for (const f of collectMd(localCandidate)) found.add(f);
+  }
+
+  return Array.from(found);
+}
+
+async function cmdMigrateMemory(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const dryRun = Boolean(flags["dry-run"]);
+  const autoYes = Boolean(flags.yes || flags.y);
+  const fromPath = typeof flags.from === "string" ? flags.from : undefined;
+
+  const files = discoverLocalMemoryFiles(cwd, fromPath);
+  if (files.length === 0) {
+    console.log(
+      "[agent-brain] Taşınacak yerel Markdown hafıza dosyası bulunamadı. Özel bir yol için --from <yol> kullanabilirsiniz."
+    );
+    return;
+  }
+
+  const allCandidates: MemoryMigrationCandidate[] = [];
+  for (const file of files) {
+    const content = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    const label = path.basename(file);
+    allCandidates.push(...parseMemoryCandidatesFromMarkdown(content, label));
+  }
+
+  const accepted = allCandidates.filter((c) => c.rejectedReason === null);
+  const rejected = allCandidates.filter((c) => c.rejectedReason !== null);
+
+  console.log(`\n=== AGENTBRAIN MEMORY MIGRATION ÖNİZLEME (${files.length} dosya) ===`);
+  console.log(`  Toplam aday : ${allCandidates.length}`);
+  console.log(`  Temiz aday  : ${accepted.length}`);
+  console.log(`  Reddedilen  : ${rejected.length} (secret/token/yerel yol koruması)\n`);
+
+  if (rejected.length > 0) {
+    console.log("[REDDEDİLEN ADAYLAR — YÜKLENMEYECEK]");
+    for (const r of rejected) {
+      console.log(`  - [RED: ${r.rejectedReason}] (${r.source}) ${r.content.slice(0, 70)}...`);
+    }
+    console.log("");
+  }
+
+  if (accepted.length === 0) {
+    console.log("[agent-brain] Yüklenecek temiz hafıza adayı kalmadı.");
+    return;
+  }
+
+  console.log("[YÜKLENECEK ADAYLAR]");
+  for (const [idx, item] of accepted.entries()) {
+    console.log(`  ${idx + 1}. [${item.category}] (${item.source}) ${item.content}`);
+  }
+  console.log("");
+
+  if (dryRun) {
+    console.log("[agent-brain] --dry-run aktif; sunucuya hiçbir kayıt gönderilmedi.");
+    return;
+  }
+
+  if (!autoYes && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const ans = await rl.question(
+        `${accepted.length} kayıt '${config.projectId}' ortak hafızasına yüklensin mi? [e/H]: `
+      );
+      if (!["e", "evet", "y", "yes"].includes(ans.trim().toLowerCase())) {
+        console.log("[agent-brain] İşlem iptal edildi.");
+        return;
+      }
+    } finally {
+      rl.close();
+    }
+  }
+
+  const client = createClientFromEnv(config, flags);
+  const snap = await client.getSnapshot();
+  const existingActiveSet = new Set(
+    (snap.memories ?? [])
+      .filter((m) => m.status === "active")
+      .map((m) => m.content.trim())
+  );
+
+  let uploaded = 0;
+  let skippedDuplicates = 0;
+
+  for (const item of accepted) {
+    const normalized = item.content.trim();
+    if (existingActiveSet.has(normalized)) {
+      skippedDuplicates++;
+      continue;
+    }
+    await client.saveMemory({
+      category: item.category,
+      scope: item.scope,
+      content: normalized,
+      created_by: "migrate-memory"
+    });
+    existingActiveSet.add(normalized);
+    uploaded++;
+  }
+
+  console.log(
+    `[agent-brain] Tamamlandı: ${uploaded} yeni kayıt yüklendi, ${skippedDuplicates} mükerrer kayıt atlandı, ${rejected.length} hassas aday reddedildi.`
+  );
+}
+
+async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const GREEN = "\x1b[32m";
+  const RED = "\x1b[31m";
+  const YELLOW = "\x1b[33m";
+  const RESET = "\x1b[0m";
+
+  let failures = 0;
+  const pass = (label: string, detail: string) =>
+    console.log(`${GREEN}[PASS]${RESET} ${label}: ${detail}`);
+  const fail = (label: string, detail: string) => {
+    failures++;
+    console.log(`${RED}[FAIL]${RESET} ${label}: ${detail}`);
+  };
+  const warn = (label: string, detail: string) =>
+    console.log(`${YELLOW}[WARN]${RESET} ${label}: ${detail}`);
+
+  console.log("\n=== AGENTBRAIN DOCTOR ===");
+
+  // 1. BRAIN_API_KEY env var
+  const apiKey =
+    (typeof flags["api-key"] === "string" ? flags["api-key"] : undefined) ??
+    process.env.BRAIN_API_KEY ??
+    "";
+  if (apiKey) {
+    pass("BRAIN_API_KEY", `tanımlı (uzunluk: ${apiKey.length} karakter)`);
+  } else {
+    fail("BRAIN_API_KEY", "tanımlı değil ('agent-brain setup' çalıştırın)");
+  }
+
+  // 2. Global profile (~/.agent-brain/config.json)
+  const globalProfile = readGlobalProfile();
+  if (globalProfile?.defaultWorkerUrl) {
+    pass("Global Config", `${getGlobalConfigPath()} -> ${globalProfile.defaultWorkerUrl}`);
+  } else {
+    warn("Global Config", `${getGlobalConfigPath()} bulunamadı ('agent-brain setup' önerilir)`);
+  }
+
+  // 3. Project .agent-brain.json
+  let projectConfig: AgentBrainConfig | null = null;
+  try {
+    projectConfig = loadProjectConfig(cwd);
+    pass(
+      ".agent-brain.json",
+      `projectId=${projectConfig.projectId}, şeritler=[${projectConfig.lanes.map((l) => l.id).join(", ")}]`
+    );
+  } catch (err) {
+    warn(".agent-brain.json", err instanceof Error ? err.message : String(err));
+  }
+
+  const effectiveUrl =
+    (typeof flags.url === "string" ? flags.url : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    projectConfig?.workerUrl ??
+    globalProfile?.defaultWorkerUrl ??
+    "";
+
+  // 4. Live /health check
+  if (!effectiveUrl || effectiveUrl.includes("<your-subdomain>")) {
+    fail("Canlı /health", "geçerli Worker URL bulunamadı");
+  } else {
+    try {
+      const healthRes = await fetch(`${effectiveUrl.replace(/\/+$/, "")}/health`);
+      if (healthRes.ok) {
+        const body = (await healthRes.json()) as { ok?: boolean; version?: string };
+        if (body.ok) {
+          pass("Canlı /health", `${effectiveUrl}/health -> 200 OK (v${body.version ?? "?"})`);
+        } else {
+          fail("Canlı /health", "yanıt ok=false döndü");
+        }
+      } else {
+        fail("Canlı /health", `HTTP ${healthRes.status}`);
+      }
+    } catch (err) {
+      fail("Canlı /health", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 5. Live Auth check (/api/:projectId/radar)
+  if (effectiveUrl && !effectiveUrl.includes("<your-subdomain>") && apiKey) {
+    const pid = projectConfig?.projectId ?? "doctor-check";
+    try {
+      const client = new BrainClient({ baseUrl: effectiveUrl, projectId: pid, apiKey });
+      const radar = await client.getRadar();
+      pass("Canlı Auth (/radar)", `200 OK (aktif oturum: ${radar.active_sessions.length})`);
+    } catch (err) {
+      fail("Canlı Auth (/radar)", err instanceof Error ? err.message : String(err));
+    }
+  } else {
+    fail("Canlı Auth (/radar)", "Worker URL veya BRAIN_API_KEY eksik olduğu için doğrulanamadı");
+  }
+
+  // 6. .claude/settings.json allowedHttpHookUrls match
+  const claudeSettingsPath = path.join(cwd, ".claude", "settings.json");
+  if (fs.existsSync(claudeSettingsPath)) {
+    try {
+      const raw = fs.readFileSync(claudeSettingsPath, "utf8").replace(/^\uFEFF/, "");
+      const parsed = JSON.parse(raw) as {
+        allowedHttpHookUrls?: string[];
+        httpHookAllowedEnvVars?: string[];
+      };
+      const expectedHookPrefix = effectiveUrl
+        ? `${effectiveUrl.replace(/\/+$/, "")}/hooks/*`
+        : "";
+      const hasUrlMatch =
+        expectedHookPrefix.length > 0 &&
+        Array.isArray(parsed.allowedHttpHookUrls) &&
+        parsed.allowedHttpHookUrls.some(
+          (u) => u === expectedHookPrefix || u.startsWith(effectiveUrl.replace(/\/+$/, ""))
+        );
+      const hasEnvAllow =
+        Array.isArray(parsed.httpHookAllowedEnvVars) &&
+        parsed.httpHookAllowedEnvVars.includes("BRAIN_API_KEY");
+
+      if (hasUrlMatch && hasEnvAllow) {
+        pass(".claude/settings.json", `allowedHttpHookUrls ve httpHookAllowedEnvVars uyumlu`);
+      } else {
+        fail(
+          ".claude/settings.json",
+          `allowedHttpHookUrls=${JSON.stringify(parsed.allowedHttpHookUrls ?? [])}, httpHookAllowedEnvVars=${JSON.stringify(parsed.httpHookAllowedEnvVars ?? [])}`
+        );
+      }
+    } catch (err) {
+      fail(".claude/settings.json", `JSON okunamadı: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else {
+    warn(".claude/settings.json", "bulunamadı ('agent-brain init' ile oluşturulabilir)");
+  }
+
+  // 7. Git status check
+  const gitTop = tryRunGit(["rev-parse", "--show-toplevel"], cwd);
+  if (!gitTop) {
+    warn("Git Durumu", "bu dizin bir Git deposu değil");
+  } else {
+    const branch = getCurrentBranch(cwd);
+    const hasOrigin = hasOriginRemote(cwd);
+    const dirtyLines = (tryRunGit(["status", "--porcelain"], cwd) ?? "")
+      .split(/\r?\n/)
+      .filter(Boolean).length;
+    pass(
+      "Git Durumu",
+      `dal=${branch}, origin=${hasOrigin ? "var" : "yok"}, bekleyen değişiklik=${dirtyLines}`
+    );
+  }
+
+  console.log("");
+  if (failures > 0) {
+    console.log(`${RED}[agent-brain doctor] ${failures} kritik kontrol başarısız.${RESET}`);
+    process.exitCode = 1;
+  } else {
+    console.log(`${GREEN}[agent-brain doctor] Tüm kritik kontroller geçti!${RESET}`);
+  }
+}
+
+function printHelp(): void {
+  console.log(`AgentBrain CLI — Çoklu-Ajan Merkezi Beyin ve PR'sız Paralel İniş Aracı
+
+Kullanım:
+  agent-brain setup [--url <worker-url>] [--api-key <key>] [--deploy] [--yes]
+  agent-brain init [--project <id>] [--url <worker-url>] [--skip-migrate] [--yes]
+  agent-brain doctor [--url <worker-url>]
+  agent-brain worktree <task-id> [--base <branch>]
+  agent-brain status [--scope <path>]
+  agent-brain handoff <task-id> [--goal <metin>] [--next <adım>] [--profile <dir>]
+  agent-brain resume <task-id> [--apply-patch]
+  agent-brain land [--session <id>] [--task <id>] [--dry-run]
+  agent-brain migrate-memory [--from <path>] [--dry-run] [--yes]
+  agent-brain config-sync
+
+Ortam Değişkenleri:
+  BRAIN_API_KEY          Worker Bearer API anahtarı (zorunlu)
+  AGENT_BRAIN_URL        Worker URL (.agent-brain.json içindeki workerUrl değerini ezer)
+  AGENT_BRAIN_SESSION_ID Oturum kimliği
+`);
+}
+
+async function main(): Promise<void> {
+  const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+  switch (command) {
+    case "setup":
+      await cmdSetup(flags);
+      break;
+    case "init":
+      await cmdInit(flags);
+      break;
+    case "doctor":
+      await cmdDoctor(flags);
+      break;
+    case "worktree":
+      await cmdWorktree(positionals, flags);
+      break;
+    case "status":
+      await cmdStatus(flags);
+      break;
+    case "handoff":
+      await cmdHandoff(positionals, flags);
+      break;
+    case "resume":
+      await cmdResume(positionals, flags);
+      break;
+    case "land":
+      await cmdLand(flags);
+      break;
+    case "migrate-memory":
+      await cmdMigrateMemory(flags);
+      break;
+    case "config-sync":
+      await cmdConfigSync(flags);
+      break;
+    default:
+      printHelp();
+      break;
+  }
+}
+
+main().catch((err) => {
+  console.error(`[agent-brain] HATA: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});

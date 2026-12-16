@@ -1,0 +1,128 @@
+import type {
+  AcquireLandingResult,
+  AgentBrainConfig,
+  DashboardSnapshot,
+  HandoffSnapshot,
+  LandingQueueEntry,
+  MemoryCategory,
+  MemoryItem,
+  RadarSummary,
+  ResumeTaskBundle,
+  SessionEnvironment,
+  TaskRecord
+} from "@agent-brain/shared";
+
+export interface BrainClientOptions {
+  baseUrl: string;
+  projectId: string;
+  apiKey: string;
+}
+
+export class BrainClient {
+  private readonly baseUrl: string;
+  private readonly projectId: string;
+  private readonly apiKey: string;
+
+  constructor(options: BrainClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.projectId = options.projectId;
+    this.apiKey = options.apiKey;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const url = `${this.baseUrl}/api/${encodeURIComponent(this.projectId)}/${path.replace(/^\/+/, "")}`;
+    const res = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {})
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+
+    const text = await res.text();
+    let parsed: unknown;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { raw: text };
+    }
+
+    if (!res.ok) {
+      const errMsg =
+        typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `HTTP ${res.status}: ${text.slice(0, 300)}`;
+      throw new Error(`AgentBrain API hatası (${method} ${path}): ${errMsg}`);
+    }
+
+    return parsed as T;
+  }
+
+  syncConfig(config: AgentBrainConfig): Promise<{ ok: true; config: AgentBrainConfig }> {
+    return this.request("PUT", "config", config);
+  }
+
+  getRadar(scope?: string): Promise<RadarSummary> {
+    const q = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+    return this.request("GET", `radar${q}`);
+  }
+
+  getSnapshot(): Promise<DashboardSnapshot> {
+    return this.request("GET", "snapshot");
+  }
+
+  saveMemory(input: {
+    category: MemoryCategory;
+    scope?: string;
+    content: string;
+    supersedes_id?: string;
+    created_by?: string;
+  }): Promise<{ item: MemoryItem; vector_indexed: boolean }> {
+    return this.request("POST", "memory", input);
+  }
+
+  saveHandoff(input: {
+    task_id: string;
+    session_id?: string;
+    title?: string;
+    lane_id?: string;
+    status?: "queued" | "in_progress" | "paused" | "landed";
+    snapshot: HandoffSnapshot;
+    patch_text?: string;
+  }): Promise<{ task: TaskRecord; patch_ref: string | null }> {
+    return this.request("POST", "handoff", input);
+  }
+
+  resumeTask(input: {
+    task_id: string;
+    new_session_id?: string;
+    environment?: SessionEnvironment;
+    machine_label?: string;
+  }): Promise<ResumeTaskBundle> {
+    return this.request("POST", "resume", input);
+  }
+
+  acquireLandingToken(input: {
+    session_id: string;
+    task_id?: string;
+    lane_id: string;
+    base_sha: string;
+    origin_main_sha?: string;
+    changed_files: string[];
+  }): Promise<AcquireLandingResult> {
+    return this.request("POST", "landing/acquire", input);
+  }
+
+  getLandingEntry(queueId: string): Promise<{ ok: true; entry: LandingQueueEntry }> {
+    return this.request("GET", `landing/${encodeURIComponent(queueId)}`);
+  }
+
+  completeLanding(input: {
+    queue_id: string;
+    landed_sha?: string;
+    status: "landed" | "aborted";
+  }): Promise<{ entry: LandingQueueEntry; promoted_next: LandingQueueEntry | null }> {
+    return this.request("POST", "landing/complete", input);
+  }
+}

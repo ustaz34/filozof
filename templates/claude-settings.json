@@ -1,0 +1,68 @@
+{
+  "allowedHttpHookUrls": [
+    "{{WORKER_URL}}/hooks/*"
+  ],
+  "httpHookAllowedEnvVars": [
+    "BRAIN_API_KEY"
+  ],
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "{{WORKER_URL}}/hooks/{{PROJECT_ID}}/session-start",
+            "headers": {
+              "Authorization": "Bearer ${BRAIN_API_KEY}"
+            },
+            "allowedEnvVars": ["BRAIN_API_KEY"]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "{{WORKER_URL}}/hooks/{{PROJECT_ID}}/pre-edit",
+            "headers": {
+              "Authorization": "Bearer ${BRAIN_API_KEY}"
+            },
+            "allowedEnvVars": ["BRAIN_API_KEY"]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|Bash|NotebookEdit",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "{{WORKER_URL}}/hooks/{{PROJECT_ID}}/post-tool",
+            "headers": {
+              "Authorization": "Bearer ${BRAIN_API_KEY}"
+            },
+            "allowedEnvVars": ["BRAIN_API_KEY"]
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "{{WORKER_URL}}/hooks/{{PROJECT_ID}}/stop",
+            "headers": {
+              "Authorization": "Bearer ${BRAIN_API_KEY}"
+            },
+            "allowedEnvVars": ["BRAIN_API_KEY"]
+          }
+        ]
+      }
+    ]
+  }
+}

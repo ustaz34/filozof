@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-brain": {
+      "type": "http",
+      "url": "{{WORKER_URL}}/mcp/{{PROJECT_ID}}",
+      "headers": {
+        "Authorization": "Bearer ${BRAIN_API_KEY}"
+      }
+    }
+  }
+}

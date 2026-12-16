@@ -1,0 +1,24 @@
+{
+  "name": "@agent-brain/cli",
+  "version": "0.1.0",
+  "description": "Universal local CLI for AgentBrain multi-agent coordination, handoff, and trunk-based parallel landing",
+  "type": "module",
+  "bin": {
+    "agent-brain": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/cli.test.js"
+  },
+  "dependencies": {
+    "@agent-brain/shared": "workspace:*",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}

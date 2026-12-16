@@ -1,0 +1,19 @@
+{
+  "name": "agent-brain-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentBrain â€” Open-Source Multi-Agent Shared Brain, Memory & Trunk-Based Parallel Landing Control Plane",
+  "license": "MIT",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @agent-brain/worker test && pnpm --filter @agent-brain/cli test",
+    "dev": "pnpm --filter @agent-brain/worker dev",
+    "deploy": "pnpm --filter @agent-brain/dashboard run build && pnpm --filter @agent-brain/worker run deploy",
+    "install:local": "pnpm build && pnpm --filter @agent-brain/cli link --global"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
