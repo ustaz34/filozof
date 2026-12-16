@@ -33,8 +33,8 @@ flowchart LR
 | Paket | Açıklama |
 | --- | --- |
 | `packages/shared` | Ortak TypeScript tipleri, `.agent-brain.json` ve `HandoffSnapshot` Zod şemaları, şerit sınıflandırıcı (`classifyChangedFiles`). |
-| `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 23 Remote MCP aracı (`createMcpHandler` + `_brain_alerts` zarfı), HTTP Hooks, Workers AI + Vectorize ortak hafıza & kod haritası. |
-| `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `migrate-memory`, `config-sync`). |
+| `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 25 Remote MCP aracı (`createMcpHandler` + `_brain_alerts` zarfı + `wait_for_wake`), HTTP Hooks, Claude Code Routines `/fire` uyandırıcı, Workers AI + Vectorize ortak hafıza & kod haritası. |
+| `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `channel`, `wake-register`, `migrate-memory`, `config-sync`). |
 | `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" izleme, sıfır bağımlılıklı etkileşimli SVG Canlı Harita ve Öz-Evrim / Bağışıklık paneli. |
 | `templates/` | Herhangi bir repoya kopyalanabilecek `.agent-brain.json`, `.mcp.json` ve `.claude/settings.json` şablonları. |
 
@@ -149,7 +149,11 @@ agent-brain daemon --task auth-refactor
 
 ### 2. Hook'tan Bağımsız Sürekli İletişim, Uyandırma & Kaçış Kapısı
 * **MCP `_brain_alerts` Piggyback Zarfı:** Tüm 23 MCP aracı, görülmemiş sözleşme güncellemeleri, gelen sorular ve ilgili dead-end uyarılarını yanıt gövdesine kısa `_brain_alerts` zarfıyla ekler — HTTP hook'ların düştüğü bulut oturumlarında bile koordinasyon kopmaz.
-* **Olay Güdümlü Uyandırma (`wake_targets` + `agent-brain daemon`):** `DEPENDENCY_READY`, `AGENT_QUESTION` ve `WAKE_TASK` olaylarında DO, bağlı yerel `agent-brain daemon` WebSocket istemcilerine veya HMAC-SHA256 imzalı bulut webhook hedeflerine anlık uyandırma sinyali gönderir. Webhook'lar yalnızca `WAKE_WEBHOOK_ALLOWED_HOSTS` listesindeki alan adlarına, https ve varsayılan port üzerinden gider (aşağıdaki Güvenlik Notları).
+* **Olay Güdümlü Uyandırma (`wake_targets` + `claude_routine` + `agent-brain daemon` + `agent-brain channel`):**
+  * **Bulut Uyandırma (Claude Code Routines `/fire`):** `agent-brain wake-register --kind claude_routine --url https://api.anthropic.com/v1/claude_code/routines/<routine_id>/fire --task <id>` ve `wrangler secret put CLAUDE_ROUTINE_TOKEN` ile `DEPENDENCY_READY` / `AGENT_QUESTION` olaylarında Anthropic bulutunda yeni bir Claude Code oturumu otomatik uyanır (`resume_handoff` talimatıyla). Yalnızca `https://api.anthropic.com/v1/claude_code/routines/<id>/fire` adresine ve `CLAUDE_ROUTINE_*` / `WAKE_*` önekli secret'lara izin verilir.
+  * **Aktif Oturuma Canlı Push (Claude Code Channels):** `agent-brain channel [--task <id>]` stdio MCP köprüsü, Cloudflare WebSocket akışını doğrudan `notifications/claude/channel` olarak çalışan oturuma iter.
+  * **Açık Bulut Oturumu Bekleme (`wait_for_wake`):** Kısa süreli paralel senkronizasyon için bulut oturumu `wait_for_wake(task_id, timeout_sec)` ile bekleyen olayı anında yakalayabilir.
+  * **Yerel & İmzalı Webhook:** `agent-brain daemon` sürekli açık WebSocket ile, harici sistemler yalnızca `WAKE_WEBHOOK_ALLOWED_HOSTS` listesindeki HTTPS adreslerine HMAC-SHA256 imzalı webhook ile uyandırılır (aşağıdaki Güvenlik Notları).
 * **Gevşek Kontrol & Kayıtlı Kaçış Kapısı:** `checkPreEdit` varsayılan olarak advisory odaklı çalışır; yalnızca `breaking_contract` (locked) veya eksik `depends_on` inişinde bloklar. Bloklanan durumlarda ajan `override_reason` belirterek şeffaf biçimde devam edebilir (`OVERRIDE_USED` olayı panoya ve WebSocket akışına düşer).
 
 ### 3. İki Kademeli Kontrollü Öz-Evrim (Self-Evolution)

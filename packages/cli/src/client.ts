@@ -169,6 +169,7 @@ export class BrainClient {
     task_id?: string;
     kind: WakeTargetKind;
     endpoint_url?: string;
+    secret_header_env?: string;
     events?: string[];
   }): Promise<WakeTargetRecord> {
     return this.request("POST", "wake/targets", input);

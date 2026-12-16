@@ -397,7 +397,7 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
     expect(results.some((r) => r.id === oldRule.item.id)).toBe(false);
   });
 
-  it("exposes all 23 tools via Streamable HTTP Remote MCP (/mcp/:projectId)", async () => {
+  it("exposes all 25 tools via Streamable HTTP Remote MCP (/mcp/:projectId)", async () => {
     const res = await exports.default.fetch("http://example.com/mcp/mcp-proj", {
       method: "POST",
       headers: {
@@ -438,7 +438,9 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
       "list_dead_ends",
       "ask_agent",
       "reply_agent",
-      "publish_skeleton"
+      "publish_skeleton",
+      "register_wake_target",
+      "wait_for_wake"
     ];
     for (const toolName of expectedTools) {
       expect(text).toContain(toolName);
@@ -1552,5 +1554,70 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
       expect(skel.contract.skeleton_landed).toBe(1);
       expect(skel.notified_tasks).toEqual(["task-orders-fe"]);
     }
+  });
+
+  it("supports claude_routine wake target registration, graceful missing-token skip, and wait_for_wake MCP tool", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("routine-proj");
+    await stub.registerSession({
+      projectId: "routine-proj",
+      session_id: "sess-cloud-b",
+      agent_name: "claude-cloud",
+      environment: "cloud",
+      task_id: "task-cloud-b"
+    });
+
+    const target = await stub.registerWakeTarget({
+      projectId: "routine-proj",
+      target_id: "routine-b",
+      task_id: "task-cloud-b",
+      kind: "claude_routine",
+      endpoint_url: "https://api.anthropic.com/v1/claude_code/routines/trig_test123/fire",
+      secret_header_env: "CLAUDE_ROUTINE_UNSET_SECRET",
+      events: ["DEPENDENCY_READY", "AGENT_QUESTION"]
+    });
+    expect(target.kind).toBe("claude_routine");
+    expect(target.secret_header_env).toBe("CLAUDE_ROUTINE_UNSET_SECRET");
+
+    // Dispatch wake when secret is not configured -> skips gracefully and records CLAUDE_ROUTINE_SKIPPED
+    const wakeRes = await stub.dispatchWake({
+      projectId: "routine-proj",
+      event_type: "DEPENDENCY_READY",
+      task_id: "task-cloud-b",
+      summary: "Dependency landed"
+    });
+    expect(wakeRes.routines_fired).toBe(0);
+    const snap = await stub.getDashboardSnapshot();
+    expect(snap.events.some((e) => e.summary.includes("CLAUDE_ROUTINE_SKIPPED"))).toBe(true);
+
+    // Queue an incoming question for task-cloud-b and verify wait_for_wake returns immediately with woke=true
+    await stub.askAgent({
+      projectId: "routine-proj",
+      from_task_id: "task-a",
+      to_task_id: "task-cloud-b",
+      question: "Schema ready?"
+    });
+
+    const mcpRes = await exports.default.fetch("http://example.com/mcp/routine-proj", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-brain-secret-key",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "X-Session-Id": "sess-cloud-b"
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: {
+          name: "wait_for_wake",
+          arguments: { task_id: "task-cloud-b", session_id: "sess-cloud-b", timeout_sec: 2 }
+        }
+      })
+    });
+    expect(mcpRes.status).toBe(200);
+    const mcpBody = await mcpRes.text();
+    expect(mcpBody).toContain("woke");
+    expect(mcpBody).toContain("Schema ready?");
   });
 });

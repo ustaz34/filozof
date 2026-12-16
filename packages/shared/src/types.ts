@@ -265,7 +265,7 @@ export interface CodeMapSearchResult {
   score: number;
 }
 
-export const WakeTargetKindSchema = z.enum(["webhook", "daemon_ws"]);
+export const WakeTargetKindSchema = z.enum(["webhook", "daemon_ws", "claude_routine"]);
 export type WakeTargetKind = z.infer<typeof WakeTargetKindSchema>;
 
 export type WakeTargetRecord = {

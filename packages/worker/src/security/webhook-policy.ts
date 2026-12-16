@@ -7,8 +7,38 @@
  * listed in the WAKE_WEBHOOK_ALLOWED_HOSTS secret/var, over https, on the default port.
  */
 
-/** HMAC secret env names must start with WAKE_, so BRAIN_API_KEY / DASHBOARD_TOKEN can never be used as signing keys. */
-export const WAKE_SECRET_ENV_PATTERN = /^WAKE_[A-Z0-9_]{1,64}$/;
+/** HMAC / routine secret env names must start with WAKE_ or CLAUDE_ROUTINE_, so BRAIN_API_KEY / DASHBOARD_TOKEN can never be read. */
+export const WAKE_SECRET_ENV_PATTERN = /^(?:WAKE|CLAUDE_ROUTINE)_[A-Z0-9_]{1,64}$/;
+
+export const CLAUDE_ROUTINE_PATH_PATTERN = /^\/v1\/claude_code\/routines\/[a-zA-Z0-9_-]+\/fire$/;
+
+export function checkClaudeRoutineUrl(rawUrl: string | null | undefined): WebhookUrlCheck {
+  if (!rawUrl) {
+    return { ok: false, reason: "claude_routine hedefi için endpoint_url zorunludur" };
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: "endpoint_url geçerli bir adres değil" };
+  }
+  if (url.protocol !== "https:") {
+    return { ok: false, reason: "claude_routine endpoint_url yalnızca https olabilir" };
+  }
+  if (url.username || url.password || (url.port && url.port !== "443")) {
+    return { ok: false, reason: "claude_routine endpoint_url özel port veya kimlik bilgisi içeremez" };
+  }
+  if (url.hostname.toLowerCase().replace(/\.$/, "") !== "api.anthropic.com") {
+    return { ok: false, reason: "claude_routine endpoint_url yalnızca api.anthropic.com olabilir" };
+  }
+  if (!CLAUDE_ROUTINE_PATH_PATTERN.test(url.pathname)) {
+    return {
+      ok: false,
+      reason: "claude_routine yolu '/v1/claude_code/routines/<routine_id>/fire' biçiminde olmalıdır"
+    };
+  }
+  return { ok: true, url: url.toString() };
+}
 
 export const WAKE_WEBHOOK_TIMEOUT_MS = 5000;
 

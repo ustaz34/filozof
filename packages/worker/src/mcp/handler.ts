@@ -9,7 +9,8 @@ import {
   HandoffSnapshotSchema,
   MemoryCategorySchema,
   PROTOCOL_VERSION,
-  SessionEnvironmentSchema
+  SessionEnvironmentSchema,
+  WakeTargetKindSchema
 } from "@agent-brain/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpHandler } from "agents/mcp";
@@ -642,6 +643,95 @@ export function buildProjectMcpServer(
         };
       }
       return respond(res, args.session_id);
+    }
+  );
+
+  // 24. register_wake_target (v0.2.1 — Claude Code Routines & Webhook Wake)
+  server.registerTool(
+    "register_wake_target",
+    {
+      description:
+        "Olay güdümlü uyandırma hedefi kaydeder: Claude Code Routines (/fire), imzalı webhook veya daemon_ws.",
+      inputSchema: z.object({
+        kind: WakeTargetKindSchema,
+        endpoint_url: z.string().url().optional(),
+        task_id: z.string().optional(),
+        target_id: z.string().optional(),
+        secret_header_env: z.string().optional(),
+        events: z.array(z.string().min(1)).optional()
+      })
+    },
+    async (args) => {
+      const target = await stub.registerWakeTarget({
+        projectId,
+        ...args
+      });
+      return respond(target, defaultSessionId, args.task_id);
+    }
+  );
+
+  // 25. wait_for_wake (v0.2.1 — Long-Poll Wake for Open Cloud Sessions)
+  server.registerTool(
+    "wait_for_wake",
+    {
+      description:
+        "Açık bir bulut oturumunda bekleyen sözleşme güncellemesi, gelen soru/yanıt veya dead-end uyarısı gelene kadar kısa süre (maks 25sn) bekler.",
+      inputSchema: z.object({
+        task_id: z.string().optional(),
+        session_id: z.string().optional(),
+        timeout_sec: z.number().int().min(1).max(25).optional()
+      })
+    },
+    async (args) => {
+      const sid = args.session_id ?? defaultSessionId;
+      const timeoutMs = (args.timeout_sec ?? 15) * 1000;
+      const startedAt = Date.now();
+
+      while (true) {
+        const alerts = await stub.consumeBrainAlerts({
+          projectId,
+          session_id: sid,
+          task_id: args.task_id
+        });
+        if (alerts) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  {
+                    woke: true,
+                    waited_ms: Date.now() - startedAt,
+                    alerts
+                  },
+                  null,
+                  2
+                )
+              }
+            ]
+          };
+        }
+        const elapsed = Date.now() - startedAt;
+        if (elapsed >= timeoutMs) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  {
+                    woke: false,
+                    waited_ms: elapsed,
+                    hint: "Bekleyen yeni olay yok; tekrar çağırabilir veya handoff yapabilirsiniz."
+                  },
+                  null,
+                  2
+                )
+              }
+            ]
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(1000, timeoutMs - elapsed)));
+      }
     }
   );
 

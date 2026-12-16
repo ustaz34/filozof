@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { formatChannelNotification, handleChannelRpcMessage } from "./channel.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
 import {
@@ -309,5 +310,42 @@ export async function getUser(supabase: any): Promise<User> {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("handles Claude Code Channels MCP handshake and formats WAKE/EVENT notifications", () => {
+    const initRaw = handleChannelRpcMessage(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+    );
+    assert.ok(initRaw);
+    const initObj = JSON.parse(initRaw) as {
+      result: { capabilities: { experimental: Record<string, unknown> } };
+    };
+    assert.ok("claude/channel" in initObj.result.capabilities.experimental);
+
+    const wakeNotif = formatChannelNotification(
+      {
+        type: "WAKE",
+        data: {
+          event_type: "DEPENDENCY_READY",
+          task_id: "task-fe",
+          summary: "Backend landed"
+        }
+      },
+      { projectId: "demo", taskFilter: "task-fe" }
+    );
+    assert.ok(wakeNotif);
+    assert.equal(wakeNotif.method, "notifications/claude/channel");
+    assert.equal(wakeNotif.params.meta.event_type, "DEPENDENCY_READY");
+    assert.match(wakeNotif.params.content, /Backend landed/);
+
+    // Different task filtered out
+    const filtered = formatChannelNotification(
+      {
+        type: "WAKE",
+        data: { event_type: "DEPENDENCY_READY", task_id: "other-task", summary: "Ignored" }
+      },
+      { projectId: "demo", taskFilter: "task-fe" }
+    );
+    assert.equal(filtered, null);
   });
 });

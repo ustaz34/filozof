@@ -16,6 +16,7 @@ import {
   parseMemoryCandidatesFromMarkdown,
   upsertManagedRuleBlock
 } from "@agent-brain/shared";
+import { runClaudeChannelBridge } from "./channel.js";
 import { BrainClient } from "./client.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
@@ -1165,6 +1166,89 @@ async function cmdDaemon(flags: Record<string, string | boolean>): Promise<void>
   await new Promise(() => {});
 }
 
+async function cmdChannel(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const taskId = typeof flags.task === "string" ? flags.task : undefined;
+  const globalProfile = readGlobalProfile();
+  const baseUrl = (
+    (typeof flags.url === "string" ? flags.url : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    config.workerUrl ??
+    globalProfile?.defaultWorkerUrl ??
+    DEFAULT_WORKER_URL
+  ).replace(/\/+$/, "");
+
+  const token =
+    (typeof flags["api-key"] === "string" ? flags["api-key"] : undefined) ??
+    process.env.BRAIN_API_KEY ??
+    "";
+
+  const wsUrl =
+    baseUrl.replace(/^http:/, "ws:").replace(/^https:/, "wss:") +
+    `/ws/${encodeURIComponent(config.projectId)}`;
+
+  await runClaudeChannelBridge({
+    wsUrl,
+    token,
+    projectId: config.projectId,
+    taskFilter: taskId
+  });
+}
+
+async function cmdWakeRegister(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const client = createClientFromEnv(config, flags);
+
+  const kindRaw = typeof flags.kind === "string" ? flags.kind : "claude_routine";
+  if (kindRaw !== "claude_routine" && kindRaw !== "webhook" && kindRaw !== "daemon_ws") {
+    throw new Error("Geçersiz --kind değeri. Kullanılabilir: claude_routine, webhook, daemon_ws");
+  }
+
+  const endpointUrl = typeof flags.url === "string" ? flags.url : undefined;
+  if ((kindRaw === "claude_routine" || kindRaw === "webhook") && !endpointUrl) {
+    throw new Error(
+      `--kind ${kindRaw} için --url zorunludur (örn. https://api.anthropic.com/v1/claude_code/routines/<routine_id>/fire).`
+    );
+  }
+
+  const taskId = typeof flags.task === "string" ? flags.task : undefined;
+  const targetId = typeof flags.id === "string" ? flags.id : undefined;
+  const secretEnv =
+    typeof flags["secret-env"] === "string"
+      ? flags["secret-env"]
+      : kindRaw === "claude_routine"
+        ? "CLAUDE_ROUTINE_TOKEN"
+        : "WAKE_WEBHOOK_SECRET";
+  const events =
+    typeof flags.events === "string"
+      ? flags.events
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+  const rec = await client.registerWakeTarget({
+    target_id: targetId,
+    task_id: taskId,
+    kind: kindRaw,
+    endpoint_url: endpointUrl,
+    secret_header_env: secretEnv,
+    events
+  });
+
+  console.log(`[agent-brain] Uyandırma hedefi kaydedildi: ${rec.target_id} (kind=${rec.kind})`);
+  if (rec.endpoint_url) {
+    console.log(`  endpoint: ${rec.endpoint_url}`);
+  }
+  if (kindRaw === "claude_routine") {
+    console.log(
+      `  not: Cloudflare Worker'da 'wrangler secret put ${secretEnv}' ile Claude Routine Bearer token'ını (sk-ant-oat01-...) tanımlayın.`
+    );
+  }
+}
+
 async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
   const cwd = process.cwd();
   const GREEN = "\x1b[32m";
@@ -1334,6 +1418,8 @@ Kullanım:
   agent-brain index [--full] [--files a.ts,b.ts]
   agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]
   agent-brain daemon [--task <id>]
+  agent-brain channel [--task <id>]
+  agent-brain wake-register --kind <claude_routine|webhook|daemon_ws> --url <endpoint> [--task <id>] [--secret-env <NAME>]
   agent-brain migrate-memory [--from <path>] [--dry-run] [--yes]
   agent-brain config-sync
 
@@ -1379,6 +1465,12 @@ async function main(): Promise<void> {
       break;
     case "daemon":
       await cmdDaemon(flags);
+      break;
+    case "channel":
+      await cmdChannel(flags);
+      break;
+    case "wake-register":
+      await cmdWakeRegister(flags);
       break;
     case "migrate-memory":
       await cmdMigrateMemory(flags);

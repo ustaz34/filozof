@@ -11,5 +11,6 @@ export interface Env {
   WAKE_WEBHOOK_SECRET?: string;
   /** Comma separated hosts wake webhooks may be sent to (`hooks.example.com`, `*.example.com`). Empty = webhooks off. */
   WAKE_WEBHOOK_ALLOWED_HOSTS?: string;
+  CLAUDE_ROUTINE_TOKEN?: string;
   [key: string]: unknown;
 }
