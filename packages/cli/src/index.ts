@@ -20,6 +20,7 @@ import { runClaudeChannelBridge } from "./channel.js";
 import { BrainClient } from "./client.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
+import { mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
 import {
   applyPatchText,
   captureWorkingDiffPatch,
@@ -368,7 +369,6 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   });
 
   const agentBrainPath = path.join(cwd, ".agent-brain.json");
-  fs.writeFileSync(agentBrainPath, JSON.stringify(config, null, 2) + "\n", "utf8");
 
   const mcpJson = {
     mcpServers: {
@@ -381,7 +381,12 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
       }
     }
   };
-  fs.writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify(mcpJson, null, 2) + "\n", "utf8");
+  const mcpPath = path.join(cwd, ".mcp.json");
+  const claudeSettingsPath = path.join(cwd, ".claude", "settings.json");
+  // Mevcut dosyalar yazmadan ÖNCE okunur: biri bozuksa hiçbir dosyaya dokunulmaz.
+  const existingMcp = readExistingJsonObject(mcpPath);
+  const existingSettings = readExistingJsonObject(claudeSettingsPath);
+  const mergedMcp = mergeMcpJson(existingMcp, mcpJson.mcpServers["agent-brain"]);
 
   const claudeDir = path.join(cwd, ".claude");
   fs.mkdirSync(claudeDir, { recursive: true });
@@ -441,9 +446,13 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
       ]
     }
   };
+  const mergedSettings = mergeClaudeSettings(existingSettings, claudeSettings);
+
+  fs.writeFileSync(agentBrainPath, JSON.stringify(config, null, 2) + "\n", "utf8");
+  fs.writeFileSync(mcpPath, JSON.stringify(mergedMcp, null, 2) + "\n", "utf8");
   fs.writeFileSync(
-    path.join(claudeDir, "settings.json"),
-    JSON.stringify(claudeSettings, null, 2) + "\n",
+    claudeSettingsPath,
+    JSON.stringify(mergedSettings, null, 2) + "\n",
     "utf8"
   );
 
