@@ -397,7 +397,7 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
     expect(results.some((r) => r.id === oldRule.item.id)).toBe(false);
   });
 
-  it("exposes all 10 tools via Streamable HTTP Remote MCP (/mcp/:projectId)", async () => {
+  it("exposes all 23 tools via Streamable HTTP Remote MCP (/mcp/:projectId)", async () => {
     const res = await exports.default.fetch("http://example.com/mcp/mcp-proj", {
       method: "POST",
       headers: {

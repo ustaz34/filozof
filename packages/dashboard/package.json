@@ -1,6 +1,6 @@
 {
   "name": "@agent-brain/dashboard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Lightweight WebSocket Mission Control UI for AgentBrain (Cloudflare Workers Assets / Pages)",
   "type": "module",

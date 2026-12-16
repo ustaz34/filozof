@@ -1,6 +1,6 @@
 {
   "name": "@agent-brain/shared",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared TypeScript types, Zod schemas, and lane glob utilities for AgentBrain",
   "type": "module",
   "main": "./dist/index.js",

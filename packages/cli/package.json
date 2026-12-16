@@ -1,6 +1,6 @@
 {
   "name": "@agent-brain/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Universal local CLI for AgentBrain multi-agent coordination, handoff, and trunk-based parallel landing",
   "type": "module",
   "bin": {
