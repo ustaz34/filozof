@@ -1,0 +1,251 @@
+import { BrainLanding } from "./landing.js";
+import type {
+  AgentMessageRecord,
+  BrainAlertsEnvelope,
+  BrainEvent,
+  CodeEdgeRecord,
+  CodeNodeRecord,
+  ContractRecord,
+  ContractSubscriber,
+  DashboardSnapshot,
+  DeadEndRecord,
+  DynamicExtensionRecord,
+  LandingQueueEntry,
+  MemoryItem,
+  SessionRecord,
+  SymbolClaim,
+  TaskRecord,
+  UpgradeProposalRecord,
+  WakeTargetRecord,
+  WsMessage
+} from "@agent-brain/shared";
+import {
+  type WsAttachment
+} from "./codec.js";
+import { verifyDashboardTokenValue } from "../security/auth.js";
+
+export class ProjectBrainDO extends BrainLanding {
+  /**
+   * Compact piggyback alert envelope attached to every MCP tool response (`_brain_alerts`)
+   * so agents stay coordinated even when HTTP hooks are unavailable (e.g. cloud sessions).
+   */
+  async consumeBrainAlerts(input: {
+    projectId: string;
+    session_id?: string;
+    task_id?: string;
+  }): Promise<BrainAlertsEnvelope | null> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const contractUpdates = await this.consumeUnseenContractUpdates({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const msgs = await this.consumePendingAgentMessages({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const deadEnds = input.session_id
+      ? await this.consumeRelevantDeadEnds({
+          projectId,
+          session_id: input.session_id
+        })
+      : [];
+
+    const alerts: BrainAlertsEnvelope = {};
+    if (contractUpdates.length > 0) {
+      alerts.contract_updates = contractUpdates;
+    }
+    if (msgs.open_questions.length > 0) {
+      alerts.open_questions = msgs.open_questions.map((q) => ({
+        id: q.id,
+        from_task_id: q.from_task_id,
+        question: q.question
+      }));
+    }
+    if (msgs.answered_questions.length > 0) {
+      alerts.answered_questions = msgs.answered_questions.map((a) => ({
+        id: a.id,
+        to_task_id: a.to_task_id,
+        question: a.question,
+        answer: a.answer ?? ""
+      }));
+    }
+    if (deadEnds.length > 0) {
+      alerts.dead_ends = deadEnds.slice(0, 3).map((d) => ({
+        id: d.id,
+        symptom: d.symptom,
+        tried_approach: d.tried_approach,
+        why_failed: d.why_failed
+      }));
+    }
+
+    return Object.keys(alerts).length > 0 ? alerts : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. Dashboard Snapshot & WebSocket Hibernation API
+  // ---------------------------------------------------------------------------
+
+  async getDashboardSnapshot(projectId?: string): Promise<DashboardSnapshot> {
+    const pid = this.ensureProjectId(projectId);
+    const now = Date.now();
+
+    const contractsRaw = this.ctx.storage.sql
+      .exec<ContractRecord>("SELECT * FROM contracts ORDER BY updated_at DESC LIMIT 50")
+      .toArray();
+    const subsRaw = this.ctx.storage.sql
+      .exec<ContractSubscriber>("SELECT * FROM contract_subscribers")
+      .toArray();
+    const subMap = new Map<string, string[]>();
+    for (const s of subsRaw) {
+      const list = subMap.get(s.contract_id) ?? [];
+      list.push(`${s.task_id} (v${s.seen_version})`);
+      subMap.set(s.contract_id, list);
+    }
+
+    return {
+      project_id: pid,
+      latest_main_sha: this.getMeta("latest_main_sha"),
+      sessions: this.ctx.storage.sql
+        .exec<SessionRecord>("SELECT * FROM sessions ORDER BY last_heartbeat DESC LIMIT 50")
+        .toArray(),
+      claims: this.ctx.storage.sql
+        .exec<SymbolClaim>(
+          "SELECT * FROM symbol_claims WHERE expires_at > ? ORDER BY created_at DESC",
+          now
+        )
+        .toArray(),
+      events: this.ctx.storage.sql
+        .exec<BrainEvent>("SELECT * FROM events ORDER BY created_at DESC LIMIT 50")
+        .toArray(),
+      memories: this.ctx.storage.sql
+        .exec<MemoryItem>("SELECT * FROM memory_items ORDER BY created_at DESC LIMIT 100")
+        .toArray(),
+      tasks: this.ctx.storage.sql
+        .exec<TaskRecord>("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 50")
+        .toArray(),
+      contracts: contractsRaw.map((c) => ({
+        ...c,
+        subscribers: subMap.get(c.contract_id) ?? []
+      })),
+      landing_queue: this.ctx.storage.sql
+        .exec<LandingQueueEntry>("SELECT * FROM landing_queue ORDER BY created_at DESC LIMIT 30")
+        .toArray(),
+      code_nodes: this.ctx.storage.sql
+        .exec<CodeNodeRecord>("SELECT * FROM code_nodes ORDER BY updated_at DESC LIMIT 200")
+        .toArray(),
+      code_edges: this.ctx.storage.sql
+        .exec<CodeEdgeRecord>("SELECT * FROM code_edges LIMIT 400")
+        .toArray(),
+      dead_ends: this.ctx.storage.sql
+        .exec<DeadEndRecord>("SELECT * FROM dead_ends ORDER BY created_at DESC LIMIT 50")
+        .toArray(),
+      agent_messages: this.ctx.storage.sql
+        .exec<AgentMessageRecord>("SELECT * FROM agent_messages ORDER BY created_at DESC LIMIT 50")
+        .toArray(),
+      upgrade_proposals: this.ctx.storage.sql
+        .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals ORDER BY created_at DESC LIMIT 30")
+        .toArray(),
+      dynamic_extensions: this.ctx.storage.sql
+        .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC LIMIT 50")
+        .toArray(),
+      wake_targets: this.ctx.storage.sql
+        .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 ORDER BY created_at DESC LIMIT 30")
+        .toArray(),
+      timestamp: now
+    };
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const projectId = url.searchParams.get("projectId") ?? undefined;
+    if (projectId) {
+      this.ensureProjectId(projectId);
+    }
+
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      const preAuthed = request.headers.get("X-Brain-Ws-Authenticated") === "1";
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      this.ctx.acceptWebSocket(server, ["dashboard"]);
+      server.serializeAttachment({
+        authenticated: preAuthed,
+        projectId
+      } satisfies WsAttachment);
+
+      if (preAuthed) {
+        const snapshot = await this.getDashboardSnapshot(projectId);
+        server.send(JSON.stringify({ type: "SNAPSHOT", data: snapshot } satisfies WsMessage));
+      }
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return Response.json(await this.getDashboardSnapshot(projectId));
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    const att = (ws.deserializeAttachment() as WsAttachment | null) ?? {
+      authenticated: false
+    };
+
+    try {
+      const parsed = JSON.parse(text) as { type?: string; token?: string };
+
+      if (!att.authenticated) {
+        if (parsed.type === "AUTH" && typeof parsed.token === "string") {
+          const ok = await verifyDashboardTokenValue(
+            parsed.token,
+            this.env.DASHBOARD_TOKEN,
+            this.env.BRAIN_API_KEY
+          );
+          if (ok) {
+            ws.serializeAttachment({
+              authenticated: true,
+              projectId: att.projectId
+            } satisfies WsAttachment);
+            const snap = await this.getDashboardSnapshot(att.projectId);
+            ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
+            return;
+          }
+        }
+        ws.close(1008, "Unauthorized");
+        return;
+      }
+
+      if (parsed.type === "PING") {
+        ws.send(JSON.stringify({ type: "PONG", timestamp: Date.now() } satisfies WsMessage));
+      } else if (parsed.type === "REQUEST_SNAPSHOT") {
+        const snap = await this.getDashboardSnapshot(att.projectId);
+        ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
+      }
+    } catch {
+      if (!att.authenticated) {
+        ws.close(1008, "Unauthorized");
+      }
+    }
+  }
+
+  override async webSocketClose(
+    ws: WebSocket,
+    code: number,
+    reason: string,
+    _wasClean: boolean
+  ): Promise<void> {
+    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+      ws.close(code, reason);
+    } else {
+      ws.close();
+    }
+  }
+
+  override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    try {
+      ws.close(1011, "WebSocket error");
+    } catch {
+      // ignore
+    }
+  }
+}
