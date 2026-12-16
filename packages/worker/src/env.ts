@@ -8,4 +8,6 @@ export interface Env {
   ASSETS?: Fetcher;
   BRAIN_API_KEY?: string;
   DASHBOARD_TOKEN?: string;
+  WAKE_WEBHOOK_SECRET?: string;
+  [key: string]: unknown;
 }

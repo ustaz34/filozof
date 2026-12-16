@@ -2,6 +2,8 @@ import {
   BrainEventTypeSchema,
   ClaimSeveritySchema,
   ContractStatusSchema,
+  DeadEndStatusSchema,
+  ExtensionKindSchema,
   HandoffSnapshotSchema,
   MemoryCategorySchema,
   PROTOCOL_VERSION,
@@ -13,12 +15,29 @@ import { z } from "zod";
 import type { ProjectBrainDO } from "../brain-do.js";
 import type { Env } from "../env.js";
 
-function jsonContent(payload: unknown) {
+async function jsonContentWithAlerts(
+  stub: DurableObjectStub<ProjectBrainDO>,
+  projectId: string,
+  sessionId: string,
+  payload: unknown,
+  taskId?: string
+) {
+  const alerts = await stub.consumeBrainAlerts({
+    projectId,
+    session_id: sessionId,
+    task_id: taskId
+  });
+  const finalPayload =
+    alerts && typeof payload === "object" && payload !== null && !Array.isArray(payload)
+      ? { ...(payload as Record<string, unknown>), _brain_alerts: alerts }
+      : alerts
+        ? { result: payload, _brain_alerts: alerts }
+        : payload;
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(payload, null, 2)
+        text: JSON.stringify(finalPayload, null, 2)
       }
     ]
   };
@@ -33,6 +52,9 @@ export function buildProjectMcpServer(
     name: `agent-brain-${projectId}`,
     version: PROTOCOL_VERSION
   });
+
+  const respond = (payload: unknown, sessionId?: string, taskId?: string) =>
+    jsonContentWithAlerts(stub, projectId, sessionId ?? defaultSessionId, payload, taskId);
 
   // 1. register_session
   server.registerTool(
@@ -57,7 +79,7 @@ export function buildProjectMcpServer(
         branch: args.branch,
         task_id: args.task_id
       });
-      return jsonContent(result);
+      return respond(result, args.session_id, args.task_id);
     }
   );
 
@@ -86,7 +108,7 @@ export function buildProjectMcpServer(
         intent: args.intent,
         severity: args.severity
       });
-      return jsonContent(result);
+      return respond(result, args.session_id, args.task_id);
     }
   );
 
@@ -102,7 +124,7 @@ export function buildProjectMcpServer(
     },
     async ({ scope }) => {
       const radar = await stub.getRadar({ projectId, scope });
-      return jsonContent(radar);
+      return respond(radar);
     }
   );
 
@@ -129,7 +151,7 @@ export function buildProjectMcpServer(
         summary: args.summary,
         payload: args.payload
       });
-      return jsonContent(event);
+      return respond(event, args.session_id);
     }
   );
 
@@ -138,7 +160,7 @@ export function buildProjectMcpServer(
     "memory_search",
     {
       description:
-        "Workers AI + Vectorize ve SQLite üzerinden yalnızca status='active' olan uzun süreli ortak hafıza kayıtlarını arar.",
+        "Workers AI + Vectorize ve SQLite üzerinden yalnızca status='active' olan uzun süreli ortak hafıza kayıtlarını (bayatlık uyarısıyla birlikte) arar.",
       inputSchema: z.object({
         query: z.string().min(1),
         limit: z.number().int().min(1).max(25).optional(),
@@ -152,7 +174,12 @@ export function buildProjectMcpServer(
         limit: args.limit,
         scope: args.scope
       });
-      return jsonContent({ count: results.length, items: results });
+      return respond({
+        count: results.length,
+        stale_warning_count: results.filter((r) => r.staleness_status === "stale_review_needed")
+          .length,
+        items: results
+      });
     }
   );
 
@@ -161,12 +188,13 @@ export function buildProjectMcpServer(
     "memory_save",
     {
       description:
-        "Yeni mimari karar, kontrat, kural veya tuzak ekler; supersedes_id verilirse eski kuralı 'superseded' olarak işaretler.",
+        "Yeni mimari karar, kontrat, kural veya tuzak ekler; related_files verilirse ilgili dosyalar değiştiğinde otomatik bayatlık (decay) takibi yapılır.",
       inputSchema: z.object({
         category: MemoryCategorySchema,
         scope: z.string().default("global"),
         content: z.string().min(1),
         supersedes_id: z.string().optional(),
+        related_files: z.array(z.string()).optional(),
         session_id: z.string().optional()
       })
     },
@@ -177,9 +205,10 @@ export function buildProjectMcpServer(
         scope: args.scope,
         content: args.content,
         supersedes_id: args.supersedes_id,
+        related_files: args.related_files,
         created_by: args.session_id ?? defaultSessionId
       });
-      return jsonContent(saved);
+      return respond(saved, args.session_id);
     }
   );
 
@@ -210,7 +239,7 @@ export function buildProjectMcpServer(
         snapshot: args.snapshot,
         patch_text: args.patch_text
       });
-      return jsonContent(result);
+      return respond(result, args.session_id, args.task_id);
     }
   );
 
@@ -235,7 +264,7 @@ export function buildProjectMcpServer(
         environment: args.environment,
         machine_label: args.machine_label
       });
-      return jsonContent(bundle);
+      return respond(bundle, args.new_session_id, args.task_id);
     }
   );
 
@@ -244,12 +273,13 @@ export function buildProjectMcpServer(
     "acquire_landing_token",
     {
       description:
-        "PR'sız paralel iniş için 30 saniyelik atomik Landing Token ister; çekirdek (core) güncellemesi veya çakışan dosya varsa reverify_required döner.",
+        "PR'sız paralel iniş için 60 saniyelik atomik Landing Token ister; çekirdek güncellemesi veya bağımlılık kapısı varsa bildirir (override_reason ile kayıtlı kaçış kapısı desteklenir).",
       inputSchema: z.object({
         lane_id: z.string().min(1),
         base_sha: z.string().min(1),
         origin_main_sha: z.string().min(1).optional(),
         changed_files: z.array(z.string()),
+        override_reason: z.string().optional(),
         session_id: z.string().optional(),
         task_id: z.string().optional()
       })
@@ -262,9 +292,10 @@ export function buildProjectMcpServer(
         lane_id: args.lane_id,
         base_sha: args.base_sha,
         origin_main_sha: args.origin_main_sha,
-        changed_files: args.changed_files
+        changed_files: args.changed_files,
+        override_reason: args.override_reason
       });
-      return jsonContent(res);
+      return respond(res, args.session_id, args.task_id);
     }
   );
 
@@ -273,7 +304,7 @@ export function buildProjectMcpServer(
     "complete_landing",
     {
       description:
-        "İnişi kapatır ('landed' veya 'aborted'), yeni main SHA'sını kaydeder, LANDED olayını yayınlar ve kuyruktaki sıradaki şeride yol verir.",
+        "İnişi kapatır ('landed' veya 'aborted'), yeni main SHA'sını kaydeder, LANDED olayını yayınlar, bağımlı görevleri açar ve ilgili hafızaları decay işaretler.",
       inputSchema: z.object({
         queue_id: z.string().min(1),
         landed_sha: z.string().optional(),
@@ -287,7 +318,7 @@ export function buildProjectMcpServer(
         landed_sha: args.landed_sha,
         status: args.status
       });
-      return jsonContent(res);
+      return respond(res);
     }
   );
 
@@ -314,7 +345,7 @@ export function buildProjectMcpServer(
         status: args.status,
         session_id: args.session_id ?? defaultSessionId
       });
-      return jsonContent(res);
+      return respond(res, args.session_id, args.owner_task_id);
     }
   );
 
@@ -343,7 +374,7 @@ export function buildProjectMcpServer(
           content: [{ type: "text" as const, text: res.error }]
         };
       }
-      return jsonContent(res);
+      return respond(res, undefined, args.task_id);
     }
   );
 
@@ -365,7 +396,237 @@ export function buildProjectMcpServer(
         owner_task_id: args.owner_task_id,
         task_id: args.task_id
       });
-      return jsonContent({ count: contracts.length, contracts });
+      return respond({ count: contracts.length, contracts }, undefined, args.task_id);
+    }
+  );
+
+  // 14. get_impact_radius (v0.2.0)
+  server.registerTool(
+    "get_impact_radius",
+    {
+      description:
+        "Verilen dosyanın DO SQLite kod grafı üzerindeki 1-2 hop etki komşularını (dosyalar, ortak SQL tabloları, uç noktalar ve iş akışları) döner.",
+      inputSchema: z.object({
+        file_path: z.string().min(1),
+        depth: z.number().int().min(1).max(2).optional()
+      })
+    },
+    async (args) => {
+      const impact = await stub.getImpactRadius({
+        projectId,
+        file_path: args.file_path,
+        depth: args.depth
+      });
+      return respond(impact);
+    }
+  );
+
+  // 15. search_code_map (v0.2.0)
+  server.registerTool(
+    "search_code_map",
+    {
+      description:
+        "Vectorize code_map ve DO SQLite kod grafı üzerinden semantik olarak dosya özet kartlarını ve export sembollerini arar.",
+      inputSchema: z.object({
+        query: z.string().min(1),
+        limit: z.number().int().min(1).max(25).optional()
+      })
+    },
+    async (args) => {
+      const items = await stub.searchCodeMap({
+        projectId,
+        query: args.query,
+        limit: args.limit
+      });
+      return respond({ count: items.length, items });
+    }
+  );
+
+  // 16. register_extension (v0.2.0 — Self-Evolution Tier 1)
+  server.registerTool(
+    "register_extension",
+    {
+      description:
+        "Kod deploy etmeden çalışma zamanında yeni koordinasyon protokolü, playbook veya paylaşımlı kv_state uzantısı tanımlar.",
+      inputSchema: z.object({
+        key: z.string().min(1),
+        kind: ExtensionKindSchema,
+        schema_or_body: z.string().min(1),
+        created_by_task: z.string().optional()
+      })
+    },
+    async (args) => {
+      const ext = await stub.registerExtension({ projectId, ...args });
+      return respond(ext, undefined, args.created_by_task);
+    }
+  );
+
+  // 17. query_extensions (v0.2.0 — Self-Evolution Tier 1)
+  server.registerTool(
+    "query_extensions",
+    {
+      description: "Çalışma zamanında kayıtlı dinamik uzantıları (protocol/playbook/kv_state) listeler.",
+      inputSchema: z.object({
+        kind: ExtensionKindSchema.optional(),
+        key_prefix: z.string().optional()
+      })
+    },
+    async (args) => {
+      const items = await stub.queryExtensions({ projectId, ...args });
+      return respond({ count: items.length, items });
+    }
+  );
+
+  // 18. propose_brain_upgrade (v0.2.0 — Self-Evolution Tier 2)
+  server.registerTool(
+    "propose_brain_upgrade",
+    {
+      description:
+        "AgentBrain çekirdeği için yapılandırılmış kod iyileştirme önerisi kaydeder (canlıya doğrudan kod basmaz; PR/test kapısından geçmek üzere Mission Control'de listelenir).",
+      inputSchema: z.object({
+        title: z.string().min(1),
+        friction_evidence: z.string().min(1),
+        proposed_change: z.string().min(1),
+        acceptance_criteria: z.string().min(1),
+        created_by: z.string().optional()
+      })
+    },
+    async (args) => {
+      const proposal = await stub.proposeBrainUpgrade({
+        projectId,
+        ...args,
+        created_by: args.created_by ?? defaultSessionId
+      });
+      return respond(proposal);
+    }
+  );
+
+  // 19. report_dead_end (v0.2.0 — Fleet Immunity)
+  server.registerTool(
+    "report_dead_end",
+    {
+      description:
+        "Denenip başarısız olan bir yaklaşımı filo çapında bağışıklık uyarısı olarak yayınlar; aynı veya komşu dosyalarda çalışan ajanlara otomatik iletilir.",
+      inputSchema: z.object({
+        scope_paths: z.array(z.string().min(1)).min(1),
+        symptom: z.string().min(1),
+        tried_approach: z.string().min(1),
+        why_failed: z.string().min(1),
+        task_id: z.string().optional(),
+        session_id: z.string().optional()
+      })
+    },
+    async (args) => {
+      const rec = await stub.reportDeadEnd({
+        projectId,
+        task_id: args.task_id,
+        session_id: args.session_id ?? defaultSessionId,
+        scope_paths: args.scope_paths,
+        symptom: args.symptom,
+        tried_approach: args.tried_approach,
+        why_failed: args.why_failed
+      });
+      return respond(rec, args.session_id, args.task_id);
+    }
+  );
+
+  // 20. list_dead_ends (v0.2.0 — Fleet Immunity)
+  server.registerTool(
+    "list_dead_ends",
+    {
+      description: "Aktif veya çözülmüş filo çapı elenen yol (dead-end) kayıtlarını listeler.",
+      inputSchema: z.object({
+        status: DeadEndStatusSchema.optional(),
+        file_path: z.string().optional()
+      })
+    },
+    async (args) => {
+      const items = await stub.listDeadEnds({ projectId, ...args });
+      return respond({ count: items.length, items });
+    }
+  );
+
+  // 21. ask_agent (v0.2.0 — Inter-Agent Q&A)
+  server.registerTool(
+    "ask_agent",
+    {
+      description:
+        "Başka bir görevde çalışan ajana doğrudan kısa soru gönderir; hedef ajanın bir sonraki hook veya MCP adımında (ve varsa daemon/webhook ile) iletilir.",
+      inputSchema: z.object({
+        from_task_id: z.string().min(1),
+        to_task_id: z.string().min(1),
+        question: z.string().min(1),
+        session_id: z.string().optional()
+      })
+    },
+    async (args) => {
+      const msg = await stub.askAgent({
+        projectId,
+        from_task_id: args.from_task_id,
+        to_task_id: args.to_task_id,
+        question: args.question,
+        session_id: args.session_id ?? defaultSessionId
+      });
+      return respond(msg, args.session_id, args.from_task_id);
+    }
+  );
+
+  // 22. reply_agent (v0.2.0 — Inter-Agent Q&A)
+  server.registerTool(
+    "reply_agent",
+    {
+      description: "Gelen bir ajan sorusunu yanıtlar ve yanıtı soran görevin bağlamına iletir.",
+      inputSchema: z.object({
+        message_id: z.string().min(1),
+        answer: z.string().min(1),
+        session_id: z.string().optional()
+      })
+    },
+    async (args) => {
+      const res = await stub.replyAgent({
+        projectId,
+        message_id: args.message_id,
+        answer: args.answer,
+        session_id: args.session_id ?? defaultSessionId
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: res.error }]
+        };
+      }
+      return respond(res, args.session_id);
+    }
+  );
+
+  // 23. publish_skeleton (v0.2.0 — Auto Skeleton Landing)
+  server.registerTool(
+    "publish_skeleton",
+    {
+      description:
+        "Sözleşmeye ait tip/arayüz iskelet dosyalarının main dalına indiğini işaretler (skeleton_landed=true) ve abonelere bildirir.",
+      inputSchema: z.object({
+        contract_id: z.string().min(1),
+        skeleton_sha: z.string().min(1),
+        files: z.array(z.string().min(1)).min(1),
+        session_id: z.string().optional()
+      })
+    },
+    async (args) => {
+      const res = await stub.markContractSkeletonLanded({
+        projectId,
+        contract_id: args.contract_id,
+        skeleton_sha: args.skeleton_sha,
+        files: args.files,
+        session_id: args.session_id ?? defaultSessionId
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: res.error }]
+        };
+      }
+      return respond(res, args.session_id);
     }
   );
 

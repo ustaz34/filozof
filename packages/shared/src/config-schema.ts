@@ -16,6 +16,13 @@ export const LaneConfigSchema = z.object({
 });
 export type LaneConfig = z.infer<typeof LaneConfigSchema>;
 
+export const FlowConfigSchema = z.object({
+  id: z.string().min(1).max(64),
+  description: z.string().optional(),
+  paths: z.array(z.string().min(1)).min(1)
+});
+export type FlowConfig = z.infer<typeof FlowConfigSchema>;
+
 export const MemoryPolicySchema = z.object({
   managedRuleFiles: z.array(z.string().min(1)).default(["CLAUDE.md"]),
   nudgeOnLocalMemoryWrite: z.boolean().default(true),
@@ -44,7 +51,8 @@ export const AgentBrainConfigSchema = z.object({
     managedRuleFiles: ["CLAUDE.md"],
     nudgeOnLocalMemoryWrite: true,
     autoInjectSessionRule: true
-  })
+  }),
+  flows: z.array(FlowConfigSchema).optional().default([])
 });
 
 export type AgentBrainConfig = z.infer<typeof AgentBrainConfigSchema>;

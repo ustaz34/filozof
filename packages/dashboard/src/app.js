@@ -32,7 +32,15 @@ const el = {
   evtSummary: document.getElementById("evt-summary"),
   eventsList: document.getElementById("events-list"),
   contractsCount: document.getElementById("contracts-count"),
-  contractsTbody: document.getElementById("contracts-tbody")
+  contractsTbody: document.getElementById("contracts-tbody"),
+  graphSvg: document.getElementById("live-graph-svg"),
+  graphStats: document.getElementById("graph-stats"),
+  graphDetail: document.getElementById("graph-detail"),
+  proposalsCount: document.getElementById("proposals-count"),
+  proposalsList: document.getElementById("proposals-list"),
+  deadEndsList: document.getElementById("dead-ends-list"),
+  messagesList: document.getElementById("messages-list"),
+  extensionsList: document.getElementById("extensions-list")
 };
 
 let ws = null;
@@ -181,6 +189,8 @@ function renderSnapshot(snap) {
   renderMemories(activeSearchResults ?? snap.memories ?? []);
   renderEvents(snap.events ?? []);
   renderContracts(snap.contracts ?? []);
+  renderLiveGraph(snap);
+  renderEvolutionTab(snap);
 }
 
 function renderContracts(contracts) {
@@ -189,7 +199,7 @@ function renderContracts(contracts) {
   }
   if (!el.contractsTbody) return;
   if (!contracts || contracts.length === 0) {
-    el.contractsTbody.innerHTML = `<tr><td colspan="6" class="muted">Yayınlanmış sözleşme yok.</td></tr>`;
+    el.contractsTbody.innerHTML = `<tr><td colspan="7" class="muted">Yayınlanmış sözleşme yok.</td></tr>`;
     return;
   }
   el.contractsTbody.innerHTML = contracts
@@ -198,16 +208,246 @@ function renderContracts(contracts) {
         c.spec_json && c.spec_json.length > 90 ? `${c.spec_json.slice(0, 90)}...` : c.spec_json || "";
       const subs = (c.subscribers || []).join(", ") || "-";
       const badgeCls = c.status === "landed" ? "badge-active" : c.status === "locked" ? "badge-danger" : "";
+      const skelBadge = c.skeleton_landed
+        ? `<span class="badge badge-active">LANDED ${(c.skeleton_sha || "").slice(0, 6)}</span>`
+        : `<span class="muted">-</span>`;
       return `<tr>
         <td><strong>${esc(c.contract_id)}</strong></td>
         <td>v${esc(c.version)}</td>
         <td><span class="badge ${badgeCls}">${esc(c.status)}</span></td>
+        <td>${skelBadge}</td>
         <td>${esc(c.owner_task_id)}</td>
         <td>${esc(subs)}</td>
         <td class="muted">${esc(specPreview)}</td>
       </tr>`;
     })
     .join("");
+}
+
+let graphNodeLookup = new Map();
+
+function renderLiveGraph(snap) {
+  if (!el.graphSvg) return;
+  const nodes = [];
+  const edges = [];
+  const nodeIds = new Set();
+
+  const addNode = (id, label, kind, meta) => {
+    if (nodeIds.has(id)) return;
+    nodeIds.add(id);
+    nodes.push({ id, label, kind, meta });
+  };
+
+  // Column 0: Sessions & Tasks
+  for (const s of (snap.sessions || []).slice(0, 8)) {
+    addNode(`sess:${s.session_id}`, `${s.session_id}`, "session", s);
+  }
+  for (const t of (snap.tasks || []).slice(0, 8)) {
+    addNode(`task:${t.task_id}`, `TASK: ${t.task_id}`, "task", t);
+    if (t.owner_session_id && nodeIds.has(`sess:${t.owner_session_id}`)) {
+      edges.push({ from: `sess:${t.owner_session_id}`, to: `task:${t.task_id}`, label: "owns" });
+    }
+  }
+
+  // Column 1: Claims & Code Graph nodes
+  for (const c of (snap.claims || []).slice(0, 8)) {
+    const fid = `file:${c.file_path}`;
+    addNode(fid, `${c.file_path}#${c.symbol_name}`, c.severity === "breaking_contract" ? "danger" : "file", c);
+    if (nodeIds.has(`sess:${c.session_id}`)) {
+      edges.push({ from: `sess:${c.session_id}`, to: fid, label: c.severity });
+    }
+  }
+  for (const cn of (snap.code_nodes || []).slice(0, 12)) {
+    addNode(cn.node_id, cn.path_or_name, cn.node_type, cn);
+  }
+
+  // Column 2: Contracts
+  for (const ct of (snap.contracts || []).slice(0, 8)) {
+    const cid = `contract:${ct.contract_id}`;
+    addNode(cid, `${ct.contract_id} v${ct.version}`, "contract", ct);
+    if (nodeIds.has(`task:${ct.owner_task_id}`)) {
+      edges.push({ from: `task:${ct.owner_task_id}`, to: cid, label: "publishes" });
+    }
+  }
+
+  // Dependency & code graph & Q&A edges
+  for (const t of snap.tasks || []) {
+    if (!t.depends_on_json) continue;
+    try {
+      for (const dep of JSON.parse(t.depends_on_json)) {
+        const target = nodeIds.has(`contract:${dep}`)
+          ? `contract:${dep}`
+          : nodeIds.has(`task:${dep}`)
+            ? `task:${dep}`
+            : null;
+        if (target && nodeIds.has(`task:${t.task_id}`)) {
+          edges.push({ from: `task:${t.task_id}`, to: target, label: "depends_on", danger: true });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  for (const ce of (snap.code_edges || []).slice(0, 30)) {
+    if (nodeIds.has(ce.from_node) && nodeIds.has(ce.to_node)) {
+      edges.push({ from: ce.from_node, to: ce.to_node, label: ce.edge_type });
+    }
+  }
+  for (const m of (snap.agent_messages || []).filter((x) => x.status === "open").slice(0, 8)) {
+    addNode(`task:${m.from_task_id}`, `TASK: ${m.from_task_id}`, "task", m);
+    addNode(`task:${m.to_task_id}`, `TASK: ${m.to_task_id}`, "task", m);
+    edges.push({ from: `task:${m.from_task_id}`, to: `task:${m.to_task_id}`, label: "ask_agent", danger: true });
+  }
+
+  if (el.graphStats) {
+    el.graphStats.textContent = `${nodes.length} NODES / ${edges.length} EDGES`;
+  }
+
+  // Deterministic 3-column blueprint layout
+  const cols = [[], [], []];
+  for (const n of nodes) {
+    if (n.kind === "session" || n.kind === "task") cols[0].push(n);
+    else if (n.kind === "contract") cols[2].push(n);
+    else cols[1].push(n);
+  }
+
+  const pos = new Map();
+  const colX = [30, 355, 690];
+  graphNodeLookup = new Map();
+  cols.forEach((col, ci) => {
+    col.forEach((n, ri) => {
+      const x = colX[ci];
+      const y = 30 + ri * 62;
+      pos.set(n.id, { x, y, w: 240, h: 42 });
+      graphNodeLookup.set(n.id, n);
+    });
+  });
+
+  const maxRows = Math.max(cols[0].length, cols[1].length, cols[2].length, 5);
+  const svgH = Math.max(460, 60 + maxRows * 62);
+  el.graphSvg.setAttribute("viewBox", `0 0 960 ${svgH}`);
+
+  const edgeSvg = edges
+    .map((e) => {
+      const a = pos.get(e.from);
+      const b = pos.get(e.to);
+      if (!a || !b) return "";
+      const x1 = a.x + a.w;
+      const y1 = a.y + a.h / 2;
+      const x2 = b.x;
+      const y2 = b.y + b.h / 2;
+      const stroke = e.danger ? "#ff2a2a" : "#555555";
+      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="1.2" />`;
+    })
+    .join("");
+
+  const nodeSvg = nodes
+    .map((n) => {
+      const p = pos.get(n.id);
+      if (!p) return "";
+      const stroke =
+        n.kind === "danger"
+          ? "#ff2a2a"
+          : n.kind === "contract"
+            ? "#4af626"
+            : n.kind === "session"
+              ? "#eaeaea"
+              : "#666666";
+      const label = n.label.length > 28 ? `${n.label.slice(0, 27)}…` : n.label;
+      return `<g class="graph-node" data-node-id="${esc(n.id)}">
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" fill="#141414" stroke="${stroke}" stroke-width="1" />
+        <text x="${p.x + 8}" y="${p.y + 16}" fill="#8a8a8a" font-size="9" font-family="monospace">${esc(n.kind.toUpperCase())}</text>
+        <text x="${p.x + 8}" y="${p.y + 32}" fill="#eaeaea" font-size="11" font-family="monospace">${esc(label)}</text>
+      </g>`;
+    })
+    .join("");
+
+  el.graphSvg.innerHTML = edgeSvg + nodeSvg;
+}
+
+function renderEvolutionTab(snap) {
+  const proposals = snap.upgrade_proposals || [];
+  if (el.proposalsCount) el.proposalsCount.textContent = `${proposals.length} PROPOSALS`;
+  if (el.proposalsList) {
+    if (proposals.length === 0) {
+      el.proposalsList.innerHTML = `<div class="muted pad">Kayıtlı çekirdek geliştirme önerisi yok.</div>`;
+    } else {
+      el.proposalsList.innerHTML = proposals
+        .map(
+          (p) => `<div class="card-row">
+            <div class="card-row-head">
+              <strong>${esc(p.title)}</strong>
+              <span class="badge badge-active">${esc(p.status)}</span>
+            </div>
+            <div class="muted">Kanıt: ${esc(p.friction_evidence)}</div>
+            <div>Öneri: ${esc(p.proposed_change)}</div>
+            <div class="muted">Kabul Kriteri: ${esc(p.acceptance_criteria)}</div>
+            <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-xs" data-handoff-proposal="${esc(p.id)}">BAKIMCI AJANA DEVRET (COPY PROMPT)</button>
+              <button type="button" class="btn btn-xs" data-proposal-status="${esc(p.id)}" data-next="assigned">ASSIGN</button>
+              <button type="button" class="btn btn-xs" data-proposal-status="${esc(p.id)}" data-next="rejected">REJECT</button>
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  const deadEnds = snap.dead_ends || [];
+  if (el.deadEndsList) {
+    el.deadEndsList.innerHTML =
+      deadEnds.length === 0
+        ? `<div class="muted pad">Aktif dead-end bildirimi yok.</div>`
+        : deadEnds
+            .map(
+              (d) => `<div class="card-row">
+                <div class="card-row-head">
+                  <span class="badge badge-danger">${esc(d.status)}</span>
+                  <span class="muted">${esc(d.scope_paths_json)}</span>
+                </div>
+                <div><strong>${esc(d.symptom)}</strong> — Denenen: ${esc(d.tried_approach)}</div>
+                <div class="muted">Neden başarısız: ${esc(d.why_failed)}</div>
+              </div>`
+            )
+            .join("");
+  }
+
+  const msgs = snap.agent_messages || [];
+  if (el.messagesList) {
+    el.messagesList.innerHTML =
+      msgs.length === 0
+        ? `<div class="muted pad">Henüz ajanlar arası soru yok.</div>`
+        : msgs
+            .map(
+              (m) => `<div class="card-row">
+                <div class="card-row-head">
+                  <span class="badge ${m.status === "open" ? "badge-danger" : "badge-active"}">${esc(m.status)}</span>
+                  <span class="muted">${esc(m.from_task_id)} -&gt; ${esc(m.to_task_id)}</span>
+                </div>
+                <div>Soru: ${esc(m.question)}</div>
+                ${m.answer ? `<div class="muted">Yanıt: ${esc(m.answer)}</div>` : ""}
+              </div>`
+            )
+            .join("");
+  }
+
+  const exts = snap.dynamic_extensions || [];
+  if (el.extensionsList) {
+    el.extensionsList.innerHTML =
+      exts.length === 0
+        ? `<div class="muted pad">Kayıtlı dinamik uzantı yok.</div>`
+        : exts
+            .map(
+              (x) => `<div class="card-row">
+                <div class="card-row-head">
+                  <strong>${esc(x.key)}</strong>
+                  <span class="badge">${esc(x.kind)}</span>
+                </div>
+                <div class="muted">${esc(x.schema_or_body.slice(0, 140))}</div>
+              </div>`
+            )
+            .join("");
+  }
 }
 
 function renderMemories(items) {
@@ -222,6 +462,7 @@ function renderMemories(items) {
         <div class="card-row-head">
           <div>
             <span class="badge ${isSuperseded ? "badge-muted" : "badge-active"}">${esc(m.category)}</span>
+            ${m.staleness_status === "stale_review_needed" ? `<span class="badge badge-danger">STALE REVIEW</span>` : ""}
             <span class="muted">(${esc(m.scope)}) ${m.score ? `score=${Number(m.score).toFixed(2)}` : ""}</span>
           </div>
           <button type="button" class="btn btn-xs" data-toggle-mem="${esc(m.id)}" data-next-status="${isSuperseded ? "active" : "superseded"}">
@@ -381,6 +622,61 @@ el.eventForm.addEventListener("submit", async (e) => {
     alert(err.message);
   }
 });
+
+// Tab switching, SVG node detail click & Upgrade Proposal handoff actions
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.getAttribute("data-tab");
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    const panel = document.getElementById(`tab-${tab}`);
+    if (panel) panel.classList.add("active");
+  });
+});
+
+if (el.graphSvg) {
+  el.graphSvg.addEventListener("click", (e) => {
+    const g = e.target.closest("[data-node-id]");
+    if (!g || !el.graphDetail) return;
+    const node = graphNodeLookup.get(g.getAttribute("data-node-id"));
+    if (!node) return;
+    el.graphDetail.innerHTML = `<div class="card-row">
+      <div class="card-row-head">
+        <strong>${esc(node.label)}</strong>
+        <span class="badge badge-active">${esc(node.kind)}</span>
+      </div>
+      <pre style="white-space:pre-wrap; word-break:break-word; font-size:11px; margin:8px 0 0;">${esc(JSON.stringify(node.meta, null, 2))}</pre>
+    </div>`;
+  });
+}
+
+if (el.proposalsList) {
+  el.proposalsList.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest("[data-handoff-proposal]");
+    if (copyBtn && currentSnapshot) {
+      const id = copyBtn.getAttribute("data-handoff-proposal");
+      const prop = (currentSnapshot.upgrade_proposals || []).find((p) => p.id === id);
+      if (prop) {
+        const handoffPrompt = `AgentBrain Öz-Evrim Görevi (${prop.id}): ${prop.title}\n\nKanıt: ${prop.friction_evidence}\nÖnerilen Değişiklik: ${prop.proposed_change}\nKabul Kriteri: ${prop.acceptance_criteria}\n\nKural: Değişikliği izole dalda uygula, pnpm build && pnpm test (workerd + CLI) geçir, doğrulanmamış kodu doğrudan canlıya basmadan PR/onay kapısından geçir.`;
+        await navigator.clipboard?.writeText(handoffPrompt).catch(() => {});
+        alert("Bakımcı ajan görev metni panoya kopyalandı (PR/test kapısı korumalı).");
+      }
+      return;
+    }
+    const statusBtn = e.target.closest("[data-proposal-status]");
+    if (statusBtn) {
+      const id = statusBtn.getAttribute("data-proposal-status");
+      const next = statusBtn.getAttribute("data-next");
+      try {
+        await apiFetch("PATCH", `upgrades/${encodeURIComponent(id)}`, { status: next });
+        await fetchSnapshot();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+  });
+}
 
 // Auto-restore saved credentials (never read token from URL query string)
 const params = new URLSearchParams(location.search);

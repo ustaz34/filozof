@@ -11,7 +11,7 @@
     <div class="shell">
       <header class="topbar">
         <div class="brand-cell">
-          <div class="micro-label">CONTROL PLANE // REV 1.0</div>
+          <div class="micro-label">CONTROL PLANE // REV 0.2.0</div>
           <h1>AGENTBRAIN</h1>
         </div>
 
@@ -57,7 +57,13 @@
         </div>
       </section>
 
-      <main class="blueprint-grid">
+      <nav class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="telemetry">[ 01 // TELEMETRY ]</button>
+        <button type="button" class="tab-btn" data-tab="graph">[ 02 // CANLI HARİTA (SVG) ]</button>
+        <button type="button" class="tab-btn" data-tab="evolution">[ 03 // ÖZ-EVRİM &amp; BAĞIŞIKLIK ]</button>
+      </nav>
+
+      <main id="tab-telemetry" class="blueprint-grid tab-panel active">
         <!-- LEFT COLUMN -->
         <section class="panel">
           <div class="panel-head">
@@ -202,18 +208,73 @@
                   <th>CONTRACT_ID</th>
                   <th>VER</th>
                   <th>STATUS</th>
+                  <th>SKELETON</th>
                   <th>OWNER TASK</th>
                   <th>SUBSCRIBERS</th>
                   <th>SPEC PREVIEW</th>
                 </tr>
               </thead>
               <tbody id="contracts-tbody">
-                <tr><td colspan="6" class="muted">Yayınlanmış sözleşme yok.</td></tr>
+                <tr><td colspan="7" class="muted">Yayınlanmış sözleşme yok.</td></tr>
               </tbody>
             </table>
           </div>
         </section>
       </main>
+
+      <!-- TAB 2: LIVE SVG GRAPH -->
+      <section id="tab-graph" class="graph-layout tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <span>[ CANLI BAĞLANTI HARİTASI // OTURUMLAR · KOD GRAFI · SÖZLEŞMELER · SORULAR ]</span>
+            <span id="graph-stats" class="micro-label">0 NODES / 0 EDGES</span>
+          </div>
+          <div class="graph-canvas-wrap">
+            <svg id="live-graph-svg" viewBox="0 0 960 540" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+        </div>
+        <aside class="panel">
+          <div class="panel-head">
+            <span>[ DÜĞÜM DETAY KARTI ]</span>
+            <span class="micro-label">CLICK NODE</span>
+          </div>
+          <div id="graph-detail" class="pad stack-list">
+            <div class="muted">Detayları görmek için haritada herhangi bir düğüme tıklayın.</div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- TAB 3: SELF-EVOLUTION, IMMUNITY & AGENT Q&A -->
+      <section id="tab-evolution" class="blueprint-grid tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <span>[ ÖZ-EVRİM ÖNERİLERİ // PR + TEST KAPILI ]</span>
+            <span id="proposals-count" class="micro-label">0 PROPOSALS</span>
+          </div>
+          <div id="proposals-list" class="stack-list">
+            <div class="muted pad">Kayıtlı çekirdek geliştirme önerisi yok.</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span>[ FİLO BAĞIŞIKLIĞI (DEAD-ENDS) &amp; AJAN SORU HATTI ]</span>
+            <span class="micro-label">LIVE IMMUNITY</span>
+          </div>
+          <div class="subhead">/// AKTİF DEAD-END KAYITLARI</div>
+          <div id="dead-ends-list" class="stack-list">
+            <div class="muted pad">Aktif dead-end bildirimi yok.</div>
+          </div>
+          <div class="subhead">/// AÇIK / YANITLANMIŞ AJAN SORULARI (ask_agent)</div>
+          <div id="messages-list" class="stack-list">
+            <div class="muted pad">Henüz ajanlar arası soru yok.</div>
+          </div>
+          <div class="subhead">/// ÇALIŞMA ZAMANI UZANTILARI (dynamic_extensions)</div>
+          <div id="extensions-list" class="stack-list">
+            <div class="muted pad">Kayıtlı dinamik uzantı yok.</div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <script type="module" src="/app.js"></script>

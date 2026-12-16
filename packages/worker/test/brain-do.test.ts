@@ -428,7 +428,17 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
       "complete_landing",
       "publish_contract",
       "subscribe_contract",
-      "get_contracts"
+      "get_contracts",
+      "get_impact_radius",
+      "search_code_map",
+      "register_extension",
+      "query_extensions",
+      "propose_brain_upgrade",
+      "report_dead_end",
+      "list_dead_ends",
+      "ask_agent",
+      "reply_agent",
+      "publish_skeleton"
     ];
     for (const toolName of expectedTools) {
       expect(text).toContain(toolName);
@@ -1267,5 +1277,271 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
     const peOffBody = await peOff.json<{ allowed: boolean; advisory_notes: string[] }>();
     expect(peOffBody.allowed).toBe(true);
     expect(peOffBody.advisory_notes).toHaveLength(0);
+  });
+
+  it("syncs code graph incrementally, computes 1-2 hop impact radius, triggers PreToolUse [ETKİ RADARI] and Memory Decay", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("graph-decay-proj");
+
+    // Save a memory tied to src/auth.ts
+    await stub.memorySave({
+      projectId: "graph-decay-proj",
+      category: "architecture",
+      scope: "global",
+      content: "Auth tokens are issued in src/auth.ts with 15m TTL",
+      related_files: ["src/auth.ts"],
+      created_by: "sess-1"
+    });
+
+    // Sync code graph: src/auth.ts -> table:users <- src/profile.ts -> src/ui.tsx
+    const sync1 = await stub.syncCodeGraph({
+      projectId: "graph-decay-proj",
+      nodes: [
+        {
+          node_id: "file:src/auth.ts",
+          node_type: "file",
+          path_or_name: "src/auth.ts",
+          content_hash: "hash_v1",
+          summary: "exports(issueToken) | tables(users)",
+          exports: ["issueToken"]
+        },
+        {
+          node_id: "file:src/profile.ts",
+          node_type: "file",
+          path_or_name: "src/profile.ts",
+          content_hash: "hash_p1",
+          summary: "exports(loadProfile) | tables(users)",
+          exports: ["loadProfile"]
+        },
+        {
+          node_id: "file:src/ui.tsx",
+          node_type: "file",
+          path_or_name: "src/ui.tsx",
+          content_hash: "hash_u1",
+          summary: "exports(ProfileScreen)",
+          exports: ["ProfileScreen"]
+        },
+        { node_id: "table:users", node_type: "table", path_or_name: "users" }
+      ],
+      edges: [
+        { from_node: "file:src/auth.ts", to_node: "table:users", edge_type: "touches_table" },
+        { from_node: "file:src/profile.ts", to_node: "table:users", edge_type: "touches_table" },
+        { from_node: "file:src/ui.tsx", to_node: "file:src/profile.ts", edge_type: "imports" }
+      ]
+    });
+    expect(sync1.upserted_nodes).toBe(4);
+    expect(sync1.stale_memories_marked).toBe(1);
+
+    // Re-syncing identical content_hash skips unchanged nodes
+    const sync2 = await stub.syncCodeGraph({
+      projectId: "graph-decay-proj",
+      nodes: [
+        {
+          node_id: "file:src/auth.ts",
+          node_type: "file",
+          path_or_name: "src/auth.ts",
+          content_hash: "hash_v1",
+          summary: "exports(issueToken)"
+        }
+      ],
+      edges: []
+    });
+    expect(sync2.skipped_unchanged).toBe(1);
+
+    // Verify Memory Decay flag appears in memory_search
+    const mems = await stub.memorySearch({
+      projectId: "graph-decay-proj",
+      query: "Auth tokens",
+      limit: 5
+    });
+    expect(mems[0]?.staleness_status).toBe("stale_review_needed");
+    expect(mems[0]?.stale_reason).toContain("src/auth.ts");
+
+    // Verify 2-hop impact radius & code_map search
+    const impact = await stub.getImpactRadius({
+      projectId: "graph-decay-proj",
+      file_path: "src/auth.ts",
+      depth: 2
+    });
+    expect(impact.shared_tables).toContain("users");
+    expect(impact.transitive_neighbors).toContain("src/profile.ts");
+
+    const mapResults = await stub.searchCodeMap({
+      projectId: "graph-decay-proj",
+      query: "issueToken",
+      limit: 5
+    });
+    expect(mapResults.some((r) => r.path_or_name === "src/auth.ts")).toBe(true);
+
+    // PreToolUse injects [ETKİ RADARI] non-blockingly
+    const pe = await exports.default.fetch("http://example.com/hooks/graph-decay-proj/pre-edit", {
+      method: "POST",
+      headers: API_HEADERS,
+      body: JSON.stringify({
+        session_id: "sess-radar",
+        tool_input: { file_path: "src/auth.ts" }
+      })
+    });
+    const peBody = await pe.json<{ allowed: boolean; additionalContext?: string }>();
+    expect(peBody.allowed).toBe(true);
+    expect(peBody.additionalContext).toContain("[ETKİ RADARI: src/auth.ts]");
+    expect(peBody.additionalContext).toContain("users");
+  });
+
+  it("supports Fleet Immunity (dead-ends on 1-hop neighbors), ask_agent/reply_agent Q&A, and MCP _brain_alerts piggyback", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("fleet-comms-proj");
+
+    await stub.registerSession({
+      projectId: "fleet-comms-proj",
+      session_id: "sess-a",
+      environment: "local",
+      task_id: "task-a"
+    });
+    await stub.registerSession({
+      projectId: "fleet-comms-proj",
+      session_id: "sess-b",
+      environment: "cloud",
+      task_id: "task-b"
+    });
+
+    // Link src/db.ts <-> src/service.ts in code graph
+    await stub.syncCodeGraph({
+      projectId: "fleet-comms-proj",
+      nodes: [
+        { node_id: "file:src/db.ts", node_type: "file", path_or_name: "src/db.ts", content_hash: "h1" },
+        { node_id: "file:src/service.ts", node_type: "file", path_or_name: "src/service.ts", content_hash: "h2" }
+      ],
+      edges: [{ from_node: "file:src/service.ts", to_node: "file:src/db.ts", edge_type: "imports" }]
+    });
+
+    // Session A reports dead-end on src/db.ts
+    await stub.reportDeadEnd({
+      projectId: "fleet-comms-proj",
+      task_id: "task-a",
+      session_id: "sess-a",
+      scope_paths: ["src/db.ts"],
+      symptom: "SQLite busy lock",
+      tried_approach: "Nested async transaction",
+      why_failed: "DO SQLite requires synchronous statements without await between writes"
+    });
+
+    // Task A asks Task B a question
+    const msg = await stub.askAgent({
+      projectId: "fleet-comms-proj",
+      from_task_id: "task-a",
+      to_task_id: "task-b",
+      question: "Should status enum include archived?",
+      session_id: "sess-a"
+    });
+    expect(msg.status).toBe("open");
+
+    // Session B edits 1-hop neighbor src/service.ts -> receives BOTH [BAĞIŞIKLIK UYARISI] and [GELEN SORU]!
+    const peB = await exports.default.fetch("http://example.com/hooks/fleet-comms-proj/pre-edit", {
+      method: "POST",
+      headers: API_HEADERS,
+      body: JSON.stringify({
+        session_id: "sess-b",
+        tool_input: { file_path: "src/service.ts" }
+      })
+    });
+    const peBBody = await peB.json<{ additionalContext?: string }>();
+    expect(peBBody.additionalContext).toContain("[BAĞIŞIKLIK UYARISI");
+    expect(peBBody.additionalContext).toContain("SQLite busy lock");
+    expect(peBBody.additionalContext).toContain("[GELEN SORU");
+    expect(peBBody.additionalContext).toContain("Should status enum include archived?");
+
+    // Session B replies -> Task A gets the answer via MCP piggyback `_brain_alerts` on its next MCP tool call!
+    const rep = await stub.replyAgent({
+      projectId: "fleet-comms-proj",
+      message_id: msg.id,
+      answer: "Yes, add 'archived' to status enum.",
+      session_id: "sess-b"
+    });
+    expect(rep.ok).toBe(true);
+
+    const mcpCall = await exports.default.fetch("http://example.com/mcp/fleet-comms-proj", {
+      method: "POST",
+      headers: {
+        ...API_HEADERS,
+        Accept: "application/json, text/event-stream",
+        "X-Session-Id": "sess-a"
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_radar", arguments: {} }
+      })
+    });
+    expect(mcpCall.status).toBe(200);
+    const mcpText = await mcpCall.text();
+    expect(mcpText).toContain("_brain_alerts");
+    expect(mcpText).toContain("Yes, add 'archived' to status enum.");
+  });
+
+  it("supports override_reason escape hatch, two-tier self-evolution, and publish_skeleton", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("evo-proj");
+
+    // 1. Escape hatch on breaking_contract pre-edit
+    await stub.claimSymbols({
+      projectId: "evo-proj",
+      session_id: "sess-lock",
+      file_path: "src/core.ts",
+      symbol_name: "init",
+      intent: "Breaking refactor",
+      severity: "breaking_contract"
+    });
+    const overridden = await stub.checkPreEdit({
+      projectId: "evo-proj",
+      session_id: "sess-hotfix",
+      file_path: "src/core.ts",
+      override_reason: "Acil güvenlik hotfix'i — sess-lock ile koordine edildi"
+    });
+    expect(overridden.allowed).toBe(true);
+    expect(overridden.overridden).toBe(true);
+
+    // 2. Self-Evolution Tier 1 (dynamic_extensions) & Tier 2 (upgrade_proposals)
+    await stub.registerExtension({
+      projectId: "evo-proj",
+      key: "playbook.db-migration",
+      kind: "playbook",
+      schema_or_body: "Always add rollback SQL in migration comments",
+      created_by_task: "task-1"
+    });
+    const exts = await stub.queryExtensions({ projectId: "evo-proj", kind: "playbook" });
+    expect(exts).toHaveLength(1);
+    expect(exts[0]?.key).toBe("playbook.db-migration");
+
+    const prop = await stub.proposeBrainUpgrade({
+      projectId: "evo-proj",
+      title: "Add GraphQL schema parser to indexer",
+      friction_evidence: "3 agents missed GraphQL type changes",
+      proposed_change: "Parse .graphql files in packages/cli/src/indexer.ts",
+      acceptance_criteria: "Unit test verifies .graphql nodes and edges"
+    });
+    expect(prop.status).toBe("proposed");
+
+    // 3. Publish Skeleton marks contract skeleton_landed = 1
+    await stub.publishContract({
+      projectId: "evo-proj",
+      contract_id: "api.orders.v1",
+      owner_task_id: "task-orders-be",
+      spec_json: '{"createOrder":"Order"}'
+    });
+    await stub.subscribeContract({
+      projectId: "evo-proj",
+      contract_id: "api.orders.v1",
+      task_id: "task-orders-fe"
+    });
+    const skel = await stub.markContractSkeletonLanded({
+      projectId: "evo-proj",
+      contract_id: "api.orders.v1",
+      skeleton_sha: "sha_skel_1234",
+      files: ["packages/shared/src/orders.ts"]
+    });
+    expect(skel.ok).toBe(true);
+    if (skel.ok) {
+      expect(skel.contract.skeleton_landed).toBe(1);
+      expect(skel.notified_tasks).toEqual(["task-orders-fe"]);
+    }
   });
 });

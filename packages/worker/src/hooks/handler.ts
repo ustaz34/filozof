@@ -1,5 +1,8 @@
 import {
+  type AgentMessageRecord,
   type ContractUpdateNotice,
+  type DeadEndRecord,
+  type ImpactRadiusResult,
   type SessionEnvironment,
   isLocalMemoryOrRuleFile
 } from "@agent-brain/shared";
@@ -33,6 +36,55 @@ function formatContractUpdateContext(updates: ContractUpdateNotice[]): string {
   return truncateUtf8(formatted, MAX_CONTRACT_CONTEXT_TOTAL_BYTES);
 }
 
+function formatImpactRadarContext(impact: ImpactRadiusResult): string {
+  const parts: string[] = [];
+  if (impact.direct_neighbors.length > 0) {
+    parts.push(`1-hop komşular: ${impact.direct_neighbors.slice(0, 5).join(", ")}`);
+  }
+  if (impact.transitive_neighbors.length > 0) {
+    parts.push(`2-hop komşular: ${impact.transitive_neighbors.slice(0, 4).join(", ")}`);
+  }
+  if (impact.shared_tables.length > 0) {
+    parts.push(`Ortak tablolar: ${impact.shared_tables.slice(0, 5).join(", ")}`);
+  }
+  if (impact.flows.length > 0) {
+    parts.push(`İş akışları: ${impact.flows.slice(0, 4).join(", ")}`);
+  }
+  if (parts.length === 0) return "";
+  return truncateUtf8(`[ETKİ RADARI: ${impact.file_path}] ${parts.join(" | ")}`, 768);
+}
+
+function formatDeadEndContext(deadEnds: DeadEndRecord[]): string {
+  if (deadEnds.length === 0) return "";
+  const text = deadEnds
+    .slice(0, 3)
+    .map(
+      (d) =>
+        `[BAĞIŞIKLIK UYARISI (${d.id})] Belirti: ${d.symptom} | Denenen: ${d.tried_approach} | Neden başarısız: ${d.why_failed}`
+    )
+    .join("\n");
+  return truncateUtf8(text, 1024);
+}
+
+function formatAgentMessagesContext(msgs: {
+  open_questions: AgentMessageRecord[];
+  answered_questions: AgentMessageRecord[];
+}): string {
+  const lines: string[] = [];
+  for (const q of msgs.open_questions) {
+    lines.push(
+      `[GELEN SORU (${q.id}) — Gönderen: ${q.from_task_id}] ${q.question} (Yanıtlamak için reply_agent aracını çağır)`
+    );
+  }
+  for (const a of msgs.answered_questions) {
+    lines.push(
+      `[SORU YANITI (${a.id}) — Yanıtlayan: ${a.to_task_id}] Soru: "${a.question}" -> Yanıt: "${a.answer}"`
+    );
+  }
+  if (lines.length === 0) return "";
+  return truncateUtf8(lines.join("\n"), 1024);
+}
+
 interface HookPayload {
   session_id?: string;
   task_id?: string;
@@ -41,6 +93,7 @@ interface HookPayload {
   branch?: string;
   file_path?: string;
   symbol_name?: string;
+  override_reason?: string;
   tool_name?: string;
   summary?: string;
   raw_output?: string;
@@ -184,42 +237,57 @@ export async function handleHookRequest(
 
   // 2. POST /hooks/:projectId/pre-edit
   if (hookAction === "pre-edit") {
-    const contractUpdates = await stub.consumeUnseenContractUpdates({
-      projectId,
-      session_id: sessionId,
-      task_id: body.task_id
-    });
+    const [contractUpdates, pendingMsgs] = await Promise.all([
+      stub.consumeUnseenContractUpdates({
+        projectId,
+        session_id: sessionId,
+        task_id: body.task_id
+      }),
+      stub.consumePendingAgentMessages({
+        projectId,
+        session_id: sessionId,
+        task_id: body.task_id
+      })
+    ]);
     const contractContext = formatContractUpdateContext(contractUpdates);
+    const messagesContext = formatAgentMessagesContext(pendingMsgs);
 
     const filePath = extractFilePath(body);
     if (!filePath) {
+      const preCombined = [contractContext, messagesContext].filter(Boolean).join("\n\n");
       return Response.json({
         ok: true,
         allowed: true,
         blocking_claims: [],
         advisory_notes: [],
         contract_updates: contractUpdates,
-        ...(contractContext
+        agent_messages: pendingMsgs,
+        ...(preCombined
           ? {
-              additionalContext: contractContext,
+              additionalContext: preCombined,
               hookSpecificOutput: {
                 hookEventName: "PreToolUse",
                 permissionDecision: "allow",
-                additionalContext: contractContext
+                additionalContext: preCombined
               }
             }
           : {})
       });
     }
 
-    const decision = await stub.checkPreEdit({
-      projectId,
-      session_id: sessionId,
-      file_path: filePath,
-      symbol_name: body.symbol_name ?? body.tool_input?.symbol_name
-    });
+    const [decision, cfg, impact, deadEnds] = await Promise.all([
+      stub.checkPreEdit({
+        projectId,
+        session_id: sessionId,
+        file_path: filePath,
+        symbol_name: body.symbol_name ?? body.tool_input?.symbol_name,
+        override_reason: body.override_reason
+      }),
+      stub.getProjectConfig(projectId),
+      stub.getImpactRadius({ projectId, file_path: filePath, depth: 2 }),
+      stub.consumeRelevantDeadEnds({ projectId, session_id: sessionId, file_path: filePath })
+    ]);
 
-    const cfg = await stub.getProjectConfig(projectId);
     const nudgeOnLocalMemory = cfg?.memoryPolicy?.nudgeOnLocalMemoryWrite ?? true;
     const advisoryNotes = [...decision.advisory_notes];
     if (nudgeOnLocalMemory && isLocalMemoryOrRuleFile(filePath)) {
@@ -227,6 +295,9 @@ export async function handleHookRequest(
         "Proje genelini ilgilendiren öğrenimleri yerel dosya yerine `memory_save` MCP aracına kaydet."
       );
     }
+
+    const impactContext = formatImpactRadarContext(impact);
+    const deadEndContext = formatDeadEndContext(deadEnds);
 
     if (!decision.allowed) {
       const reason = decision.blocking_claims
@@ -236,6 +307,10 @@ export async function handleHookRequest(
         )
         .join(" | ");
 
+      const extraContext = [contractContext, messagesContext, deadEndContext]
+        .filter(Boolean)
+        .join("\n\n");
+
       return Response.json({
         ok: false,
         allowed: false,
@@ -244,21 +319,28 @@ export async function handleHookRequest(
         blocking_claims: decision.blocking_claims,
         advisory_notes: advisoryNotes,
         contract_updates: contractUpdates,
-        ...(contractContext ? { additionalContext: contractContext } : {}),
+        dead_ends: deadEnds,
+        agent_messages: pendingMsgs,
+        ...(extraContext ? { additionalContext: extraContext } : {}),
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
           permissionDecision: "deny",
-          permissionDecisionReason: contractContext ? `${reason}\n\n${contractContext}` : reason
+          permissionDecisionReason: extraContext ? `${reason}\n\n${extraContext}` : reason
         }
       });
     }
 
-    const combinedContextParts = [...advisoryNotes];
-    if (contractContext) {
-      combinedContextParts.push(contractContext);
-    }
+    const combinedContextParts = [
+      ...advisoryNotes,
+      impactContext,
+      deadEndContext,
+      contractContext,
+      messagesContext
+    ].filter(Boolean);
     const additionalContext =
-      combinedContextParts.length > 0 ? combinedContextParts.join("\n") : undefined;
+      combinedContextParts.length > 0
+        ? truncateUtf8(combinedContextParts.join("\n\n"), MAX_CONTRACT_CONTEXT_TOTAL_BYTES)
+        : undefined;
 
     return Response.json({
       ok: true,
@@ -267,6 +349,9 @@ export async function handleHookRequest(
       blocking_claims: [],
       advisory_notes: advisoryNotes,
       contract_updates: contractUpdates,
+      impact_radius: impact,
+      dead_ends: deadEnds,
+      agent_messages: pendingMsgs,
       ...(additionalContext
         ? {
             additionalContext,
@@ -282,12 +367,24 @@ export async function handleHookRequest(
 
   // 3. POST /hooks/:projectId/post-tool
   if (hookAction === "post-tool") {
-    const contractUpdates = await stub.consumeUnseenContractUpdates({
-      projectId,
-      session_id: sessionId,
-      task_id: body.task_id
-    });
-    const contractContext = formatContractUpdateContext(contractUpdates);
+    const [contractUpdates, pendingMsgs] = await Promise.all([
+      stub.consumeUnseenContractUpdates({
+        projectId,
+        session_id: sessionId,
+        task_id: body.task_id
+      }),
+      stub.consumePendingAgentMessages({
+        projectId,
+        session_id: sessionId,
+        task_id: body.task_id
+      })
+    ]);
+    const combinedPostContext = [
+      formatContractUpdateContext(contractUpdates),
+      formatAgentMessagesContext(pendingMsgs)
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     if (isReadOnlyTool(body.tool_name)) {
       return Response.json({
@@ -295,12 +392,13 @@ export async function handleHookRequest(
         skipped: true,
         reason: "read_only_tool",
         contract_updates: contractUpdates,
-        ...(contractContext
+        agent_messages: pendingMsgs,
+        ...(combinedPostContext
           ? {
-              additionalContext: contractContext,
+              additionalContext: combinedPostContext,
               hookSpecificOutput: {
                 hookEventName: "PostToolUse",
-                additionalContext: contractContext
+                additionalContext: combinedPostContext
               }
             }
           : {})
@@ -334,12 +432,13 @@ export async function handleHookRequest(
     return Response.json({
       ...res,
       contract_updates: contractUpdates,
-      ...(contractContext
+      agent_messages: pendingMsgs,
+      ...(combinedPostContext
         ? {
-            additionalContext: contractContext,
+            additionalContext: combinedPostContext,
             hookSpecificOutput: {
               hookEventName: "PostToolUse",
-              additionalContext: contractContext
+              additionalContext: combinedPostContext
             }
           }
         : {})

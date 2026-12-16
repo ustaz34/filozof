@@ -3,20 +3,32 @@ import {
   type AcquireLandingResult,
   type AgentBrainConfig,
   AgentBrainConfigSchema,
+  type AgentMessageRecord,
+  type BrainAlertsEnvelope,
   type BrainEvent,
   type BrainEventType,
   type ClaimConflictWarning,
   type ClaimSeverity,
+  type CodeEdgeRecord,
+  type CodeEdgeType,
+  type CodeMapSearchResult,
+  type CodeNodeRecord,
+  type CodeNodeType,
   type ContractRecord,
   type ContractStatus,
   type ContractSubscriber,
   type ContractUpdateNotice,
   type DashboardSnapshot,
+  type DeadEndRecord,
+  type DeadEndStatus,
   DEFAULT_ALARM_INTERVAL_MS,
   DEFAULT_LANDING_TOKEN_TTL_SECONDS,
   DEFAULT_LEASE_TTL_SECONDS,
+  type DynamicExtensionRecord,
+  type ExtensionKind,
   type HandoffSnapshot,
   HandoffSnapshotSchema,
+  type ImpactRadiusResult,
   INLINE_PATCH_MAX_BYTES,
   type LandingQueueEntry,
   MAX_R2_PATCH_BYTES,
@@ -32,7 +44,11 @@ import {
   type SessionRecord,
   type SymbolClaim,
   type TaskRecord,
+  type UpgradeProposalRecord,
+  type UpgradeProposalStatus,
   type VerbatimTurn,
+  type WakeTargetKind,
+  type WakeTargetRecord,
   type WsMessage,
   matchGlob,
   normalizeRepoPath
@@ -47,9 +63,13 @@ import {
   evaluateReverifyRequirement
 } from "./landing/lanes.js";
 import {
+  rankCodeNodesLexically,
   rankMemoriesLexically,
+  removeCodeMapVectors,
   removeSupersededVector,
+  searchCodeMapVectors,
   searchVectorMatches,
+  upsertCodeMapVector,
   upsertMemoryVector
 } from "./memory/vector.js";
 import { verifyDashboardTokenValue } from "./security/auth.js";
@@ -94,13 +114,21 @@ export class ProjectBrainDO extends DurableObject<Env> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(BRAIN_SQLITE_SCHEMA);
-      // Safe online migration for existing live DO instances created before depends_on_json
-      const taskCols = this.ctx.storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(tasks)")
-        .toArray();
-      if (!taskCols.some((c) => c.name === "depends_on_json")) {
-        this.ctx.storage.sql.exec("ALTER TABLE tasks ADD COLUMN depends_on_json TEXT");
-      }
+      // Safe online migrations for existing live DO instances
+      const ensureCol = (table: string, col: string, ddlType: string) => {
+        const cols = this.ctx.storage.sql
+          .exec<{ name: string }>(`PRAGMA table_info(${table})`)
+          .toArray();
+        if (!cols.some((c) => c.name === col)) {
+          this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddlType}`);
+        }
+      };
+      ensureCol("tasks", "depends_on_json", "TEXT");
+      ensureCol("memory_items", "related_files_json", "TEXT");
+      ensureCol("memory_items", "staleness_status", "TEXT NOT NULL DEFAULT 'fresh'");
+      ensureCol("memory_items", "stale_reason", "TEXT");
+      ensureCol("contracts", "skeleton_landed", "INTEGER NOT NULL DEFAULT 0");
+      ensureCol("contracts", "skeleton_sha", "TEXT");
     });
   }
 
@@ -423,8 +451,9 @@ export class ProjectBrainDO extends DurableObject<Env> {
     session_id?: string;
     file_path: string;
     symbol_name?: string;
-  }): Promise<PreEditDecision> {
-    this.ensureProjectId(input.projectId);
+    override_reason?: string;
+  }): Promise<PreEditDecision & { overridden?: boolean }> {
+    const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
     const normFile = normalizeRepoPath(input.file_path);
     const symbolName = input.symbol_name?.trim() || "*";
@@ -472,6 +501,34 @@ export class ProjectBrainDO extends DurableObject<Env> {
       advisoryNotes.push(
         `Sıcak Dosya Notu: '${normFile}' bir append-only ortak dosyadır; mevcut satırları yeniden sıralamadan yalnızca ekleme yapın.`
       );
+    }
+
+    // Transparent escape hatch: if blocked by breaking_contract and caller supplied override_reason,
+    // log OVERRIDE_USED transparently to the event board and allow continuation.
+    const overrideReason = input.override_reason?.trim();
+    if (blockingClaims.length > 0 && overrideReason) {
+      await this.postEvent({
+        projectId,
+        from_session: callerSession || "unknown",
+        event_type: "OVERRIDE_USED",
+        target_scope: "all",
+        summary: `[KAÇIŞ KAPISI] '${callerSession || "ajan"}' oturumu '${normFile}' üzerindeki breaking_contract kilidini aştı. Gerekçe: ${overrideReason}`,
+        payload: {
+          file_path: normFile,
+          override_reason: overrideReason,
+          bypassed_claims: blockingClaims.map((c) => c.id)
+        }
+      });
+      advisoryNotes.push(
+        `[KAÇIŞ KAPISI KAYDEDİLDİ] breaking_contract kilidi override_reason ile aşıldı: "${overrideReason}"`
+      );
+      return {
+        allowed: true,
+        overridden: true,
+        blocking_claims: blockingClaims,
+        advisory_notes: advisoryNotes,
+        hot_append_only: hotAppendOnly
+      };
     }
 
     return {
@@ -537,21 +594,29 @@ export class ProjectBrainDO extends DurableObject<Env> {
     content: string;
     supersedes_id?: string;
     created_by?: string;
+    related_files?: string[];
   }): Promise<{ item: MemoryItem; vector_indexed: boolean }> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
     const id = `mem_${crypto.randomUUID().slice(0, 12)}`;
     const scope = input.scope?.trim() || "global";
+    const relatedFilesJson =
+      input.related_files && input.related_files.length > 0
+        ? JSON.stringify(
+            Array.from(new Set(input.related_files.map(normalizeRepoPath).filter(Boolean)))
+          )
+        : null;
 
     // Synchronous, atomic SQLite writes (no await between related SQL mutations!)
     this.ctx.storage.sql.exec(
-      `INSERT INTO memory_items (id, category, scope, content, status, superseded_by, created_by, created_at)
-       VALUES (?, ?, ?, ?, 'active', NULL, ?, ?)`,
+      `INSERT INTO memory_items (id, category, scope, content, status, superseded_by, created_by, related_files_json, staleness_status, stale_reason, created_at)
+       VALUES (?, ?, ?, ?, 'active', NULL, ?, ?, 'fresh', NULL, ?)`,
       id,
       input.category,
       scope,
       input.content,
       input.created_by ?? null,
+      relatedFilesJson,
       now
     );
 
@@ -1524,8 +1589,9 @@ export class ProjectBrainDO extends DurableObject<Env> {
     base_sha: string;
     origin_main_sha?: string;
     changed_files: string[];
+    override_reason?: string;
   }): Promise<AcquireLandingResult> {
-    this.ensureProjectId(input.projectId);
+    const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
     const cfg = this.getStoredConfig();
     const { effectiveLockKey, normalizedFiles } = computeEffectiveLandingRules(
@@ -1547,6 +1613,7 @@ export class ProjectBrainDO extends DurableObject<Env> {
     const queueId = `lnd_${crypto.randomUUID().slice(0, 12)}`;
 
     // Dependency-Gated Landing Check: block token if any depends_on task/contract is not 'landed'
+    // unless caller explicitly invokes the logged escape hatch via override_reason.
     const effectiveTaskId =
       input.task_id ??
       this.ctx.storage.sql
@@ -1559,37 +1626,53 @@ export class ProjectBrainDO extends DurableObject<Env> {
 
     const missingDeps = this.getTaskMissingDependencies(effectiveTaskId);
     if (missingDeps.length > 0) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'waiting_dependency', NULL, NULL, ?)`,
-        queueId,
-        input.session_id,
-        effectiveTaskId,
-        input.lane_id,
-        input.base_sha,
-        JSON.stringify(normalizedFiles),
-        now
-      );
+      const overrideReason = input.override_reason?.trim();
+      if (overrideReason) {
+        await this.postEvent({
+          projectId,
+          from_session: input.session_id,
+          event_type: "OVERRIDE_USED",
+          target_scope: "all",
+          summary: `[KAÇIŞ KAPISI] Görev '${effectiveTaskId ?? input.session_id}' bağımlılık kapısını aştı. Gerekçe: ${overrideReason}`,
+          payload: {
+            task_id: effectiveTaskId,
+            override_reason: overrideReason,
+            bypassed_dependencies: missingDeps
+          }
+        });
+      } else {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'waiting_dependency', NULL, NULL, ?)`,
+          queueId,
+          input.session_id,
+          effectiveTaskId,
+          input.lane_id,
+          input.base_sha,
+          JSON.stringify(normalizedFiles),
+          now
+        );
 
-      this.broadcastWs({
-        type: "STATE_CHANGED",
-        reason: "landing_waiting_dependency",
-        timestamp: now
-      });
+        this.broadcastWs({
+          type: "STATE_CHANGED",
+          reason: "landing_waiting_dependency",
+          timestamp: now
+        });
 
-      return {
-        queue_id: queueId,
-        status: "waiting_dependency",
-        lane_id: input.lane_id,
-        effective_lock_key: effectiveLockKey,
-        token_expires_at: null,
-        reverify_required: false,
-        missing: missingDeps,
-        reason: `Bağımlılık kapısı: henüz 'landed' olmayan bağımlılıklar var (${missingDeps
-          .map((m) => `${m.kind}:${m.id}=${m.current_status}`)
-          .join(", ")}).`,
-        latest_main_sha: latestMainSha
-      };
+        return {
+          queue_id: queueId,
+          status: "waiting_dependency",
+          lane_id: input.lane_id,
+          effective_lock_key: effectiveLockKey,
+          token_expires_at: null,
+          reverify_required: false,
+          missing: missingDeps,
+          reason: `Bağımlılık kapısı: henüz 'landed' olmayan bağımlılıklar var (${missingDeps
+            .map((m) => `${m.kind}:${m.id}=${m.current_status}`)
+            .join(", ")}).`,
+          latest_main_sha: latestMainSha
+        };
+      }
     }
 
     const { commits: commitsAfterBase, known: baseShaKnown } = this.getCommitsAfterBase(
@@ -1929,9 +2012,25 @@ export class ProjectBrainDO extends DurableObject<Env> {
                 landed_sha: input.landed_sha
               }
             });
+            await this.dispatchWake({
+              projectId,
+              event_type: "DEPENDENCY_READY",
+              task_id: candidate.task_id,
+              summary: `Görev '${candidate.task_id}' için bağımlılıklar tamamlandı (ready_to_land).`,
+              payload: {
+                task_id: candidate.task_id,
+                unlocked_by_task: entry.task_id,
+                landed_sha: input.landed_sha
+              }
+            });
           }
         }
       }
+      // Memory Decay: flag active memories referencing any file touched in this landing
+      this.markStaleMemoriesForFiles(
+        normalizedFiles,
+        `İlgili dosya(lar) main dalına inen commit (${input.landed_sha.slice(0, 8)}) ile değişti.`
+      );
       this.ctx.storage.sql.exec(
         "DELETE FROM symbol_claims WHERE session_id = ?",
         entry.session_id
@@ -2066,6 +2165,1011 @@ export class ProjectBrainDO extends DurableObject<Env> {
   }
 
   // ---------------------------------------------------------------------------
+  // 7B. v0.2.0 — Impact Radar (Code Graph + Code Map) & Memory Decay
+  // ---------------------------------------------------------------------------
+
+  private markStaleMemoriesForFiles(changedFiles: string[], reason: string): number {
+    if (changedFiles.length === 0) return 0;
+    const changedSet = new Set(changedFiles.map(normalizeRepoPath).filter(Boolean));
+    if (changedSet.size === 0) return 0;
+
+    const activeMemories = this.ctx.storage.sql
+      .exec<MemoryItem>(
+        "SELECT * FROM memory_items WHERE status = 'active' AND related_files_json IS NOT NULL"
+      )
+      .toArray();
+
+    let marked = 0;
+    for (const mem of activeMemories) {
+      let rels: string[] = [];
+      try {
+        rels = JSON.parse(mem.related_files_json ?? "[]") as string[];
+      } catch {
+        continue;
+      }
+      const hit = rels.map(normalizeRepoPath).filter((f) => changedSet.has(f));
+      if (hit.length > 0) {
+        this.ctx.storage.sql.exec(
+          `UPDATE memory_items
+           SET staleness_status = 'stale_review_needed', stale_reason = ?
+           WHERE id = ?`,
+          `${reason} [${hit.slice(0, 3).join(", ")}]`,
+          mem.id
+        );
+        marked++;
+      }
+    }
+    return marked;
+  }
+
+  async syncCodeGraph(input: {
+    projectId: string;
+    nodes: Array<{
+      node_id: string;
+      node_type: CodeNodeType;
+      path_or_name: string;
+      content_hash?: string | null;
+      summary?: string | null;
+      exports?: string[];
+    }>;
+    edges: Array<{
+      from_node: string;
+      to_node: string;
+      edge_type: CodeEdgeType;
+      metadata_json?: string | null;
+    }>;
+    deleted_paths?: string[];
+  }): Promise<{
+    upserted_nodes: number;
+    skipped_unchanged: number;
+    upserted_edges: number;
+    deleted_nodes: number;
+    stale_memories_marked: number;
+    vector_indexed: number;
+  }> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+
+    const changedFileNodes: CodeNodeRecord[] = [];
+    const changedFilePaths: string[] = [];
+    const changedFromNodes = new Set<string>();
+    let upsertedNodes = 0;
+    let skippedUnchanged = 0;
+
+    for (const n of input.nodes) {
+      const normPath =
+        n.node_type === "file" ? normalizeRepoPath(n.path_or_name) : n.path_or_name.trim();
+      const existing = this.ctx.storage.sql
+        .exec<CodeNodeRecord>("SELECT * FROM code_nodes WHERE node_id = ?", n.node_id)
+        .toArray()[0];
+
+      if (
+        existing &&
+        n.content_hash &&
+        existing.content_hash &&
+        existing.content_hash === n.content_hash
+      ) {
+        skippedUnchanged++;
+        continue;
+      }
+
+      const exportsJson = n.exports ? JSON.stringify(n.exports) : null;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO code_nodes (node_id, node_type, path_or_name, content_hash, summary, exports_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           node_type = excluded.node_type,
+           path_or_name = excluded.path_or_name,
+           content_hash = excluded.content_hash,
+           summary = excluded.summary,
+           exports_json = excluded.exports_json,
+           updated_at = excluded.updated_at`,
+        n.node_id,
+        n.node_type,
+        normPath,
+        n.content_hash ?? null,
+        n.summary ?? null,
+        exportsJson,
+        now
+      );
+
+      upsertedNodes++;
+      changedFromNodes.add(n.node_id);
+
+      if (n.node_type === "file") {
+        changedFilePaths.push(normPath);
+        changedFileNodes.push({
+          node_id: n.node_id,
+          node_type: n.node_type,
+          path_or_name: normPath,
+          content_hash: n.content_hash ?? null,
+          summary: n.summary ?? null,
+          exports_json: exportsJson,
+          updated_at: now
+        });
+      }
+    }
+
+    // Replace outgoing edges for changed file nodes
+    for (const fromId of changedFromNodes) {
+      this.ctx.storage.sql.exec("DELETE FROM code_edges WHERE from_node = ?", fromId);
+    }
+
+    let upsertedEdges = 0;
+    for (const e of input.edges) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO code_edges (from_node, to_node, edge_type, metadata_json)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(from_node, to_node, edge_type) DO UPDATE SET metadata_json = excluded.metadata_json`,
+        e.from_node,
+        e.to_node,
+        e.edge_type,
+        e.metadata_json ?? null
+      );
+      upsertedEdges++;
+    }
+
+    const deletedNodeIds: string[] = [];
+    const deletedPaths = (input.deleted_paths ?? []).map(normalizeRepoPath).filter(Boolean);
+    for (const delPath of deletedPaths) {
+      const nodeId = `file:${delPath}`;
+      this.ctx.storage.sql.exec(
+        "DELETE FROM code_edges WHERE from_node = ? OR to_node = ?",
+        nodeId,
+        nodeId
+      );
+      this.ctx.storage.sql.exec("DELETE FROM code_nodes WHERE node_id = ?", nodeId);
+      deletedNodeIds.push(nodeId);
+    }
+
+    const staleMarked = this.markStaleMemoriesForFiles(
+      [...changedFilePaths, ...deletedPaths],
+      "Kod grafı güncellendi; ilişkili dosya değişti veya silindi."
+    );
+
+    // Outside SQLite mutations: update Vectorize code_map summary cards ONLY for changed files
+    let vectorIndexed = 0;
+    for (const fileNode of changedFileNodes) {
+      const ok = await upsertCodeMapVector(this.env, projectId, fileNode);
+      if (ok) vectorIndexed++;
+    }
+    if (deletedNodeIds.length > 0) {
+      await removeCodeMapVectors(this.env, projectId, deletedNodeIds);
+    }
+
+    this.broadcastWs({
+      type: "STATE_CHANGED",
+      reason: "code_graph_synced",
+      timestamp: now
+    });
+
+    return {
+      upserted_nodes: upsertedNodes,
+      skipped_unchanged: skippedUnchanged,
+      upserted_edges: upsertedEdges,
+      deleted_nodes: deletedNodeIds.length,
+      stale_memories_marked: staleMarked,
+      vector_indexed: vectorIndexed
+    };
+  }
+
+  async getImpactRadius(input: {
+    projectId: string;
+    file_path: string;
+    depth?: number;
+  }): Promise<ImpactRadiusResult> {
+    this.ensureProjectId(input.projectId);
+    const normFile = normalizeRepoPath(input.file_path);
+    const maxDepth = Math.min(Math.max(input.depth ?? 2, 1), 2);
+    const startNodeId = `file:${normFile}`;
+
+    const allEdges = this.ctx.storage.sql
+      .exec<CodeEdgeRecord>("SELECT * FROM code_edges")
+      .toArray();
+    const allNodes = this.ctx.storage.sql
+      .exec<CodeNodeRecord>("SELECT * FROM code_nodes")
+      .toArray();
+    const nodeMap = new Map(allNodes.map((n) => [n.node_id, n]));
+
+    const visited = new Set<string>([startNodeId]);
+    let frontier = new Set<string>([startNodeId]);
+    const directNeighbors = new Set<string>();
+    const transitiveNeighbors = new Set<string>();
+    const sharedTables = new Set<string>();
+    const sharedEndpoints = new Set<string>();
+    const flows = new Set<string>();
+    const collectedEdges: CodeEdgeRecord[] = [];
+
+    for (let hop = 1; hop <= maxDepth; hop++) {
+      const nextFrontier = new Set<string>();
+      for (const edge of allEdges) {
+        let neighbor: string | null = null;
+        if (frontier.has(edge.from_node) && !visited.has(edge.to_node)) {
+          neighbor = edge.to_node;
+        } else if (frontier.has(edge.to_node) && !visited.has(edge.from_node)) {
+          neighbor = edge.from_node;
+        }
+        if (!neighbor) continue;
+
+        collectedEdges.push(edge);
+        visited.add(neighbor);
+        nextFrontier.add(neighbor);
+
+        const nodeRec = nodeMap.get(neighbor);
+        const label = nodeRec?.path_or_name ?? neighbor.replace(/^[a-z]+:/, "");
+        if (neighbor.startsWith("table:") || nodeRec?.node_type === "table") {
+          sharedTables.add(label);
+        } else if (neighbor.startsWith("endpoint:") || nodeRec?.node_type === "endpoint") {
+          sharedEndpoints.add(label);
+        } else if (neighbor.startsWith("flow:") || nodeRec?.node_type === "flow") {
+          flows.add(label);
+        } else if (neighbor.startsWith("file:") || nodeRec?.node_type === "file") {
+          if (hop === 1) directNeighbors.add(label);
+          else transitiveNeighbors.add(label);
+        }
+      }
+      frontier = nextFrontier;
+      if (frontier.size === 0) break;
+    }
+
+    // Also include matching `.agent-brain.json` configured flows
+    const cfg = this.getStoredConfig();
+    for (const fl of cfg?.flows ?? []) {
+      if (fl.paths.some((p) => matchGlob(p, normFile))) {
+        flows.add(fl.id);
+      }
+    }
+
+    return {
+      file_path: normFile,
+      depth: maxDepth,
+      direct_neighbors: Array.from(directNeighbors).sort(),
+      transitive_neighbors: Array.from(transitiveNeighbors).sort(),
+      shared_tables: Array.from(sharedTables).sort(),
+      shared_endpoints: Array.from(sharedEndpoints).sort(),
+      flows: Array.from(flows).sort(),
+      edges: collectedEdges
+    };
+  }
+
+  async searchCodeMap(input: {
+    projectId: string;
+    query: string;
+    limit?: number;
+  }): Promise<CodeMapSearchResult[]> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const limit = Math.min(Math.max(input.limit ?? 8, 1), 25);
+
+    const nodes = this.ctx.storage.sql
+      .exec<CodeNodeRecord>("SELECT * FROM code_nodes ORDER BY updated_at DESC")
+      .toArray();
+    if (nodes.length === 0) return [];
+
+    const nodeMap = new Map(nodes.map((n) => [n.node_id, n]));
+    const vecMatches = await searchCodeMapVectors(this.env, projectId, input.query, limit);
+    const lexMatches = rankCodeNodesLexically(nodes, input.query, limit);
+
+    const merged = new Map<string, { node: CodeNodeRecord; score: number }>();
+    for (const vm of vecMatches) {
+      const node = nodeMap.get(vm.nodeId);
+      if (node) merged.set(node.node_id, { node, score: vm.score });
+    }
+    for (const lm of lexMatches) {
+      const existing = merged.get(lm.node.node_id);
+      if (existing) existing.score = Math.max(existing.score, lm.score);
+      else merged.set(lm.node.node_id, lm);
+    }
+
+    return Array.from(merged.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map(({ node, score }) => {
+        let exportsList: string[] = [];
+        if (node.exports_json) {
+          try {
+            exportsList = JSON.parse(node.exports_json) as string[];
+          } catch {
+            exportsList = [];
+          }
+        }
+        return {
+          node_id: node.node_id,
+          node_type: node.node_type,
+          path_or_name: node.path_or_name,
+          summary: node.summary,
+          exports: exportsList,
+          score
+        };
+      });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7C. v0.2.0 — Event-Driven Wake-Up Dispatcher (Webhooks + Local Daemon WS)
+  // ---------------------------------------------------------------------------
+
+  async registerWakeTarget(input: {
+    projectId: string;
+    target_id?: string;
+    task_id?: string;
+    kind: WakeTargetKind;
+    endpoint_url?: string;
+    secret_header_env?: string;
+    events?: string[];
+  }): Promise<WakeTargetRecord> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const targetId = input.target_id?.trim() || `wake_${crypto.randomUUID().slice(0, 10)}`;
+    const eventsJson = JSON.stringify(
+      input.events && input.events.length > 0
+        ? input.events
+        : ["DEPENDENCY_READY", "AGENT_QUESTION", "AGENT_REPLY", "WAKE_TASK"]
+    );
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO wake_targets (target_id, task_id, kind, endpoint_url, secret_header_env, events_json, active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(target_id) DO UPDATE SET
+         task_id = excluded.task_id,
+         kind = excluded.kind,
+         endpoint_url = excluded.endpoint_url,
+         secret_header_env = excluded.secret_header_env,
+         events_json = excluded.events_json,
+         active = 1`,
+      targetId,
+      input.task_id ?? null,
+      input.kind,
+      input.endpoint_url ?? null,
+      input.secret_header_env ?? null,
+      eventsJson,
+      now
+    );
+
+    return this.ctx.storage.sql
+      .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE target_id = ?", targetId)
+      .one();
+  }
+
+  async listWakeTargets(projectId?: string): Promise<WakeTargetRecord[]> {
+    if (projectId) this.ensureProjectId(projectId);
+    return this.ctx.storage.sql
+      .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 ORDER BY created_at DESC")
+      .toArray();
+  }
+
+  async dispatchWake(input: {
+    projectId: string;
+    event_type: string;
+    task_id?: string;
+    summary: string;
+    payload?: Record<string, unknown>;
+  }): Promise<{ ws_notified: number; webhooks_attempted: number }> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+
+    // 1. Push WAKE frame over Hibernation WebSockets (reaches `agent-brain daemon` + dashboard)
+    const wakeFrame: WsMessage = {
+      type: "WAKE",
+      data: {
+        task_id: input.task_id,
+        event_type: input.event_type,
+        summary: input.summary,
+        payload: input.payload,
+        timestamp: now
+      }
+    };
+    this.broadcastWs(wakeFrame);
+    const wsNotified = this.ctx.getWebSockets().length;
+
+    // 2. Dispatch signed HTTP webhooks for matching active `wake_targets`
+    const targets = this.ctx.storage.sql
+      .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 AND kind = 'webhook'")
+      .toArray();
+
+    let webhooksAttempted = 0;
+    for (const t of targets) {
+      if (!t.endpoint_url) continue;
+      if (t.task_id && input.task_id && t.task_id !== input.task_id) continue;
+
+      let subscribedEvents: string[] = [];
+      try {
+        subscribedEvents = JSON.parse(t.events_json) as string[];
+      } catch {
+        subscribedEvents = [];
+      }
+      if (
+        subscribedEvents.length > 0 &&
+        !subscribedEvents.includes("*") &&
+        !subscribedEvents.includes(input.event_type)
+      ) {
+        continue;
+      }
+
+      webhooksAttempted++;
+      const bodyStr = JSON.stringify({
+        target_id: t.target_id,
+        project_id: input.projectId,
+        task_id: input.task_id,
+        event_type: input.event_type,
+        summary: input.summary,
+        payload: input.payload ?? {},
+        timestamp: now
+      });
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-AgentBrain-Event": input.event_type
+      };
+
+      const secretEnvName = t.secret_header_env?.trim() || "WAKE_WEBHOOK_SECRET";
+      const secretVal =
+        typeof this.env[secretEnvName] === "string" ? (this.env[secretEnvName] as string) : null;
+      if (secretVal) {
+        const key = await crypto.subtle.importKey(
+          "raw",
+          utf8Encoder.encode(secretVal),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"]
+        );
+        const sig = await crypto.subtle.sign("HMAC", key, utf8Encoder.encode(bodyStr));
+        const hex = Array.from(new Uint8Array(sig))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        headers["X-AgentBrain-Signature"] = `sha256=${hex}`;
+      }
+
+      try {
+        await fetch(t.endpoint_url, {
+          method: "POST",
+          headers,
+          body: bodyStr
+        });
+      } catch {
+        // Non-fatal; webhook endpoint unreachable should never break DO coordination
+      }
+    }
+
+    return { ws_notified: wsNotified, webhooks_attempted: webhooksAttempted };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7D. v0.2.0 — Two-Tier Controlled Self-Evolution
+  // ---------------------------------------------------------------------------
+
+  async registerExtension(input: {
+    projectId: string;
+    key: string;
+    kind: ExtensionKind;
+    schema_or_body: string;
+    created_by_task?: string;
+  }): Promise<DynamicExtensionRecord> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO dynamic_extensions (key, kind, schema_or_body, created_by_task, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         kind = excluded.kind,
+         schema_or_body = excluded.schema_or_body,
+         created_by_task = COALESCE(excluded.created_by_task, dynamic_extensions.created_by_task),
+         updated_at = excluded.updated_at`,
+      input.key.trim(),
+      input.kind,
+      input.schema_or_body,
+      input.created_by_task ?? null,
+      now
+    );
+
+    const rec = this.ctx.storage.sql
+      .exec<DynamicExtensionRecord>(
+        "SELECT * FROM dynamic_extensions WHERE key = ?",
+        input.key.trim()
+      )
+      .one();
+
+    this.broadcastWs({
+      type: "STATE_CHANGED",
+      reason: "extension_registered",
+      timestamp: now
+    });
+    return rec;
+  }
+
+  async queryExtensions(input?: {
+    projectId?: string;
+    kind?: ExtensionKind;
+    key_prefix?: string;
+  }): Promise<DynamicExtensionRecord[]> {
+    if (input?.projectId) this.ensureProjectId(input.projectId);
+    let rows = this.ctx.storage.sql
+      .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC")
+      .toArray();
+    if (input?.kind) {
+      rows = rows.filter((r) => r.kind === input.kind);
+    }
+    if (input?.key_prefix) {
+      rows = rows.filter((r) => r.key.startsWith(input.key_prefix!));
+    }
+    return rows;
+  }
+
+  async proposeBrainUpgrade(input: {
+    projectId: string;
+    title: string;
+    friction_evidence: string;
+    proposed_change: string;
+    acceptance_criteria: string;
+    created_by?: string;
+  }): Promise<UpgradeProposalRecord> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const id = `upg_${crypto.randomUUID().slice(0, 10)}`;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO upgrade_proposals (id, title, friction_evidence, proposed_change, acceptance_criteria, status, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?)`,
+      id,
+      input.title.trim(),
+      input.friction_evidence.trim(),
+      input.proposed_change.trim(),
+      input.acceptance_criteria.trim(),
+      input.created_by ?? null,
+      now
+    );
+
+    const rec = this.ctx.storage.sql
+      .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals WHERE id = ?", id)
+      .one();
+
+    await this.postEvent({
+      projectId,
+      from_session: input.created_by ?? "agent",
+      event_type: "UPGRADE_PROPOSED",
+      target_scope: "all",
+      summary: `[ÖZ-EVRİM ÖNERİSİ] ${rec.title} (PR/Test kapısından geçirilerek bakımcı ajana atanabilir)`,
+      payload: { proposal_id: rec.id }
+    });
+
+    return rec;
+  }
+
+  async updateUpgradeProposalStatus(input: {
+    projectId: string;
+    id: string;
+    status: UpgradeProposalStatus;
+  }): Promise<UpgradeProposalRecord | null> {
+    this.ensureProjectId(input.projectId);
+    const existing = this.ctx.storage.sql
+      .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals WHERE id = ?", input.id)
+      .toArray()[0];
+    if (!existing) return null;
+
+    this.ctx.storage.sql.exec(
+      "UPDATE upgrade_proposals SET status = ? WHERE id = ?",
+      input.status,
+      input.id
+    );
+    const updated = this.ctx.storage.sql
+      .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals WHERE id = ?", input.id)
+      .one();
+
+    this.broadcastWs({
+      type: "STATE_CHANGED",
+      reason: "upgrade_proposal_updated",
+      timestamp: Date.now()
+    });
+    return updated;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7E. v0.2.0 — Fleet-Wide Immunity (Dead-Ends) & Inter-Agent Q&A & Skeleton
+  // ---------------------------------------------------------------------------
+
+  async reportDeadEnd(input: {
+    projectId: string;
+    task_id?: string;
+    session_id?: string;
+    scope_paths: string[];
+    symptom: string;
+    tried_approach: string;
+    why_failed: string;
+  }): Promise<DeadEndRecord> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const id = `de_${crypto.randomUUID().slice(0, 10)}`;
+    const normPaths = Array.from(new Set(input.scope_paths.map(normalizeRepoPath).filter(Boolean)));
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO dead_ends (id, task_id, session_id, scope_paths_json, symptom, tried_approach, why_failed, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+      id,
+      input.task_id ?? null,
+      input.session_id ?? null,
+      JSON.stringify(normPaths),
+      input.symptom.trim(),
+      input.tried_approach.trim(),
+      input.why_failed.trim(),
+      now
+    );
+
+    // Reporter already knows about their own dead-end
+    if (input.session_id) {
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO dead_end_seen (dead_end_id, session_id, seen_at) VALUES (?, ?, ?)",
+        id,
+        input.session_id,
+        now
+      );
+    }
+
+    const rec = this.ctx.storage.sql
+      .exec<DeadEndRecord>("SELECT * FROM dead_ends WHERE id = ?", id)
+      .one();
+
+    await this.postEvent({
+      projectId,
+      from_session: input.session_id ?? input.task_id ?? "agent",
+      event_type: "DEAD_END_REPORTED",
+      target_scope: "all",
+      summary: `[BAĞIŞIKLIK] Elenen yol bildirildi (${normPaths.slice(0, 2).join(", ")}): ${rec.symptom}`,
+      payload: { dead_end_id: rec.id, scope_paths: normPaths }
+    });
+
+    return rec;
+  }
+
+  async listDeadEnds(input?: {
+    projectId?: string;
+    status?: DeadEndStatus;
+    file_path?: string;
+  }): Promise<DeadEndRecord[]> {
+    if (input?.projectId) this.ensureProjectId(input.projectId);
+    let rows = this.ctx.storage.sql
+      .exec<DeadEndRecord>("SELECT * FROM dead_ends ORDER BY created_at DESC LIMIT 100")
+      .toArray();
+    if (input?.status) {
+      rows = rows.filter((r) => r.status === input.status);
+    }
+    if (input?.file_path) {
+      const norm = normalizeRepoPath(input.file_path);
+      rows = rows.filter((r) => {
+        try {
+          const paths = JSON.parse(r.scope_paths_json) as string[];
+          return paths.some((p) => p === norm || matchGlob(p, norm));
+        } catch {
+          return false;
+        }
+      });
+    }
+    return rows;
+  }
+
+  async consumeRelevantDeadEnds(input: {
+    projectId: string;
+    session_id: string;
+    file_path?: string;
+  }): Promise<DeadEndRecord[]> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+
+    const active = this.ctx.storage.sql
+      .exec<DeadEndRecord>("SELECT * FROM dead_ends WHERE status = 'active' ORDER BY created_at DESC")
+      .toArray();
+    if (active.length === 0) return [];
+
+    const seenRows = this.ctx.storage.sql
+      .exec<{ dead_end_id: string }>(
+        "SELECT dead_end_id FROM dead_end_seen WHERE session_id = ?",
+        input.session_id
+      )
+      .toArray();
+    const seenSet = new Set(seenRows.map((r) => r.dead_end_id));
+
+    const matchTargets = new Set<string>();
+    if (input.file_path) {
+      const norm = normalizeRepoPath(input.file_path);
+      matchTargets.add(norm);
+      const impact = await this.getImpactRadius({ projectId, file_path: norm, depth: 1 });
+      for (const nb of impact.direct_neighbors) {
+        matchTargets.add(normalizeRepoPath(nb));
+      }
+    }
+
+    const matched: DeadEndRecord[] = [];
+    for (const de of active) {
+      if (seenSet.has(de.id)) continue;
+      if (input.file_path) {
+        let scopes: string[] = [];
+        try {
+          scopes = JSON.parse(de.scope_paths_json) as string[];
+        } catch {
+          scopes = [];
+        }
+        const overlaps = scopes.some((sp) => {
+          const normSp = normalizeRepoPath(sp);
+          for (const t of matchTargets) {
+            if (normSp === t || matchGlob(normSp, t)) return true;
+          }
+          return false;
+        });
+        if (!overlaps) continue;
+      }
+
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO dead_end_seen (dead_end_id, session_id, seen_at) VALUES (?, ?, ?)",
+        de.id,
+        input.session_id,
+        now
+      );
+      matched.push(de);
+    }
+
+    return matched;
+  }
+
+  async askAgent(input: {
+    projectId: string;
+    from_task_id: string;
+    to_task_id: string;
+    question: string;
+    session_id?: string;
+  }): Promise<AgentMessageRecord> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const id = `msg_${crypto.randomUUID().slice(0, 10)}`;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO agent_messages (id, from_task_id, to_task_id, question, answer, status, delivered_to_target, delivered_to_sender, created_at, answered_at)
+       VALUES (?, ?, ?, ?, NULL, 'open', 0, 0, ?, NULL)`,
+      id,
+      input.from_task_id.trim(),
+      input.to_task_id.trim(),
+      input.question.trim(),
+      now
+    );
+
+    const rec = this.ctx.storage.sql
+      .exec<AgentMessageRecord>("SELECT * FROM agent_messages WHERE id = ?", id)
+      .one();
+
+    await this.postEvent({
+      projectId,
+      from_session: input.session_id ?? input.from_task_id,
+      event_type: "AGENT_QUESTION",
+      target_scope: rec.to_task_id,
+      summary: `[SORU -> ${rec.to_task_id}] (${rec.from_task_id}): ${rec.question}`,
+      payload: { message_id: rec.id, from_task_id: rec.from_task_id, to_task_id: rec.to_task_id }
+    });
+
+    await this.dispatchWake({
+      projectId,
+      event_type: "AGENT_QUESTION",
+      task_id: rec.to_task_id,
+      summary: `Görev '${rec.from_task_id}' soru sordu: ${rec.question}`,
+      payload: { message_id: rec.id, from_task_id: rec.from_task_id }
+    });
+
+    return rec;
+  }
+
+  async replyAgent(input: {
+    projectId: string;
+    message_id: string;
+    answer: string;
+    session_id?: string;
+  }): Promise<{ ok: true; message: AgentMessageRecord } | { ok: false; error: string }> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const existing = this.ctx.storage.sql
+      .exec<AgentMessageRecord>("SELECT * FROM agent_messages WHERE id = ?", input.message_id)
+      .toArray()[0];
+    if (!existing) {
+      return { ok: false, error: `Mesaj bulunamadı: '${input.message_id}'` };
+    }
+
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `UPDATE agent_messages
+       SET answer = ?, status = 'answered', answered_at = ?, delivered_to_target = 1, delivered_to_sender = 0
+       WHERE id = ?`,
+      input.answer.trim(),
+      now,
+      input.message_id
+    );
+
+    const updated = this.ctx.storage.sql
+      .exec<AgentMessageRecord>("SELECT * FROM agent_messages WHERE id = ?", input.message_id)
+      .one();
+
+    await this.postEvent({
+      projectId,
+      from_session: input.session_id ?? updated.to_task_id,
+      event_type: "AGENT_REPLY",
+      target_scope: updated.from_task_id,
+      summary: `[YANIT -> ${updated.from_task_id}] (${updated.to_task_id}): ${updated.answer}`,
+      payload: { message_id: updated.id, from_task_id: updated.from_task_id, to_task_id: updated.to_task_id }
+    });
+
+    await this.dispatchWake({
+      projectId,
+      event_type: "AGENT_REPLY",
+      task_id: updated.from_task_id,
+      summary: `Görev '${updated.to_task_id}' sorunuza yanıt verdi: ${updated.answer}`,
+      payload: { message_id: updated.id }
+    });
+
+    return { ok: true, message: updated };
+  }
+
+  async consumePendingAgentMessages(input: {
+    projectId: string;
+    session_id?: string;
+    task_id?: string;
+  }): Promise<{ open_questions: AgentMessageRecord[]; answered_questions: AgentMessageRecord[] }> {
+    this.ensureProjectId(input.projectId);
+    let effectiveTaskId = input.task_id?.trim() || null;
+    if (!effectiveTaskId && input.session_id) {
+      effectiveTaskId =
+        this.ctx.storage.sql
+          .exec<{ task_id: string | null }>(
+            "SELECT task_id FROM sessions WHERE session_id = ?",
+            input.session_id
+          )
+          .toArray()[0]?.task_id ?? null;
+    }
+    if (!effectiveTaskId) {
+      return { open_questions: [], answered_questions: [] };
+    }
+
+    const openQuestions = this.ctx.storage.sql
+      .exec<AgentMessageRecord>(
+        `SELECT * FROM agent_messages
+         WHERE to_task_id = ? AND status = 'open' AND delivered_to_target = 0
+         ORDER BY created_at ASC`,
+        effectiveTaskId
+      )
+      .toArray();
+    for (const q of openQuestions) {
+      this.ctx.storage.sql.exec(
+        "UPDATE agent_messages SET delivered_to_target = 1 WHERE id = ?",
+        q.id
+      );
+    }
+
+    const answeredQuestions = this.ctx.storage.sql
+      .exec<AgentMessageRecord>(
+        `SELECT * FROM agent_messages
+         WHERE from_task_id = ? AND status = 'answered' AND delivered_to_sender = 0
+         ORDER BY answered_at ASC`,
+        effectiveTaskId
+      )
+      .toArray();
+    for (const a of answeredQuestions) {
+      this.ctx.storage.sql.exec(
+        "UPDATE agent_messages SET delivered_to_sender = 1 WHERE id = ?",
+        a.id
+      );
+    }
+
+    return { open_questions: openQuestions, answered_questions: answeredQuestions };
+  }
+
+  async markContractSkeletonLanded(input: {
+    projectId: string;
+    contract_id: string;
+    skeleton_sha: string;
+    files: string[];
+    session_id?: string;
+  }): Promise<{ ok: true; contract: ContractRecord; notified_tasks: string[] } | { ok: false; error: string }> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const existing = this.ctx.storage.sql
+      .exec<ContractRecord>("SELECT * FROM contracts WHERE contract_id = ?", input.contract_id)
+      .toArray()[0];
+    if (!existing) {
+      return { ok: false, error: `Sözleşme bulunamadı: '${input.contract_id}'` };
+    }
+
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE contracts SET skeleton_landed = 1, skeleton_sha = ?, updated_at = ? WHERE contract_id = ?",
+      input.skeleton_sha,
+      now,
+      input.contract_id
+    );
+
+    const updated = this.ctx.storage.sql
+      .exec<ContractRecord>("SELECT * FROM contracts WHERE contract_id = ?", input.contract_id)
+      .one();
+
+    const subs = this.ctx.storage.sql
+      .exec<ContractSubscriber>(
+        "SELECT * FROM contract_subscribers WHERE contract_id = ?",
+        input.contract_id
+      )
+      .toArray();
+    const notified = subs.map((s) => s.task_id);
+
+    await this.postEvent({
+      projectId,
+      from_session: input.session_id ?? existing.owner_task_id,
+      event_type: "SKELETON_LANDED",
+      target_scope: "all",
+      summary: `[İSKELET İNDİ] Sözleşme '${input.contract_id}' iskelet dosyaları main'e indi (${input.skeleton_sha.slice(0, 8)}): ${input.files.join(", ")}`,
+      payload: {
+        contract_id: input.contract_id,
+        skeleton_sha: input.skeleton_sha,
+        files: input.files,
+        notified_tasks: notified
+      }
+    });
+
+    this.broadcastWs({
+      type: "STATE_CHANGED",
+      reason: "skeleton_landed",
+      timestamp: now
+    });
+
+    return { ok: true, contract: updated, notified_tasks: notified };
+  }
+
+  /**
+   * Compact piggyback alert envelope attached to every MCP tool response (`_brain_alerts`)
+   * so agents stay coordinated even when HTTP hooks are unavailable (e.g. cloud sessions).
+   */
+  async consumeBrainAlerts(input: {
+    projectId: string;
+    session_id?: string;
+    task_id?: string;
+  }): Promise<BrainAlertsEnvelope | null> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const contractUpdates = await this.consumeUnseenContractUpdates({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const msgs = await this.consumePendingAgentMessages({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const deadEnds = input.session_id
+      ? await this.consumeRelevantDeadEnds({
+          projectId,
+          session_id: input.session_id
+        })
+      : [];
+
+    const alerts: BrainAlertsEnvelope = {};
+    if (contractUpdates.length > 0) {
+      alerts.contract_updates = contractUpdates;
+    }
+    if (msgs.open_questions.length > 0) {
+      alerts.open_questions = msgs.open_questions.map((q) => ({
+        id: q.id,
+        from_task_id: q.from_task_id,
+        question: q.question
+      }));
+    }
+    if (msgs.answered_questions.length > 0) {
+      alerts.answered_questions = msgs.answered_questions.map((a) => ({
+        id: a.id,
+        to_task_id: a.to_task_id,
+        question: a.question,
+        answer: a.answer ?? ""
+      }));
+    }
+    if (deadEnds.length > 0) {
+      alerts.dead_ends = deadEnds.slice(0, 3).map((d) => ({
+        id: d.id,
+        symptom: d.symptom,
+        tried_approach: d.tried_approach,
+        why_failed: d.why_failed
+      }));
+    }
+
+    return Object.keys(alerts).length > 0 ? alerts : null;
+  }
+
+  // ---------------------------------------------------------------------------
   // 8. Dashboard Snapshot & WebSocket Hibernation API
   // ---------------------------------------------------------------------------
 
@@ -2113,6 +3217,27 @@ export class ProjectBrainDO extends DurableObject<Env> {
       })),
       landing_queue: this.ctx.storage.sql
         .exec<LandingQueueEntry>("SELECT * FROM landing_queue ORDER BY created_at DESC LIMIT 30")
+        .toArray(),
+      code_nodes: this.ctx.storage.sql
+        .exec<CodeNodeRecord>("SELECT * FROM code_nodes ORDER BY updated_at DESC LIMIT 200")
+        .toArray(),
+      code_edges: this.ctx.storage.sql
+        .exec<CodeEdgeRecord>("SELECT * FROM code_edges LIMIT 400")
+        .toArray(),
+      dead_ends: this.ctx.storage.sql
+        .exec<DeadEndRecord>("SELECT * FROM dead_ends ORDER BY created_at DESC LIMIT 50")
+        .toArray(),
+      agent_messages: this.ctx.storage.sql
+        .exec<AgentMessageRecord>("SELECT * FROM agent_messages ORDER BY created_at DESC LIMIT 50")
+        .toArray(),
+      upgrade_proposals: this.ctx.storage.sql
+        .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals ORDER BY created_at DESC LIMIT 30")
+        .toArray(),
+      dynamic_extensions: this.ctx.storage.sql
+        .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC LIMIT 50")
+        .toArray(),
+      wake_targets: this.ctx.storage.sql
+        .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 ORDER BY created_at DESC LIMIT 30")
         .toArray(),
       timestamp: now
     };

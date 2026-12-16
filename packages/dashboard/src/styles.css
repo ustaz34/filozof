@@ -338,6 +338,66 @@ th {
   padding: 14px;
 }
 
+.tab-bar {
+  display: flex;
+  gap: 1px;
+  background: var(--grid-line);
+}
+
+.tab-btn {
+  flex: 1;
+  background: var(--surface);
+  color: var(--fg-muted);
+  border: none;
+  padding: 10px 14px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 700;
+}
+
+.tab-panel {
+  display: none;
+}
+
+.tab-panel.active {
+  display: grid;
+}
+
+.graph-layout {
+  grid-template-columns: 2fr 1fr;
+  gap: 1px;
+  background: var(--grid-line);
+}
+
+.graph-canvas-wrap {
+  background: #080808;
+  padding: 10px;
+  overflow: auto;
+}
+
+#live-graph-svg {
+  width: 100%;
+  min-height: 460px;
+  display: block;
+}
+
+.graph-node {
+  cursor: pointer;
+}
+
+.graph-node:hover rect {
+  stroke: var(--beacon);
+  stroke-width: 2;
+}
+
 @media (max-width: 1024px) {
   .topbar {
     grid-template-columns: 1fr;
@@ -345,7 +405,8 @@ th {
   .kpi-grid {
     grid-template-columns: repeat(2, 1fr);
   }
-  .blueprint-grid {
+  .blueprint-grid,
+  .graph-layout {
     grid-template-columns: 1fr;
   }
 }

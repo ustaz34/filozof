@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PROTOCOL_VERSION = "1.0.0" as const;
+export const PROTOCOL_VERSION = "0.2.0" as const;
 export const DEFAULT_LEASE_TTL_SECONDS = 900;
 export const DEFAULT_LANDING_TOKEN_TTL_SECONDS = 60;
 export const DEFAULT_ALARM_INTERVAL_MS = 60_000;
@@ -46,6 +46,13 @@ export const BrainEventTypeSchema = z.enum([
   "INTERFACE_CHANGED",
   "CONTRACT_UPDATED",
   "DEPENDENCY_READY",
+  "AGENT_QUESTION",
+  "AGENT_REPLY",
+  "WAKE_TASK",
+  "DEAD_END_REPORTED",
+  "SKELETON_LANDED",
+  "OVERRIDE_USED",
+  "UPGRADE_PROPOSED",
   "BLOCKED",
   "LANDED",
   "HANDOFF",
@@ -74,6 +81,9 @@ export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
 export const MemoryStatusSchema = z.enum(["active", "superseded"]);
 export type MemoryStatus = z.infer<typeof MemoryStatusSchema>;
 
+export const MemoryStalenessSchema = z.enum(["fresh", "stale_review_needed"]);
+export type MemoryStaleness = z.infer<typeof MemoryStalenessSchema>;
+
 export type MemoryItem = {
   id: string;
   category: MemoryCategory;
@@ -82,6 +92,9 @@ export type MemoryItem = {
   status: MemoryStatus;
   superseded_by: string | null;
   created_by: string | null;
+  related_files_json: string | null;
+  staleness_status: MemoryStaleness;
+  stale_reason: string | null;
   created_at: number;
 };
 
@@ -118,6 +131,8 @@ export type ContractRecord = {
   version: number;
   status: ContractStatus;
   spec_json: string;
+  skeleton_landed: number;
+  skeleton_sha: string | null;
   updated_at: number;
 };
 
@@ -201,6 +216,132 @@ export interface AcquireLandingResult {
   latest_main_sha: string | null;
 }
 
+export const CodeNodeTypeSchema = z.enum(["file", "table", "endpoint", "event", "flow"]);
+export type CodeNodeType = z.infer<typeof CodeNodeTypeSchema>;
+
+export const CodeEdgeTypeSchema = z.enum([
+  "imports",
+  "touches_table",
+  "calls_endpoint",
+  "emits_event",
+  "in_flow"
+]);
+export type CodeEdgeType = z.infer<typeof CodeEdgeTypeSchema>;
+
+export type CodeNodeRecord = {
+  node_id: string;
+  node_type: CodeNodeType;
+  path_or_name: string;
+  content_hash: string | null;
+  summary: string | null;
+  exports_json: string | null;
+  updated_at: number;
+};
+
+export type CodeEdgeRecord = {
+  from_node: string;
+  to_node: string;
+  edge_type: CodeEdgeType;
+  metadata_json: string | null;
+};
+
+export interface ImpactRadiusResult {
+  file_path: string;
+  depth: number;
+  direct_neighbors: string[];
+  transitive_neighbors: string[];
+  shared_tables: string[];
+  shared_endpoints: string[];
+  flows: string[];
+  edges: CodeEdgeRecord[];
+}
+
+export interface CodeMapSearchResult {
+  node_id: string;
+  node_type: CodeNodeType;
+  path_or_name: string;
+  summary: string | null;
+  exports: string[];
+  score: number;
+}
+
+export const WakeTargetKindSchema = z.enum(["webhook", "daemon_ws"]);
+export type WakeTargetKind = z.infer<typeof WakeTargetKindSchema>;
+
+export type WakeTargetRecord = {
+  target_id: string;
+  task_id: string | null;
+  kind: WakeTargetKind;
+  endpoint_url: string | null;
+  secret_header_env: string | null;
+  events_json: string;
+  active: number;
+  created_at: number;
+};
+
+export const ExtensionKindSchema = z.enum(["protocol", "playbook", "kv_state"]);
+export type ExtensionKind = z.infer<typeof ExtensionKindSchema>;
+
+export type DynamicExtensionRecord = {
+  key: string;
+  kind: ExtensionKind;
+  schema_or_body: string;
+  created_by_task: string | null;
+  updated_at: number;
+};
+
+export const UpgradeProposalStatusSchema = z.enum(["proposed", "assigned", "merged", "rejected"]);
+export type UpgradeProposalStatus = z.infer<typeof UpgradeProposalStatusSchema>;
+
+export type UpgradeProposalRecord = {
+  id: string;
+  title: string;
+  friction_evidence: string;
+  proposed_change: string;
+  acceptance_criteria: string;
+  status: UpgradeProposalStatus;
+  created_by: string | null;
+  created_at: number;
+};
+
+export const DeadEndStatusSchema = z.enum(["active", "resolved"]);
+export type DeadEndStatus = z.infer<typeof DeadEndStatusSchema>;
+
+export type DeadEndRecord = {
+  id: string;
+  task_id: string | null;
+  session_id: string | null;
+  scope_paths_json: string;
+  symptom: string;
+  tried_approach: string;
+  why_failed: string;
+  status: DeadEndStatus;
+  created_at: number;
+};
+
+export const AgentMessageStatusSchema = z.enum(["open", "answered"]);
+export type AgentMessageStatus = z.infer<typeof AgentMessageStatusSchema>;
+
+export type AgentMessageRecord = {
+  id: string;
+  from_task_id: string;
+  to_task_id: string;
+  question: string;
+  answer: string | null;
+  status: AgentMessageStatus;
+  delivered_to_target: number;
+  delivered_to_sender: number;
+  created_at: number;
+  answered_at: number | null;
+};
+
+export interface BrainAlertsEnvelope {
+  contract_updates?: ContractUpdateNotice[];
+  open_questions?: Array<{ id: string; from_task_id: string; question: string }>;
+  answered_questions?: Array<{ id: string; to_task_id: string; question: string; answer: string }>;
+  dead_ends?: Array<{ id: string; symptom: string; tried_approach: string; why_failed: string }>;
+}
+
 export interface DashboardSnapshot {
   project_id: string;
   latest_main_sha: string | null;
@@ -211,11 +352,29 @@ export interface DashboardSnapshot {
   tasks: TaskRecord[];
   contracts: Array<ContractRecord & { subscribers: string[] }>;
   landing_queue: LandingQueueEntry[];
+  code_nodes: CodeNodeRecord[];
+  code_edges: CodeEdgeRecord[];
+  dead_ends: DeadEndRecord[];
+  agent_messages: AgentMessageRecord[];
+  upgrade_proposals: UpgradeProposalRecord[];
+  dynamic_extensions: DynamicExtensionRecord[];
+  wake_targets: WakeTargetRecord[];
   timestamp: number;
 }
 
 export type WsMessage =
   | { type: "SNAPSHOT"; data: DashboardSnapshot }
   | { type: "EVENT"; data: BrainEvent }
+  | {
+      type: "WAKE";
+      data: {
+        target_id?: string;
+        task_id?: string;
+        event_type: string;
+        summary: string;
+        payload?: Record<string, unknown>;
+        timestamp: number;
+      };
+    }
   | { type: "STATE_CHANGED"; reason: string; timestamp: number }
   | { type: "PONG"; timestamp: number };

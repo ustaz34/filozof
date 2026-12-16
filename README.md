@@ -33,9 +33,9 @@ flowchart LR
 | Paket | Açıklama |
 | --- | --- |
 | `packages/shared` | Ortak TypeScript tipleri, `.agent-brain.json` ve `HandoffSnapshot` Zod şemaları, şerit sınıflandırıcı (`classifyChangedFiles`). |
-| `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 10 Remote MCP aracı (`createMcpHandler`), HTTP Hooks, Workers AI + Vectorize ortak hafıza. |
-| `packages/cli` | Evrensel CLI (`init`, `worktree`, `status`, `handoff`, `resume`, `land`, `config-sync`). |
-| `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" izleme ve hafıza düzenleme arayüzü. |
+| `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 23 Remote MCP aracı (`createMcpHandler` + `_brain_alerts` zarfı), HTTP Hooks, Workers AI + Vectorize ortak hafıza & kod haritası. |
+| `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `migrate-memory`, `config-sync`). |
+| `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" izleme, sıfır bağımlılıklı etkileşimli SVG Canlı Harita ve Öz-Evrim / Bağışıklık paneli. |
 | `templates/` | Herhangi bir repoya kopyalanabilecek `.agent-brain.json`, `.mcp.json` ve `.claude/settings.json` şablonları. |
 
 ---
@@ -115,18 +115,52 @@ npx agent-brain migrate-memory --yes
 # 1. Yeni görev için izole git worktree + wip/<task-id> dalı aç
 agent-brain worktree auth-refactor
 
-# 2. Canlı aktif oturumları, sembol radarını ve iniş kuyruğunu gör
+# 2. Artımlı Kod Grafiği & Etki Radarını senkronize et (land sonrası otomatik güncellenir)
+agent-brain index
+
+# 3. Canlı aktif oturumları, sembol radarını, sözleşmeleri ve iniş kuyruğunu gör
 agent-brain status
 
-# 3. Hesap limiti dolduğunda veya makine değiştirirken kesintisiz devir (handoff)
+# 4. Hesap limiti dolduğunda veya makine değiştirirken kesintisiz devir (handoff)
 agent-brain handoff auth-refactor --goal "OAuth yenileme akışı" --next "Token testini ekle"
 
-# 4. Başka oturum/makineden tam kaldığın satırdan devral
+# 5. Başka oturum/makineden tam kaldığın satırdan devral
 agent-brain resume auth-refactor --apply-patch
 
-# 5. PR'sız paralel şerit testi + 30sn atomik Landing Token + main'e push
+# 6. Sözleşme sahibi olarak yalnızca tip/arayüz iskeletini hızlıca main'e indir
+agent-brain publish-skeleton api-auth-v1 src/types/auth.ts
+
+# 7. PR'sız paralel şerit testi + atomik Landing Token + main'e push + artımlı index
 agent-brain land
+# (Acil ve şeffaf kaçış kapısı gerekirse: agent-brain land --override-reason "Acil hotfix")
+
+# 8. Yerel olay-güdümlü uyandırma (Wake-Up) dinleyicisi
+agent-brain daemon --task auth-refactor
 ```
+
+---
+
+## v0.2.0 Özellikleri
+
+### 1. Etki Radarı (Code Graph + Code Map) & Bayat Hafıza (Memory Decay)
+* **Yerel Artımlı Kod Tarayıcı (`agent-brain index [--full]`):** TS/JS/TSX/SQL dosyalarından statik olarak `import`/`export`, Supabase/SQL tablo referansları (`.from()`, `CREATE TABLE`, `.rpc()`), API/Edge Function uç noktaları ve `.agent-brain.json` içindeki opsiyonel `flows` iş akışlarını çıkarır; yalnızca `content_hash` değişen düğümleri DO SQLite + Vectorize (`kind: "code_map"`) üzerine senkronize eder.
+* **Otomatik Etki Enjeksiyonu & MCP:** `PreToolUse` hook'u düzenlenen dosyanın 1–2 hop etki komşularını bloklamadan `[ETKİ RADARI]` notu olarak ekler. Ajanlar ayrıca `get_impact_radius(file_path, depth?)` ve `search_code_map(query)` MCP araçlarını kullanabilir.
+* **Bayat Hafıza (Memory Decay):** `memory_save` ile `related_files` ilişkilendirilen hafıza kayıtları, ilgili dosyalar `land` veya `graph/sync` sırasında değiştiğinde ya da silindiğinde otomatik `stale_review_needed` olarak işaretlenir ve `memory_search` ile Mission Control panelinde uyarı rozetiyle gösterilir.
+
+### 2. Hook'tan Bağımsız Sürekli İletişim, Uyandırma & Kaçış Kapısı
+* **MCP `_brain_alerts` Piggyback Zarfı:** Tüm 23 MCP aracı, görülmemiş sözleşme güncellemeleri, gelen sorular ve ilgili dead-end uyarılarını yanıt gövdesine kısa `_brain_alerts` zarfıyla ekler — HTTP hook'ların düştüğü bulut oturumlarında bile koordinasyon kopmaz.
+* **Olay Güdümlü Uyandırma (`wake_targets` + `agent-brain daemon`):** `DEPENDENCY_READY`, `AGENT_QUESTION` ve `WAKE_TASK` olaylarında DO, bağlı yerel `agent-brain daemon` WebSocket istemcilerine veya HMAC-SHA256 imzalı bulut webhook hedeflerine anlık uyandırma sinyali gönderir.
+* **Gevşek Kontrol & Kayıtlı Kaçış Kapısı:** `checkPreEdit` varsayılan olarak advisory odaklı çalışır; yalnızca `breaking_contract` (locked) veya eksik `depends_on` inişinde bloklar. Bloklanan durumlarda ajan `override_reason` belirterek şeffaf biçimde devam edebilir (`OVERRIDE_USED` olayı panoya ve WebSocket akışına düşer).
+
+### 3. İki Kademeli Kontrollü Öz-Evrim (Self-Evolution)
+* **Kademe 1 (Çalışma Zamanı — `dynamic_extensions`):** Ajanlar kod deploy etmeden `register_extension` ve `query_extensions` MCP araçlarıyla yeni koordinasyon protokolleri, playbook'lar ve paylaşımlı KV durumları tanımlayabilir.
+* **Kademe 2 (Kod Evrimi — `upgrade_proposals`):** Ajanlar tekrar eden sürtünmeleri `propose_brain_upgrade(title, friction_evidence, proposed_change, acceptance_criteria)` ile önerir. Mission Control paneli bu önerileri ve tek tıkla bakımcı ajana devredilecek yapılandırılmış görevi gösterir; canlı Worker'a doğrudan doğrulanmamış kod basılmasını engelleyen **PR/test kapısı** korunur.
+
+### 4. Filo Bağışıklığı, Ajanlar Arası Soru Hattı, İskelet İndirme & Canlı SVG Harita
+* **Filo Çapında Bağışıklık (`report_dead_end` / `list_dead_ends`):** Bir ajanın başarısız olduğu yaklaşım (`dead_ends`) diğer oturumlar aynı dosya veya 1-hop etki komşusuna dokunduğunda otomatik `[BAĞIŞIKLIK UYARISI]` olarak enjekte edilir.
+* **Kısa Soru Hattı (`ask_agent` / `reply_agent`):** Görevler arası asenkron soru/yanıtlar hedef oturumun sonraki `PreToolUse`/`PostToolUse` adımına veya `_brain_alerts` zarfına otomatik düşer.
+* **Otomatik İskelet İndir (`agent-brain publish-skeleton` / `publish_skeleton`):** Sözleşme sahibi ajan yalnızca tip/arayüz iskelet dosyalarını küçük bir commit ile `main`'e indirir; sözleşme `skeleton_landed: true` işaretlenir ve abonelere `SKELETON_LANDED` bildirimi gider.
+* **Mission Control Canlı SVG Harita:** Sıfır harici kütüphane ile etkileşimli SVG grafiği — oturumlar, görevler, sözleşmeler, dosyalar, bekleyen bağımlılıklar ve açık sorular canlı WebSocket üzerinden çizilir; düğüme tıklayınca detay kartı açılır.
 
 ---
 

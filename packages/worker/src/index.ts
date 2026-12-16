@@ -2,11 +2,17 @@ import {
   AgentBrainConfigSchema,
   BrainEventTypeSchema,
   ClaimSeveritySchema,
+  CodeEdgeTypeSchema,
+  CodeNodeTypeSchema,
   ContractStatusSchema,
+  DeadEndStatusSchema,
+  ExtensionKindSchema,
   HandoffSnapshotSchema,
   MemoryCategorySchema,
   PROTOCOL_VERSION,
-  SessionEnvironmentSchema
+  SessionEnvironmentSchema,
+  UpgradeProposalStatusSchema,
+  WakeTargetKindSchema
 } from "@agent-brain/shared";
 import { z } from "zod";
 import { ProjectBrainDO } from "./brain-do.js";
@@ -70,6 +76,7 @@ async function handleRestApi(
     subPath === "radar" ||
     subPath === "events" ||
     subPath === "contracts" ||
+    subPath.startsWith("upgrades") ||
     subPath.startsWith("memory");
 
   const authorized = isDashboardEligible
@@ -160,6 +167,7 @@ async function handleRestApi(
           scope: z.string().optional(),
           content: z.string().min(1),
           supersedes_id: z.string().optional(),
+          related_files: z.array(z.string()).optional(),
           created_by: z.string().optional()
         })
         .parse(await request.json());
@@ -265,6 +273,186 @@ async function handleRestApi(
       return jsonResponse(await stub.resumeTask({ projectId, ...body }));
     }
 
+    if (request.method === "POST" && subPath === "contracts/skeleton") {
+      const body = z
+        .object({
+          contract_id: z.string().min(1),
+          skeleton_sha: z.string().min(1),
+          files: z.array(z.string().min(1)).min(1),
+          session_id: z.string().optional()
+        })
+        .parse(await request.json());
+      const res = await stub.markContractSkeletonLanded({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : 400);
+    }
+
+    if (request.method === "POST" && subPath === "graph/sync") {
+      const body = z
+        .object({
+          nodes: z.array(
+            z.object({
+              node_id: z.string().min(1),
+              node_type: CodeNodeTypeSchema,
+              path_or_name: z.string().min(1),
+              content_hash: z.string().nullable().optional(),
+              summary: z.string().nullable().optional(),
+              exports: z.array(z.string()).optional()
+            })
+          ),
+          edges: z.array(
+            z.object({
+              from_node: z.string().min(1),
+              to_node: z.string().min(1),
+              edge_type: CodeEdgeTypeSchema,
+              metadata_json: z.string().nullable().optional()
+            })
+          ),
+          deleted_paths: z.array(z.string()).optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));
+    }
+
+    if (request.method === "GET" && subPath === "graph/impact") {
+      const file = url.searchParams.get("file") ?? "";
+      const depth = Number(url.searchParams.get("depth") ?? "2");
+      return jsonResponse(
+        await stub.getImpactRadius({
+          projectId,
+          file_path: file,
+          depth: Number.isFinite(depth) ? depth : 2
+        })
+      );
+    }
+
+    if (request.method === "GET" && subPath === "graph/search") {
+      const q = url.searchParams.get("q") ?? "";
+      const limit = Number(url.searchParams.get("limit") ?? "8");
+      const items = await stub.searchCodeMap({
+        projectId,
+        query: q,
+        limit: Number.isFinite(limit) ? limit : 8
+      });
+      return jsonResponse({ items });
+    }
+
+    if (request.method === "POST" && subPath === "wake/targets") {
+      const body = z
+        .object({
+          target_id: z.string().optional(),
+          task_id: z.string().optional(),
+          kind: WakeTargetKindSchema,
+          endpoint_url: z.string().url().optional(),
+          secret_header_env: z.string().optional(),
+          events: z.array(z.string()).optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.registerWakeTarget({ projectId, ...body }));
+    }
+
+    if (request.method === "GET" && subPath === "wake/targets") {
+      return jsonResponse({ targets: await stub.listWakeTargets(projectId) });
+    }
+
+    if (request.method === "POST" && subPath === "dead-ends") {
+      const body = z
+        .object({
+          task_id: z.string().optional(),
+          session_id: z.string().optional(),
+          scope_paths: z.array(z.string().min(1)).min(1),
+          symptom: z.string().min(1),
+          tried_approach: z.string().min(1),
+          why_failed: z.string().min(1)
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.reportDeadEnd({ projectId, ...body }));
+    }
+
+    if (request.method === "GET" && subPath === "dead-ends") {
+      const status = url.searchParams.get("status") ?? undefined;
+      const filePath = url.searchParams.get("file") ?? undefined;
+      return jsonResponse({
+        items: await stub.listDeadEnds({
+          projectId,
+          status: status ? DeadEndStatusSchema.parse(status) : undefined,
+          file_path: filePath
+        })
+      });
+    }
+
+    if (request.method === "POST" && subPath === "messages/ask") {
+      const body = z
+        .object({
+          from_task_id: z.string().min(1),
+          to_task_id: z.string().min(1),
+          question: z.string().min(1),
+          session_id: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.askAgent({ projectId, ...body }));
+    }
+
+    if (request.method === "POST" && subPath === "messages/reply") {
+      const body = z
+        .object({
+          message_id: z.string().min(1),
+          answer: z.string().min(1),
+          session_id: z.string().optional()
+        })
+        .parse(await request.json());
+      const res = await stub.replyAgent({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : 400);
+    }
+
+    if (request.method === "POST" && subPath === "extensions") {
+      const body = z
+        .object({
+          key: z.string().min(1),
+          kind: ExtensionKindSchema,
+          schema_or_body: z.string().min(1),
+          created_by_task: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.registerExtension({ projectId, ...body }));
+    }
+
+    if (request.method === "GET" && subPath === "extensions") {
+      const kind = url.searchParams.get("kind") ?? undefined;
+      const keyPrefix = url.searchParams.get("prefix") ?? undefined;
+      return jsonResponse({
+        items: await stub.queryExtensions({
+          projectId,
+          kind: kind ? ExtensionKindSchema.parse(kind) : undefined,
+          key_prefix: keyPrefix
+        })
+      });
+    }
+
+    if (request.method === "POST" && subPath === "upgrades") {
+      const body = z
+        .object({
+          title: z.string().min(1),
+          friction_evidence: z.string().min(1),
+          proposed_change: z.string().min(1),
+          acceptance_criteria: z.string().min(1),
+          created_by: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.proposeBrainUpgrade({ projectId, ...body }));
+    }
+
+    if (request.method === "PATCH" && subPath.startsWith("upgrades/")) {
+      const id = subPath.slice("upgrades/".length);
+      const body = z
+        .object({ status: UpgradeProposalStatusSchema })
+        .parse(await request.json());
+      const updated = await stub.updateUpgradeProposalStatus({ projectId, id, status: body.status });
+      if (!updated) {
+        return jsonResponse({ ok: false, error: "Upgrade proposal not found" }, 404);
+      }
+      return jsonResponse({ ok: true, proposal: updated });
+    }
+
     if (request.method === "POST" && subPath === "landing/acquire") {
       const body = z
         .object({
@@ -273,7 +461,8 @@ async function handleRestApi(
           lane_id: z.string().min(1),
           base_sha: z.string().min(1),
           origin_main_sha: z.string().min(1).optional(),
-          changed_files: z.array(z.string())
+          changed_files: z.array(z.string()),
+          override_reason: z.string().optional()
         })
         .parse(await request.json());
       return jsonResponse(await stub.acquireLandingToken({ projectId, ...body }));

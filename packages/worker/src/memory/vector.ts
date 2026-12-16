@@ -1,4 +1,4 @@
-import type { MemoryItem } from "@agent-brain/shared";
+import type { CodeNodeRecord, MemoryItem } from "@agent-brain/shared";
 import type { Env } from "../env.js";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3" as const;
@@ -7,6 +7,20 @@ export function makeVectorId(projectId: string, memoryId: string): string {
   // Vectorize IDs max 64 bytes
   const raw = `${projectId}:${memoryId}`;
   return raw.length <= 64 ? raw : `${projectId.slice(0, 24)}:${memoryId.slice(0, 38)}`;
+}
+
+export function makeCodeMapVectorId(projectId: string, nodeId: string): string {
+  const safeNode = nodeId.replace(/[^a-zA-Z0-9._:/-]/g, "_");
+  const raw = `cm:${projectId}:${safeNode}`;
+  if (raw.length <= 64) return raw;
+  // Deterministic compact hash suffix for long paths
+  let h = 2166136261;
+  for (let i = 0; i < safeNode.length; i++) {
+    h ^= safeNode.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const suffix = (h >>> 0).toString(16).padStart(8, "0");
+  return `cm:${projectId.slice(0, 18)}:${safeNode.slice(-30)}:${suffix}`.slice(0, 64);
 }
 
 export async function generateEmbedding(
@@ -56,6 +70,7 @@ export async function upsertMemoryVector(
         values: embedding,
         metadata: {
           projectId,
+          kind: "memory",
           memoryId: item.id,
           category: item.category,
           scope: item.scope,
@@ -112,6 +127,8 @@ export async function searchVectorMatches(
     });
     const out: Array<{ memoryId: string; score: number }> = [];
     for (const m of matches.matches ?? []) {
+      // Backward compatible: older memory records had no `kind` field; exclude only `code_map`
+      if (m.metadata?.kind === "code_map") continue;
       const metaId =
         typeof m.metadata?.memoryId === "string"
           ? m.metadata.memoryId
@@ -129,6 +146,97 @@ export async function searchVectorMatches(
         error: err instanceof Error ? err.message : String(err)
       })
     );
+    return [];
+  }
+}
+
+export async function upsertCodeMapVector(
+  env: Env,
+  projectId: string,
+  node: CodeNodeRecord
+): Promise<boolean> {
+  if (!env.AI || !env.MEMORY_INDEX) {
+    return false;
+  }
+  const exportsText = node.exports_json ? node.exports_json.slice(0, 400) : "";
+  const summaryCard = `[${node.node_type}] ${node.path_or_name} | ${node.summary ?? ""} | exports: ${exportsText}`;
+  const embedding = await generateEmbedding(env.AI, summaryCard);
+  if (!embedding) {
+    return false;
+  }
+  try {
+    await env.MEMORY_INDEX.upsert([
+      {
+        id: makeCodeMapVectorId(projectId, node.node_id),
+        values: embedding,
+        metadata: {
+          projectId,
+          kind: "code_map",
+          nodeId: node.node_id,
+          nodeType: node.node_type,
+          pathOrName: node.path_or_name,
+          status: "active"
+        }
+      }
+    ]);
+    return true;
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: "Code map Vectorize upsert failed, relying on DO SQLite",
+        error: err instanceof Error ? err.message : String(err)
+      })
+    );
+    return false;
+  }
+}
+
+export async function removeCodeMapVectors(
+  env: Env,
+  projectId: string,
+  nodeIds: string[]
+): Promise<void> {
+  if (!env.MEMORY_INDEX || nodeIds.length === 0) {
+    return;
+  }
+  try {
+    await env.MEMORY_INDEX.deleteByIds(
+      nodeIds.map((nid) => makeCodeMapVectorId(projectId, nid))
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function searchCodeMapVectors(
+  env: Env,
+  projectId: string,
+  query: string,
+  limit: number
+): Promise<Array<{ nodeId: string; score: number }>> {
+  if (!env.AI || !env.MEMORY_INDEX) {
+    return [];
+  }
+  const embedding = await generateEmbedding(env.AI, query);
+  if (!embedding) {
+    return [];
+  }
+  try {
+    const matches = await env.MEMORY_INDEX.query(embedding, {
+      topK: Math.min(Math.max(limit * 2, 10), 25),
+      filter: { projectId, status: "active" },
+      returnMetadata: "all"
+    });
+    const out: Array<{ nodeId: string; score: number }> = [];
+    for (const m of matches.matches ?? []) {
+      if (m.metadata?.kind !== "code_map") continue;
+      if (typeof m.metadata?.nodeId === "string") {
+        out.push({ nodeId: m.metadata.nodeId, score: m.score });
+      }
+    }
+    return out;
+  } catch {
     return [];
   }
 }
@@ -168,5 +276,35 @@ export function rankMemoriesLexically(
     .filter((item) => item.score > 0);
 
   scored.sort((a, b) => b.score - a.score || b.created_at - a.created_at);
+  return scored.slice(0, limit);
+}
+
+export function rankCodeNodesLexically(
+  nodes: CodeNodeRecord[],
+  query: string,
+  limit: number
+): Array<{ node: CodeNodeRecord; score: number }> {
+  const normalizedQuery = query.toLowerCase().trim();
+  if (!normalizedQuery) {
+    return nodes.slice(0, limit).map((node) => ({ node, score: 1 }));
+  }
+  const tokens = normalizedQuery
+    .split(/[\s,.;:!?()[\]{}"'`/\\+-]+/)
+    .filter((t) => t.length >= 2);
+
+  const scored = nodes
+    .map((node) => {
+      const hay = `${node.node_type} ${node.path_or_name} ${node.summary ?? ""} ${node.exports_json ?? ""}`.toLowerCase();
+      let hits = 0;
+      if (hay.includes(normalizedQuery)) hits += 3;
+      for (const tok of tokens) {
+        if (hay.includes(tok)) hits += 1;
+      }
+      const score = tokens.length > 0 ? hits / (tokens.length + 3) : hits > 0 ? 1 : 0;
+      return { node, score };
+    })
+    .filter((x) => x.score > 0);
+
+  scored.sort((a, b) => b.score - a.score || b.node.updated_at - a.node.updated_at);
   return scored.slice(0, limit);
 }

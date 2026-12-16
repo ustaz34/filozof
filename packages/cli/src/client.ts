@@ -1,15 +1,21 @@
 import type {
   AcquireLandingResult,
   AgentBrainConfig,
+  CodeEdgeType,
+  CodeNodeType,
+  ContractRecord,
   DashboardSnapshot,
   HandoffSnapshot,
+  ImpactRadiusResult,
   LandingQueueEntry,
   MemoryCategory,
   MemoryItem,
   RadarSummary,
   ResumeTaskBundle,
   SessionEnvironment,
-  TaskRecord
+  TaskRecord,
+  WakeTargetKind,
+  WakeTargetRecord
 } from "@agent-brain/shared";
 
 export interface BrainClientOptions {
@@ -110,8 +116,62 @@ export class BrainClient {
     base_sha: string;
     origin_main_sha?: string;
     changed_files: string[];
+    override_reason?: string;
   }): Promise<AcquireLandingResult> {
     return this.request("POST", "landing/acquire", input);
+  }
+
+  syncCodeGraph(input: {
+    nodes: Array<{
+      node_id: string;
+      node_type: CodeNodeType;
+      path_or_name: string;
+      content_hash?: string | null;
+      summary?: string | null;
+      exports?: string[];
+    }>;
+    edges: Array<{
+      from_node: string;
+      to_node: string;
+      edge_type: CodeEdgeType;
+      metadata_json?: string | null;
+    }>;
+    deleted_paths?: string[];
+  }): Promise<{
+    upserted_nodes: number;
+    skipped_unchanged: number;
+    upserted_edges: number;
+    deleted_nodes: number;
+    stale_memories_marked: number;
+    vector_indexed: number;
+  }> {
+    return this.request("POST", "graph/sync", input);
+  }
+
+  getImpactRadius(filePath: string, depth = 2): Promise<ImpactRadiusResult> {
+    return this.request(
+      "GET",
+      `graph/impact?file=${encodeURIComponent(filePath)}&depth=${depth}`
+    );
+  }
+
+  markContractSkeletonLanded(input: {
+    contract_id: string;
+    skeleton_sha: string;
+    files: string[];
+    session_id?: string;
+  }): Promise<{ ok: true; contract: ContractRecord; notified_tasks: string[] }> {
+    return this.request("POST", "contracts/skeleton", input);
+  }
+
+  registerWakeTarget(input: {
+    target_id?: string;
+    task_id?: string;
+    kind: WakeTargetKind;
+    endpoint_url?: string;
+    events?: string[];
+  }): Promise<WakeTargetRecord> {
+    return this.request("POST", "wake/targets", input);
   }
 
   getLandingEntry(queueId: string): Promise<{ ok: true; entry: LandingQueueEntry }> {

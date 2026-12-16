@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
+import { scanProjectCodeGraph } from "./indexer.js";
 import {
   getGlobalConfigPath,
   readGlobalProfile,
@@ -227,6 +228,86 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       server.close();
       fs.rmSync(fakeHome, { recursive: true, force: true });
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scans TS/SQL files incrementally for imports, exports, Supabase tables, endpoints, flows, and deletions", () => {
+    const dir = makeTmpDir("ab-idx-");
+    try {
+      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "supabase", "migrations"), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(dir, "src", "types.ts"),
+        "export interface User { id: string; }\nexport const ROLE = 'member';\n"
+      );
+      fs.writeFileSync(
+        path.join(dir, "src", "auth.ts"),
+        `import { User } from "./types.js";
+export async function getUser(supabase: any): Promise<User> {
+  await supabase.functions.invoke("verify-session");
+  return supabase.from("users").select("*");
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(dir, "supabase", "migrations", "001.sql"),
+        "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY);\n"
+      );
+
+      const scan1 = scanProjectCodeGraph({
+        cwd: dir,
+        config: {
+          projectId: "idx-test",
+          defaultBranch: "main",
+          lanes: [{ id: "app", paths: ["src/**"], testCommand: "pnpm test", mode: "parallel", invalidatesAllLanes: false }],
+          hotAppendOnlyFiles: [],
+          leaseTtlSeconds: 900,
+          landingTokenTtlSeconds: 60,
+          memoryPolicy: {
+            managedRuleFiles: ["CLAUDE.md"],
+            nudgeOnLocalMemoryWrite: true,
+            autoInjectSessionRule: true
+          },
+          flows: [{ id: "auth-flow", paths: ["src/auth.ts"] }]
+        },
+        full: true
+      });
+
+      assert.equal(scan1.changed_files, 3);
+      assert.ok(scan1.nodes.some((n) => n.node_id === "table:users"));
+      assert.ok(scan1.nodes.some((n) => n.node_id === "endpoint:functions/verify-session"));
+      assert.ok(scan1.nodes.some((n) => n.node_id === "flow:auth-flow"));
+      assert.ok(
+        scan1.edges.some(
+          (e) =>
+            e.from_node === "file:src/auth.ts" &&
+            e.to_node === "file:src/types.ts" &&
+            e.edge_type === "imports"
+        )
+      );
+
+      // Incremental scan with unchanged files -> 0 changed files
+      const scan2 = scanProjectCodeGraph({
+        cwd: dir,
+        config: null,
+        full: false,
+        previousCache: scan1.next_cache
+      });
+      assert.equal(scan2.changed_files, 0);
+      assert.equal(scan2.deleted_paths.length, 0);
+
+      // Delete src/types.ts -> incremental scan reports deleted_paths
+      fs.rmSync(path.join(dir, "src", "types.ts"));
+      const scan3 = scanProjectCodeGraph({
+        cwd: dir,
+        config: null,
+        full: false,
+        previousCache: scan2.next_cache
+      });
+      assert.deepEqual(scan3.deleted_paths, ["src/types.ts"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

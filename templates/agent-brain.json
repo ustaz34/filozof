@@ -44,5 +44,12 @@
     "managedRuleFiles": ["CLAUDE.md"],
     "nudgeOnLocalMemoryWrite": true,
     "autoInjectSessionRule": true
-  }
+  },
+  "flows": [
+    {
+      "id": "auth-flow",
+      "description": "Kimlik doğrulama ve oturum yenileme akışı",
+      "paths": ["apps/*/auth/**", "supabase/functions/auth/**"]
+    }
+  ]
 }

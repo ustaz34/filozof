@@ -18,6 +18,7 @@ import {
 } from "@agent-brain/shared";
 import { BrainClient } from "./client.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
+import { scanProjectCodeGraph } from "./indexer.js";
 import {
   applyPatchText,
   captureWorkingDiffPatch,
@@ -672,6 +673,26 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
       `[agent-brain] Deneme ${attempt}/${maxAttempts} | Şerit: ${classification.primaryLane.id} (kilit: ${classification.effectiveLockKey}) | ${changedFiles.length} dosya`
     );
 
+    // Print compact Impact Radar summary for changed files (critical flows / shared tables / neighbors)
+    try {
+      const flowSet = new Set<string>();
+      const tableSet = new Set<string>();
+      const neighborSet = new Set<string>();
+      for (const f of changedFiles.slice(0, 5)) {
+        const impact = await client.getImpactRadius(f, 2);
+        for (const fl of impact.flows) flowSet.add(fl);
+        for (const t of impact.shared_tables) tableSet.add(t);
+        for (const nb of impact.direct_neighbors) neighborSet.add(nb);
+      }
+      if (flowSet.size > 0 || tableSet.size > 0 || neighborSet.size > 0) {
+        console.log(
+          `[ETKİ RADARI] Akışlar: [${Array.from(flowSet).join(", ") || "-"}] | Tablolar: [${Array.from(tableSet).join(", ") || "-"}] | 1-hop Komşular: ${neighborSet.size}`
+        );
+      }
+    } catch {
+      // Non-fatal; never block landing if graph is empty
+    }
+
     // 1. Run lane test command(s) in parallel without holding the Landing Token
     for (const cmd of classification.testCommands) {
       console.log(`[agent-brain] Şerit testi çalıştırılıyor: ${cmd}`);
@@ -690,13 +711,16 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
 
     // 2. Acquire atomic Landing Token (pass origin_main_sha to detect external pushes)
     const originMainSha = getOriginMainSha(config.defaultBranch, cwd, true) ?? undefined;
+    const overrideReason =
+      typeof flags["override-reason"] === "string" ? flags["override-reason"] : undefined;
     let ticket = await client.acquireLandingToken({
       session_id: sessionId,
       task_id: taskId,
       lane_id: classification.primaryLane.id,
       base_sha: baseSha,
       origin_main_sha: originMainSha,
-      changed_files: changedFiles
+      changed_files: changedFiles,
+      override_reason: overrideReason
     });
 
     // Wait in queue if another lane is currently in its 3s push window
@@ -751,6 +775,27 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
       console.log(
         `[agent-brain] BAŞARILI! '${classification.primaryLane.id}' şeridi '${config.defaultBranch}' dalına indi (${landedSha.slice(0, 8)}).`
       );
+      // Automatically trigger incremental code graph index update for landed files
+      try {
+        const scanned = scanProjectCodeGraph({
+          cwd,
+          config,
+          full: true,
+          onlyFiles: changedFiles
+        });
+        if (scanned.nodes.length > 0 || scanned.edges.length > 0) {
+          const syncRes = await client.syncCodeGraph({
+            nodes: scanned.nodes,
+            edges: scanned.edges,
+            deleted_paths: scanned.deleted_paths
+          });
+          console.log(
+            `[agent-brain] Artımlı kod grafı güncellendi: ${syncRes.upserted_nodes} düğüm, ${syncRes.upserted_edges} kenar.`
+          );
+        }
+      } catch {
+        // Non-fatal after successful landing
+      }
       return;
     } finally {
       if (!landed) {
@@ -924,6 +969,202 @@ async function cmdMigrateMemory(flags: Record<string, string | boolean>): Promis
   );
 }
 
+async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const client = createClientFromEnv(config, flags);
+  const full = Boolean(flags.full);
+
+  const cacheDir = path.join(cwd, ".agent-brain-local");
+  const cachePath = path.join(cacheDir, "index-cache.json");
+  let prevCache: Record<string, string> = {};
+  if (!full && fs.existsSync(cachePath)) {
+    try {
+      prevCache = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Record<string, string>;
+    } catch {
+      prevCache = {};
+    }
+  }
+
+  const onlyFiles =
+    typeof flags.files === "string"
+      ? flags.files
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+  const scanned = scanProjectCodeGraph({
+    cwd,
+    config,
+    full,
+    onlyFiles,
+    previousCache: prevCache
+  });
+
+  if (scanned.nodes.length === 0 && scanned.deleted_paths.length === 0) {
+    console.log(
+      `[agent-brain] Değişen dosya yok (${scanned.scanned_files} dosya tarandı). Tam tarama için --full kullanın.`
+    );
+    return;
+  }
+
+  const res = await client.syncCodeGraph({
+    nodes: scanned.nodes,
+    edges: scanned.edges,
+    deleted_paths: scanned.deleted_paths
+  });
+
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(cachePath, JSON.stringify(scanned.next_cache, null, 2) + "\n", "utf8");
+
+  console.log(
+    `[agent-brain] Kod grafı senkronize edildi: ${res.upserted_nodes} düğüm, ${res.upserted_edges} kenar, ${res.deleted_nodes} silinen, ${res.stale_memories_marked} bayat hafıza, ${res.vector_indexed} code_map vektörü.`
+  );
+}
+
+async function cmdPublishSkeleton(
+  positionals: string[],
+  flags: Record<string, string | boolean>
+): Promise<void> {
+  const contractId = positionals[0];
+  const files = positionals.slice(1);
+  if (!contractId || files.length === 0) {
+    throw new Error("Kullanım: agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]");
+  }
+
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const client = createClientFromEnv(config, flags);
+
+  for (const f of files) {
+    const abs = path.resolve(cwd, f);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`İskelet dosyası bulunamadı: ${f}`);
+    }
+  }
+
+  // Run typecheck before landing skeleton files
+  const typecheckCmd =
+    typeof flags.typecheck === "string"
+      ? flags.typecheck
+      : fs.existsSync(path.join(cwd, "pnpm-lock.yaml"))
+        ? "pnpm typecheck"
+        : "npx tsc --noEmit";
+  if (!flags["skip-typecheck"]) {
+    console.log(`[agent-brain] İskelet tip kontrolü çalıştırılıyor: ${typecheckCmd}`);
+    const tc = runShellCommand(typecheckCmd, cwd);
+    if (!tc.ok) {
+      console.error(tc.output);
+      throw new Error(`İskelet tip kontrolü başarısız oldu (exit=${tc.exitCode}).`);
+    }
+  }
+
+  // Stage ONLY the specified skeleton files and commit
+  runGit(["add", "--", ...files], cwd);
+  const staged = tryRunGit(["diff", "--cached", "--name-only"], cwd) ?? "";
+  if (staged.length > 0) {
+    runGit(["commit", "-m", `chore(skeleton): publish contract ${contractId} types`], cwd);
+  }
+
+  let skeletonSha = runGit(["rev-parse", "HEAD"], cwd);
+  if (hasOriginRemote(cwd) && !flags["no-push"]) {
+    runGit(["fetch", "origin", config.defaultBranch], cwd);
+    runGit(["rebase", `origin/${config.defaultBranch}`], cwd);
+    runGit(["push", "origin", `HEAD:${config.defaultBranch}`], cwd);
+    skeletonSha = runGit(["rev-parse", "HEAD"], cwd);
+  }
+
+  const res = await client.markContractSkeletonLanded({
+    contract_id: contractId,
+    skeleton_sha: skeletonSha,
+    files,
+    session_id: defaultSessionId(flags)
+  });
+
+  console.log(
+    `[agent-brain] İskelet '${res.contract.contract_id}' main'e indi (${skeletonSha.slice(0, 8)}). Bildirilen aboneler: ${res.notified_tasks.join(", ") || "yok"}`
+  );
+}
+
+async function cmdDaemon(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const client = createClientFromEnv(config, flags);
+  const taskId = typeof flags.task === "string" ? flags.task : undefined;
+
+  const globalProfile = readGlobalProfile();
+  const baseUrl = (
+    (typeof flags.url === "string" ? flags.url : undefined) ??
+    process.env.AGENT_BRAIN_URL ??
+    config.workerUrl ??
+    globalProfile?.defaultWorkerUrl ??
+    DEFAULT_WORKER_URL
+  ).replace(/\/+$/, "");
+
+  const token =
+    (typeof flags["api-key"] === "string" ? flags["api-key"] : undefined) ??
+    process.env.BRAIN_API_KEY ??
+    "";
+
+  await client.registerWakeTarget({
+    target_id: `daemon_${os.hostname()}_${taskId ?? "all"}`,
+    task_id: taskId,
+    kind: "daemon_ws",
+    events: ["DEPENDENCY_READY", "AGENT_QUESTION", "AGENT_REPLY", "WAKE_TASK"]
+  });
+
+  const wsUrl =
+    baseUrl.replace(/^http:/, "ws:").replace(/^https:/, "wss:") +
+    `/ws/${encodeURIComponent(config.projectId)}`;
+
+  console.log(
+    `[agent-brain daemon] Canlı uyandırma dinleyicisi başlatıldı (${wsUrl}, görev=${taskId ?? "tümü"})...`
+  );
+
+  let attempt = 0;
+  const connectLoop = () => {
+    const ws = new WebSocket(wsUrl);
+    ws.addEventListener("open", () => {
+      attempt = 0;
+      ws.send(JSON.stringify({ type: "AUTH", token }));
+      console.log("[agent-brain daemon] WebSocket bağlantısı kuruldu (AUTH gönderildi).");
+    });
+    ws.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as { type?: string; data?: Record<string, unknown> };
+        if (msg.type === "WAKE" && msg.data) {
+          const targetTask = msg.data.task_id;
+          if (!taskId || !targetTask || targetTask === taskId) {
+            console.log(
+              `\n[WAKE] [${String(msg.data.event_type)}] görev=${String(targetTask ?? "all")} -> ${String(msg.data.summary ?? "")}`
+            );
+          }
+        } else if (msg.type === "EVENT" && msg.data) {
+          console.log(
+            `[EVENT] [${String(msg.data.event_type)}] ${String(msg.data.summary ?? "")}`
+          );
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    });
+    ws.addEventListener("close", () => {
+      attempt++;
+      const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(attempt, 5)));
+      console.warn(`[agent-brain daemon] Bağlantı koptu; ${delayMs}ms sonra yeniden bağlanılıyor...`);
+      setTimeout(connectLoop, delayMs);
+    });
+    ws.addEventListener("error", () => {
+      // close event handles reconnect
+    });
+  };
+
+  connectLoop();
+  // Keep daemon alive
+  await new Promise(() => {});
+}
+
 async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
   const cwd = process.cwd();
   const GREEN = "\x1b[32m";
@@ -1089,7 +1330,10 @@ Kullanım:
   agent-brain status [--scope <path>]
   agent-brain handoff <task-id> [--goal <metin>] [--next <adım>] [--profile <dir>]
   agent-brain resume <task-id> [--apply-patch]
-  agent-brain land [--session <id>] [--task <id>] [--dry-run]
+  agent-brain land [--session <id>] [--task <id>] [--override-reason <metin>] [--dry-run]
+  agent-brain index [--full] [--files a.ts,b.ts]
+  agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]
+  agent-brain daemon [--task <id>]
   agent-brain migrate-memory [--from <path>] [--dry-run] [--yes]
   agent-brain config-sync
 
@@ -1126,6 +1370,15 @@ async function main(): Promise<void> {
       break;
     case "land":
       await cmdLand(flags);
+      break;
+    case "index":
+      await cmdIndex(flags);
+      break;
+    case "publish-skeleton":
+      await cmdPublishSkeleton(positionals, flags);
+      break;
+    case "daemon":
+      await cmdDaemon(flags);
       break;
     case "migrate-memory":
       await cmdMigrateMemory(flags);
