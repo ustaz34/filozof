@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { formatChannelNotification, handleChannelRpcMessage } from "./channel.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
+import { ExistingConfigError, isAgentBrainHook, mergeClaudeSettings, mergeMcpJson } from "./claude-config.js";
 import {
   getGlobalConfigPath,
   readGlobalProfile,
@@ -199,6 +200,24 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       fs.mkdirSync(path.join(repoDir, "apps", "web"), { recursive: true });
       fs.mkdirSync(path.join(repoDir, "supabase", "functions"), { recursive: true });
 
+      // Mevcut Claude ayarları: init bunları SİLMEMELİ
+      fs.writeFileSync(
+        path.join(repoDir, ".mcp.json"),
+        JSON.stringify({ mcpServers: { supabase: { type: "http", url: "https://mcp.supabase.test/mcp" } } })
+      );
+      fs.mkdirSync(path.join(repoDir, ".claude"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".claude", "settings.json"),
+        JSON.stringify({
+          enabledPlugins: { "superpowers@claude-plugins-official": true },
+          permissions: { deny: ["Bash(git push --force:*)"] },
+          hooks: {
+            SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: "node mevcut-kanca.mjs" }] }],
+            UserPromptSubmit: [{ hooks: [{ type: "command", command: "node wiki-oneri.mjs" }] }]
+          }
+        })
+      );
+
       const env = {
         ...process.env,
         HOME: fakeHome,
@@ -230,6 +249,35 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
         ["web", "functions", "core"]
       );
       assert.ok(fs.existsSync(path.join(repoDir, "CLAUDE.md")));
+
+      const readSettings = () =>
+        JSON.parse(fs.readFileSync(path.join(repoDir, ".claude", "settings.json"), "utf8")) as {
+          enabledPlugins: Record<string, boolean>;
+          permissions: { deny: string[] };
+          hooks: Record<string, Array<{ hooks: Array<{ type: string; url?: string; command?: string }> }>>;
+        };
+      const mcpAfter = JSON.parse(fs.readFileSync(path.join(repoDir, ".mcp.json"), "utf8")) as {
+        mcpServers: Record<string, { url: string }>;
+      };
+      assert.equal(mcpAfter.mcpServers.supabase?.url, "https://mcp.supabase.test/mcp");
+      assert.equal(mcpAfter.mcpServers["agent-brain"]?.url, `${mockUrl}/mcp/demo-cli-app`);
+      const settingsAfter = readSettings();
+      assert.equal(settingsAfter.enabledPlugins["superpowers@claude-plugins-official"], true);
+      assert.deepEqual(settingsAfter.permissions.deny, ["Bash(git push --force:*)"]);
+      assert.equal(settingsAfter.hooks.UserPromptSubmit?.[0]?.hooks[0]?.command, "node wiki-oneri.mjs");
+      const sessionStartHooks = settingsAfter.hooks.SessionStart!.flatMap((g) => g.hooks);
+      assert.ok(sessionStartHooks.some((h) => h.command === "node mevcut-kanca.mjs"));
+      assert.equal(sessionStartHooks.filter((h) => h.url?.endsWith("/hooks/demo-cli-app/session-start")).length, 1);
+
+      // init ikinci kez: AgentBrain kancaları çoğalmaz, kullanıcı kancaları kalır
+      const initAgain = await runCliAsync(["init", "--yes", "--skip-migrate"], { cwd: repoDir, env });
+      assert.equal(initAgain.status, 0, initAgain.stderr || initAgain.stdout);
+      const settingsAgain = readSettings();
+      for (const event of ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]) {
+        const ours = settingsAgain.hooks[event]!.flatMap((g) => g.hooks).filter((h) => h.type === "http");
+        assert.equal(ours.length, 1, `${event} kancası çoğaldı`);
+      }
+      assert.ok(settingsAgain.hooks.SessionStart!.flatMap((g) => g.hooks).some((h) => h.command === "node mevcut-kanca.mjs"));
 
       // 2. `agent-brain doctor` passes all critical checks
       const docOk = await runCliAsync(["doctor"], {
@@ -372,5 +420,86 @@ export async function getUser(supabase: any): Promise<User> {
       { projectId: "demo", taskFilter: "task-fe" }
     );
     assert.equal(filtered, null);
+  });
+});
+
+describe("agent-brain init — mevcut Claude ayarlarını korur", () => {
+  const ourHook = (event: string, url = "https://brain.test") => ({
+    type: "http",
+    url: `${url}/hooks/demo/${event}`,
+    headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
+    allowedEnvVars: ["BRAIN_API_KEY"]
+  });
+
+  it("mergeMcpJson diğer sunucuları ve üst düzey alanları korur, agent-brain girdisini günceller", () => {
+    const merged = mergeMcpJson(
+      { mcpServers: { a: { url: "x" }, "agent-brain": { url: "eski" } }, baska: 1 },
+      { type: "http", url: "yeni" }
+    ) as { mcpServers: Record<string, { url: string }>; baska: number };
+    assert.equal(merged.mcpServers.a?.url, "x");
+    assert.equal(merged.mcpServers["agent-brain"]?.url, "yeni");
+    assert.equal(merged.baska, 1);
+    assert.deepEqual(Object.keys(mergeMcpJson(null, { url: "y" }).mcpServers as object), ["agent-brain"]);
+  });
+
+  it("mergeClaudeSettings eski AgentBrain kancasını (başka URL'de olsa da) değiştirir, karışık gruptaki kullanıcı kancasını bırakır", () => {
+    const merged = mergeClaudeSettings(
+      {
+        allowedHttpHookUrls: ["https://baska.test/*"],
+        hooks: {
+          SessionStart: [
+            { hooks: [{ type: "command", command: "kendi" }, ourHook("session-start", "https://eski.test")] }
+          ],
+          Stop: [{ hooks: [ourHook("stop", "https://eski.test")] }]
+        }
+      },
+      {
+        allowedHttpHookUrls: ["https://brain.test/hooks/*"],
+        httpHookAllowedEnvVars: ["BRAIN_API_KEY"],
+        hooks: {
+          SessionStart: [{ hooks: [ourHook("session-start")] }],
+          Stop: [{ hooks: [ourHook("stop")] }]
+        }
+      }
+    ) as {
+      allowedHttpHookUrls: string[];
+      hooks: Record<string, Array<{ hooks: Array<{ type: string; url?: string; command?: string }> }>>;
+    };
+    assert.deepEqual(merged.allowedHttpHookUrls, ["https://baska.test/*", "https://brain.test/hooks/*"]);
+    assert.equal(merged.hooks.SessionStart!.length, 2);
+    assert.deepEqual(merged.hooks.SessionStart![0]!.hooks, [{ type: "command", command: "kendi" }]);
+    assert.equal(merged.hooks.SessionStart![1]!.hooks[0]!.url, "https://brain.test/hooks/demo/session-start");
+    assert.equal(merged.hooks.Stop!.length, 1);
+    assert.equal(merged.hooks.Stop![0]!.hooks[0]!.url, "https://brain.test/hooks/demo/stop");
+  });
+
+  it("yalnız AgentBrain'in kendi HTTP kancalarını tanır", () => {
+    assert.equal(isAgentBrainHook(ourHook("pre-edit")), true);
+    assert.equal(isAgentBrainHook({ type: "command", command: "x /hooks/a/stop" }), false);
+    assert.equal(isAgentBrainHook({ type: "http", url: "https://baska.test/hooks/a/stop" }), false);
+    assert.equal(isAgentBrainHook({ type: "http", url: "https://brain.test/webhook", headers: { Authorization: "Bearer ${BRAIN_API_KEY}" } }), false);
+  });
+
+  it("bozuk settings.json varsa init hiçbir dosyaya yazmadan durur", async () => {
+    const fakeHome = makeTmpDir("ab-bozuk-home-");
+    const repoDir = makeTmpDir("ab-bozuk-repo-");
+    try {
+      fs.writeFileSync(path.join(repoDir, "package.json"), JSON.stringify({ name: "bozuk" }));
+      fs.mkdirSync(path.join(repoDir, ".claude"));
+      const bozuk = '{ "hooks": { "SessionStart": [ ';
+      fs.writeFileSync(path.join(repoDir, ".claude", "settings.json"), bozuk);
+      const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+      delete (env as Record<string, string | undefined>).BRAIN_API_KEY;
+      const res = await runCliAsync(["init", "--yes", "--skip-migrate", "--url", "https://brain.test"], { cwd: repoDir, env });
+      assert.notEqual(res.status, 0);
+      assert.ok((res.stderr + res.stdout).includes("üzerine yazılmadı"), res.stderr + res.stdout);
+      assert.equal(fs.readFileSync(path.join(repoDir, ".claude", "settings.json"), "utf8"), bozuk);
+      assert.equal(fs.existsSync(path.join(repoDir, ".mcp.json")), false);
+      assert.equal(fs.existsSync(path.join(repoDir, ".agent-brain.json")), false);
+      assert.ok(new ExistingConfigError("x", "y").message.includes("x"));
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });
