@@ -11,7 +11,7 @@
     "test": "pnpm --filter @agent-brain/worker test && pnpm --filter @agent-brain/cli test",
     "dev": "pnpm --filter @agent-brain/worker dev",
     "deploy": "pnpm --filter @agent-brain/dashboard run build && pnpm --filter @agent-brain/worker run deploy",
-    "install:local": "pnpm build && pnpm --filter @agent-brain/cli link --global"
+    "install:local": "pnpm build && pnpm --dir packages/cli link --global"
   },
   "engines": {
     "node": ">=20.0.0"
