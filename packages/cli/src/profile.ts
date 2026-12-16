@@ -5,6 +5,7 @@ import path from "node:path";
 
 export interface GlobalAgentBrainProfile {
   defaultWorkerUrl: string;
+  defaultClaudeRoutineUrl?: string;
   updatedAt: string;
 }
 
@@ -21,10 +22,14 @@ export function readGlobalProfile(homeDir: string = os.homedir()): GlobalAgentBr
     const raw = fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw) as Partial<GlobalAgentBrainProfile>;
     if (typeof parsed.defaultWorkerUrl === "string" && parsed.defaultWorkerUrl.trim()) {
-      return {
+      const profile: GlobalAgentBrainProfile = {
         defaultWorkerUrl: parsed.defaultWorkerUrl.trim().replace(/\/+$/, ""),
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString()
       };
+      if (typeof parsed.defaultClaudeRoutineUrl === "string" && parsed.defaultClaudeRoutineUrl.trim()) {
+        profile.defaultClaudeRoutineUrl = parsed.defaultClaudeRoutineUrl.trim();
+      }
+      return profile;
     }
     return null;
   } catch {
@@ -33,20 +38,38 @@ export function readGlobalProfile(homeDir: string = os.homedir()): GlobalAgentBr
 }
 
 /**
- * Persists ONLY non-sensitive global settings (`defaultWorkerUrl`) into `~/.agent-brain/config.json`.
- * Secrets (like `BRAIN_API_KEY`) are NEVER written to this file.
+ * Persists ONLY non-sensitive global settings (`defaultWorkerUrl`, optional `defaultClaudeRoutineUrl`)
+ * into `~/.agent-brain/config.json`.
+ * Secrets (like `BRAIN_API_KEY` or `CLAUDE_ROUTINE_TOKEN`) are NEVER written to this file.
  */
 export function writeGlobalProfile(
   workerUrl: string,
-  homeDir: string = os.homedir()
+  homeDir: string = os.homedir(),
+  options?: { defaultClaudeRoutineUrl?: string }
 ): { path: string; profile: GlobalAgentBrainProfile } {
   const normalizedUrl = workerUrl.trim().replace(/\/+$/, "");
   new URL(normalizedUrl); // throws if invalid URL
+
+  const existing = readGlobalProfile(homeDir);
+  let normalizedRoutineUrl = existing?.defaultClaudeRoutineUrl;
+  if (options?.defaultClaudeRoutineUrl !== undefined) {
+    const trimmed = options.defaultClaudeRoutineUrl.trim();
+    if (trimmed) {
+      const parsedRoutine = new URL(trimmed);
+      if (parsedRoutine.protocol !== "https:") {
+        throw new Error("defaultClaudeRoutineUrl yalnızca https olabilir.");
+      }
+      normalizedRoutineUrl = parsedRoutine.toString();
+    } else {
+      normalizedRoutineUrl = undefined;
+    }
+  }
 
   const cfgPath = getGlobalConfigPath(homeDir);
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   const profile: GlobalAgentBrainProfile = {
     defaultWorkerUrl: normalizedUrl,
+    ...(normalizedRoutineUrl ? { defaultClaudeRoutineUrl: normalizedRoutineUrl } : {}),
     updatedAt: new Date().toISOString()
   };
   fs.writeFileSync(cfgPath, JSON.stringify(profile, null, 2) + "\n", "utf8");

@@ -196,6 +196,12 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
     }
   }
 
+  let routineUrl =
+    (typeof flags["routine-url"] === "string" ? flags["routine-url"].trim() : undefined) ??
+    existingProfile?.defaultClaudeRoutineUrl;
+  let routineToken =
+    typeof flags["routine-token"] === "string" ? flags["routine-token"].trim() : undefined;
+
   if (!nonInteractive && process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
@@ -208,6 +214,21 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
       if (kAns.trim()) {
         apiKey = kAns.trim();
       }
+
+      const routineHint = routineUrl ? `[${routineUrl}]` : "(opsiyonel, geçmek için Enter)";
+      const rAns = await rl.question(`Claude Code Routine /fire URL ${routineHint}: `);
+      if (rAns.trim()) {
+        routineUrl = rAns.trim();
+      }
+
+      if (routineUrl && !routineToken) {
+        const rtAns = await rl.question(
+          "CLAUDE_ROUTINE_TOKEN (sk-ant-oat01-..., Cloudflare Secret olarak yüklenecek; geçmek için Enter): "
+        );
+        if (rtAns.trim()) {
+          routineToken = rtAns.trim();
+        }
+      }
     } finally {
       rl.close();
     }
@@ -219,9 +240,39 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
     );
   }
 
-  const savedProfile = writeGlobalProfile(workerUrl);
+  const savedProfile = writeGlobalProfile(
+    workerUrl,
+    undefined,
+    routineUrl ? { defaultClaudeRoutineUrl: routineUrl } : undefined
+  );
   console.log(`[agent-brain] Global profil kaydedildi: ${savedProfile.path}`);
   console.log(`  defaultWorkerUrl: ${savedProfile.profile.defaultWorkerUrl}`);
+  if (savedProfile.profile.defaultClaudeRoutineUrl) {
+    console.log(`  defaultClaudeRoutineUrl: ${savedProfile.profile.defaultClaudeRoutineUrl}`);
+  }
+
+  if (routineToken) {
+    const workerDir = path.join(cwd, "packages", "worker");
+    if (fs.existsSync(path.join(workerDir, "wrangler.jsonc"))) {
+      const secRes = spawnSync("npx", ["wrangler", "secret", "put", "CLAUDE_ROUTINE_TOKEN"], {
+        cwd: workerDir,
+        input: `${routineToken}\n`,
+        encoding: "utf8",
+        shell: true
+      });
+      if (secRes.status === 0) {
+        console.log("[agent-brain] Cloudflare Secret yüklendi: CLAUDE_ROUTINE_TOKEN");
+      } else {
+        console.warn(
+          `[agent-brain] Uyarı: CLAUDE_ROUTINE_TOKEN yüklenemedi: ${(secRes.stderr ?? "").trim()}`
+        );
+      }
+    } else {
+      console.log(
+        "[agent-brain] İpucu: Worker klasöründe 'wrangler secret put CLAUDE_ROUTINE_TOKEN' çalıştırarak routine token'ını Cloudflare'e yükleyin."
+      );
+    }
+  }
 
   if (apiKey) {
     let shouldPersistEnv = true;
@@ -424,6 +475,27 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
     const client = new BrainClient({ baseUrl: workerUrl, projectId, apiKey });
     await client.syncConfig(config);
     console.log(`[agent-brain] Yapılandırma Worker'a senkronize edildi (${workerUrl}).`);
+
+    const routineUrl =
+      (typeof flags["routine-url"] === "string" ? flags["routine-url"].trim() : undefined) ??
+      globalProfile?.defaultClaudeRoutineUrl;
+    if (routineUrl) {
+      try {
+        await client.registerWakeTarget({
+          target_id: "default_claude_routine",
+          kind: "claude_routine",
+          endpoint_url: routineUrl,
+          secret_header_env: "CLAUDE_ROUTINE_TOKEN"
+        });
+        console.log(
+          `[agent-brain] Bulut uyandırma (Claude Code Routine) otomatik kaydedildi: ${routineUrl}`
+        );
+      } catch (err) {
+        console.warn(
+          `[agent-brain] Uyarı: Varsayılan Claude Code Routine kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
   } else {
     console.log(
       "[agent-brain] İpucu: 'agent-brain setup' veya BRAIN_API_KEY sonrası 'agent-brain config-sync' ile şerit kurallarını Durable Object'e gönderebilirsiniz."
@@ -1283,6 +1355,9 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   const globalProfile = readGlobalProfile();
   if (globalProfile?.defaultWorkerUrl) {
     pass("Global Config", `${getGlobalConfigPath()} -> ${globalProfile.defaultWorkerUrl}`);
+    if (globalProfile.defaultClaudeRoutineUrl) {
+      pass("Claude Routine (Bulut Uyandırma)", globalProfile.defaultClaudeRoutineUrl);
+    }
   } else {
     warn("Global Config", `${getGlobalConfigPath()} bulunamadı ('agent-brain setup' önerilir)`);
   }
@@ -1407,8 +1482,8 @@ function printHelp(): void {
   console.log(`AgentBrain CLI — Çoklu-Ajan Merkezi Beyin ve PR'sız Paralel İniş Aracı
 
 Kullanım:
-  agent-brain setup [--url <worker-url>] [--api-key <key>] [--deploy] [--yes]
-  agent-brain init [--project <id>] [--url <worker-url>] [--skip-migrate] [--yes]
+  agent-brain setup [--url <worker-url>] [--api-key <key>] [--routine-url <url>] [--routine-token <token>] [--deploy] [--yes]
+  agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--yes]
   agent-brain doctor [--url <worker-url>]
   agent-brain worktree <task-id> [--base <branch>]
   agent-brain status [--scope <path>]

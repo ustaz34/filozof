@@ -132,6 +132,7 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
     const repoDir = makeTmpDir("ab-e2e-repo-");
 
     // Start lightweight mock AgentBrain Worker server
+    const registeredWakeTargets: Array<Record<string, unknown>> = [];
     const server = http.createServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
       if (req.url === "/health") {
@@ -145,6 +146,24 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       }
       if (req.method === "PUT" && req.url?.endsWith("/config")) {
         res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === "POST" && req.url?.endsWith("/wake/targets")) {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body) as Record<string, unknown>;
+          registeredWakeTargets.push(parsed);
+          res.end(
+            JSON.stringify({
+              target_id: parsed.target_id ?? "default_claude_routine",
+              kind: parsed.kind,
+              endpoint_url: parsed.endpoint_url,
+              active: 1,
+              created_at: Date.now()
+            })
+          );
+        });
         return;
       }
       if (req.method === "GET" && req.url?.endsWith("/radar")) {
@@ -171,8 +190,9 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
     const mockUrl = `http://127.0.0.1:${port}`;
 
     try {
-      // Write global profile in fake home
-      writeGlobalProfile(mockUrl, fakeHome);
+      // Write global profile in fake home (including optional defaultClaudeRoutineUrl)
+      const routineUrl = "https://api.anthropic.com/v1/claude_code/routines/trig_auto/fire";
+      writeGlobalProfile(mockUrl, fakeHome, { defaultClaudeRoutineUrl: routineUrl });
 
       // Prepare sample repo
       fs.writeFileSync(path.join(repoDir, "package.json"), JSON.stringify({ name: "@org/demo-cli-app" }));
@@ -195,6 +215,10 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       });
       assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
       assert.ok(initRes.stdout.includes("Claude Code Cloud Allowed Domain: 127.0.0.1"));
+      assert.equal(registeredWakeTargets.length, 1);
+      assert.equal(registeredWakeTargets[0]?.kind, "claude_routine");
+      assert.equal(registeredWakeTargets[0]?.endpoint_url, routineUrl);
+      assert.equal(registeredWakeTargets[0]?.secret_header_env, "CLAUDE_ROUTINE_TOKEN");
 
       const generatedCfg = JSON.parse(
         fs.readFileSync(path.join(repoDir, ".agent-brain.json"), "utf8")
@@ -214,6 +238,7 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       });
       assert.equal(docOk.status, 0, docOk.stderr || docOk.stdout);
       assert.ok(docOk.stdout.includes("[PASS]"));
+      assert.ok(docOk.stdout.includes("Claude Routine"));
 
       // 3. `agent-brain doctor` fails with exit 1 when BRAIN_API_KEY is missing
       const envNoKey = { ...env };

@@ -55,8 +55,10 @@ Ardından tek komutla hem Cloudflare altyapısını kurup deploy edin hem de glo
 # İlk kez Cloudflare'e deploy ederek kurmak için (Vectorize + Secrets + Deploy tek akışta):
 agent-brain setup --deploy
 
-# Veya zaten canlı bir Worker'ınız varsa sadece bağlamak için:
-agent-brain setup --url https://agent-brain-worker.<alt-alan-adiniz>.workers.dev --api-key <BRAIN_API_KEY>
+# Veya zaten canlı bir Worker'ınız varsa sadece bağlamak için (opsiyonel bulut uyandırma dahil):
+agent-brain setup --url https://agent-brain-worker.<alt-alan-adiniz>.workers.dev --api-key <BRAIN_API_KEY> \
+  --routine-url https://api.anthropic.com/v1/claude_code/routines/<routine_id>/fire \
+  --routine-token <sk-ant-oat01-...>
 ```
 
 > **Güvenlik Notu:** `~/.agent-brain/config.json` içinde yalnızca `defaultWorkerUrl` saklanır; `BRAIN_API_KEY` asla düz metin config dosyasına yazılmaz, doğrudan işletim sistemi kullanıcı ortam değişkenine kaydedilir.
