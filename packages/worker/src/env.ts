@@ -9,5 +9,7 @@ export interface Env {
   BRAIN_API_KEY?: string;
   DASHBOARD_TOKEN?: string;
   WAKE_WEBHOOK_SECRET?: string;
+  /** Comma separated hosts wake webhooks may be sent to (`hooks.example.com`, `*.example.com`). Empty = webhooks off. */
+  WAKE_WEBHOOK_ALLOWED_HOSTS?: string;
   [key: string]: unknown;
 }

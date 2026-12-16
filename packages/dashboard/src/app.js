@@ -438,13 +438,29 @@ function renderEvolutionTab(snap) {
         ? `<div class="muted pad">Kayıtlı dinamik uzantı yok.</div>`
         : exts
             .map(
-              (x) => `<div class="card-row">
+              (x) => {
+                const review = x.review_status || "pending";
+                const reviewBadge =
+                  review === "approved" ? "badge-active" : review === "rejected" ? "badge-danger" : "";
+                const needsReview = x.kind !== "kv_state";
+                return `<div class="card-row">
                 <div class="card-row-head">
                   <strong>${esc(x.key)}</strong>
                   <span class="badge">${esc(x.kind)}</span>
+                  <span class="badge ${reviewBadge}">${esc(review)}</span>
                 </div>
                 <div class="muted">${esc(x.schema_or_body.slice(0, 140))}</div>
-              </div>`
+                ${
+                  needsReview
+                    ? `<div class="muted">Ajan yazdı (${esc(x.created_by_task || "?")}). Onaylanana kadar diğer ajanlara gösterilmez.</div>
+                <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+                  <button type="button" class="btn btn-xs" data-ext-review="${esc(x.key)}" data-next="approved">ONAYLA</button>
+                  <button type="button" class="btn btn-xs" data-ext-review="${esc(x.key)}" data-next="rejected">REDDET</button>
+                </div>`
+                    : ""
+                }
+              </div>`;
+              }
             )
             .join("");
   }
@@ -674,6 +690,25 @@ if (el.proposalsList) {
       } catch (err) {
         alert(err.message);
       }
+    }
+  });
+}
+
+if (el.extensionsList) {
+  el.extensionsList.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-ext-review]");
+    if (!btn) return;
+    const key = btn.getAttribute("data-ext-review");
+    const next = btn.getAttribute("data-next");
+    if (next === "approved" && !confirm(`'${key}' uzantısı onaylanınca bütün ajanlara kural olarak gösterilecek. Metni okudunuz mu?`)) {
+      return;
+    }
+    try {
+      // Requires DASHBOARD_TOKEN; BRAIN_API_KEY is refused so agents cannot approve their own playbooks.
+      await apiFetch("PATCH", `extensions/${encodeURIComponent(key)}/review`, { review_status: next });
+      await fetchSnapshot();
+    } catch (err) {
+      alert(err.message);
     }
   });
 }

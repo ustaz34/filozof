@@ -33,6 +33,12 @@ export class BrainBase extends DurableObject<Env> {
       ensureCol("memory_items", "stale_reason", "TEXT");
       ensureCol("contracts", "skeleton_landed", "INTEGER NOT NULL DEFAULT 0");
       ensureCol("contracts", "skeleton_sha", "TEXT");
+      // Agent-written protocols/playbooks need human review before other agents see them.
+      ensureCol("dynamic_extensions", "review_status", "TEXT NOT NULL DEFAULT 'pending'");
+      // kv_state is plain shared state, not instructions: it never waits for review.
+      this.ctx.storage.sql.exec(
+        "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"
+      );
     });
   }
 

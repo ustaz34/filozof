@@ -1507,9 +1507,18 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
       schema_or_body: "Always add rollback SQL in migration comments",
       created_by_task: "task-1"
     });
+    // Agent-written playbooks wait for human review before other agents see them
+    const pendingExts = await stub.queryExtensions({ projectId: "evo-proj", kind: "playbook" });
+    expect(pendingExts).toHaveLength(0);
+    await stub.reviewExtension({
+      projectId: "evo-proj",
+      key: "playbook.db-migration",
+      review_status: "approved"
+    });
     const exts = await stub.queryExtensions({ projectId: "evo-proj", kind: "playbook" });
     expect(exts).toHaveLength(1);
     expect(exts[0]?.key).toBe("playbook.db-migration");
+    expect(exts[0]?.review_status).toBe("approved");
 
     const prop = await stub.proposeBrainUpgrade({
       projectId: "evo-proj",

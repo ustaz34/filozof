@@ -7,6 +7,7 @@ import {
   ContractStatusSchema,
   DeadEndStatusSchema,
   ExtensionKindSchema,
+  ExtensionReviewStatusSchema,
   HandoffSnapshotSchema,
   MemoryCategorySchema,
   PROTOCOL_VERSION,
@@ -19,7 +20,17 @@ import { ProjectBrainDO } from "./brain-do.js";
 import type { Env } from "./env.js";
 import { handleHookRequest } from "./hooks/handler.js";
 import { handleMcpRequest } from "./mcp/handler.js";
-import { verifyBrainApiKey, verifyDashboardAuth } from "./security/auth.js";
+import {
+  checkWakeSecretEnvName,
+  checkWebhookUrl,
+  parseAllowedWebhookHosts
+} from "./security/webhook-policy.js";
+import {
+  extractBearerToken,
+  verifyBrainApiKey,
+  verifyDashboardAuth,
+  verifyDashboardTokenValue
+} from "./security/auth.js";
 
 export { ProjectBrainDO };
 
@@ -70,6 +81,22 @@ async function handleRestApi(
   const stub = env.PROJECT_BRAIN.getByName(projectId);
   const url = new URL(request.url);
 
+  // Human-only routes: reviewing agent-written protocols/playbooks. Agents hold BRAIN_API_KEY,
+  // so these accept DASHBOARD_TOKEN alone; otherwise an agent could approve its own playbook.
+  const isHumanReviewRoute =
+    (request.method === "PATCH" && /^extensions\/[^/]+\/review$/.test(subPath)) ||
+    (request.method === "GET" && subPath === "extensions" && url.searchParams.get("include_unreviewed") === "1");
+  if (isHumanReviewRoute) {
+    const token = extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token");
+    const humanAuthorized = await verifyDashboardTokenValue(token, env.DASHBOARD_TOKEN, undefined);
+    if (!humanAuthorized) {
+      return jsonResponse(
+        { ok: false, error: "This route requires DASHBOARD_TOKEN (human review); BRAIN_API_KEY is not accepted." },
+        403
+      );
+    }
+  }
+
   // Dashboard + CLI read/memory management endpoints accept DASHBOARD_TOKEN or BRAIN_API_KEY
   const isDashboardEligible =
     subPath === "snapshot" ||
@@ -79,7 +106,9 @@ async function handleRestApi(
     subPath.startsWith("upgrades") ||
     subPath.startsWith("memory");
 
-  const authorized = isDashboardEligible
+  const authorized = isHumanReviewRoute
+    ? true // already verified against DASHBOARD_TOKEN above
+    : isDashboardEligible
     ? await verifyDashboardAuth(request, env.DASHBOARD_TOKEN, env.BRAIN_API_KEY)
     : await verifyBrainApiKey(request, env.BRAIN_API_KEY);
 
@@ -347,6 +376,20 @@ async function handleRestApi(
           events: z.array(z.string()).optional()
         })
         .parse(await request.json());
+      // Validate here so callers get a clear 400; the DO re-checks the same policy.
+      if (body.kind === "webhook") {
+        const urlCheck = checkWebhookUrl(
+          body.endpoint_url,
+          parseAllowedWebhookHosts(env.WAKE_WEBHOOK_ALLOWED_HOSTS)
+        );
+        if (!urlCheck.ok) {
+          return jsonResponse({ ok: false, error: `Webhook hedefi reddedildi: ${urlCheck.reason}` }, 400);
+        }
+      }
+      const secretCheck = checkWakeSecretEnvName(body.secret_header_env);
+      if (!secretCheck.ok) {
+        return jsonResponse({ ok: false, error: `Webhook hedefi reddedildi: ${secretCheck.reason}` }, 400);
+      }
       return jsonResponse(await stub.registerWakeTarget({ projectId, ...body }));
     }
 
@@ -423,9 +466,23 @@ async function handleRestApi(
         items: await stub.queryExtensions({
           projectId,
           kind: kind ? ExtensionKindSchema.parse(kind) : undefined,
-          key_prefix: keyPrefix
+          key_prefix: keyPrefix,
+          // Only reached with DASHBOARD_TOKEN (checked above)
+          include_unreviewed: url.searchParams.get("include_unreviewed") === "1"
         })
       });
+    }
+
+    if (request.method === "PATCH" && /^extensions\/[^/]+\/review$/.test(subPath)) {
+      const key = decodeURIComponent(subPath.slice("extensions/".length, -"/review".length));
+      const body = z
+        .object({ review_status: ExtensionReviewStatusSchema })
+        .parse(await request.json());
+      const updated = await stub.reviewExtension({ projectId, key, review_status: body.review_status });
+      if (!updated) {
+        return jsonResponse({ ok: false, error: "Extension not found" }, 404);
+      }
+      return jsonResponse({ ok: true, item: updated });
     }
 
     if (request.method === "POST" && subPath === "upgrades") {

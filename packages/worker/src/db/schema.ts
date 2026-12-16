@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS dynamic_extensions (
   kind TEXT NOT NULL,
   schema_or_body TEXT NOT NULL,
   created_by_task TEXT,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  review_status TEXT NOT NULL DEFAULT 'pending'
 );
 
 CREATE TABLE IF NOT EXISTS upgrade_proposals (

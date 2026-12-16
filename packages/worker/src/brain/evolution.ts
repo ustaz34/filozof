@@ -2,6 +2,7 @@ import { BrainImmunity } from "./immunity.js";
 import type {
   DynamicExtensionRecord,
   ExtensionKind,
+  ExtensionReviewStatus,
   UpgradeProposalRecord,
   UpgradeProposalStatus
 } from "@agent-brain/shared";
@@ -16,19 +17,24 @@ export class BrainEvolution extends BrainImmunity {
   }): Promise<DynamicExtensionRecord> {
     this.ensureProjectId(input.projectId);
     const now = Date.now();
+    // protocol/playbook are instructions for the whole fleet: every new or changed body
+    // waits for a human review. kv_state is plain shared state and is approved on write.
+    const reviewStatus: ExtensionReviewStatus = input.kind === "kv_state" ? "approved" : "pending";
     this.ctx.storage.sql.exec(
-      `INSERT INTO dynamic_extensions (key, kind, schema_or_body, created_by_task, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO dynamic_extensions (key, kind, schema_or_body, created_by_task, updated_at, review_status)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          kind = excluded.kind,
          schema_or_body = excluded.schema_or_body,
          created_by_task = COALESCE(excluded.created_by_task, dynamic_extensions.created_by_task),
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         review_status = excluded.review_status`,
       input.key.trim(),
       input.kind,
       input.schema_or_body,
       input.created_by_task ?? null,
-      now
+      now,
+      reviewStatus
     );
 
     const rec = this.ctx.storage.sql
@@ -46,15 +52,23 @@ export class BrainEvolution extends BrainImmunity {
     return rec;
   }
 
+  /**
+   * Lists extensions. By default only reviewed ones (approved protocol/playbook and kv_state)
+   * are returned, because this is what agents read. The dashboard passes include_unreviewed.
+   */
   async queryExtensions(input?: {
     projectId?: string;
     kind?: ExtensionKind;
     key_prefix?: string;
+    include_unreviewed?: boolean;
   }): Promise<DynamicExtensionRecord[]> {
     if (input?.projectId) this.ensureProjectId(input.projectId);
     let rows = this.ctx.storage.sql
       .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC")
       .toArray();
+    if (!input?.include_unreviewed) {
+      rows = rows.filter((r) => r.review_status === "approved");
+    }
     if (input?.kind) {
       rows = rows.filter((r) => r.kind === input.kind);
     }
@@ -62,6 +76,33 @@ export class BrainEvolution extends BrainImmunity {
       rows = rows.filter((r) => r.key.startsWith(input.key_prefix!));
     }
     return rows;
+  }
+
+  /** Human review of an agent-written protocol/playbook (REST route requires DASHBOARD_TOKEN). */
+  async reviewExtension(input: {
+    projectId: string;
+    key: string;
+    review_status: ExtensionReviewStatus;
+  }): Promise<DynamicExtensionRecord | null> {
+    this.ensureProjectId(input.projectId);
+    const key = input.key.trim();
+    const existing = this.ctx.storage.sql
+      .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions WHERE key = ?", key)
+      .toArray()[0];
+    if (!existing) return null;
+    this.ctx.storage.sql.exec(
+      "UPDATE dynamic_extensions SET review_status = ? WHERE key = ?",
+      input.review_status,
+      key
+    );
+    this.broadcastWs({
+      type: "STATE_CHANGED",
+      reason: "extension_reviewed",
+      timestamp: Date.now()
+    });
+    return this.ctx.storage.sql
+      .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions WHERE key = ?", key)
+      .one();
   }
 
   async proposeBrainUpgrade(input: {

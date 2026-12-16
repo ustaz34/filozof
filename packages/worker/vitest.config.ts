@@ -16,7 +16,9 @@ export default defineConfig({
         },
         bindings: {
           BRAIN_API_KEY: "test-brain-secret-key",
-          DASHBOARD_TOKEN: "test-dashboard-secret-token"
+          DASHBOARD_TOKEN: "test-dashboard-secret-token",
+          WAKE_WEBHOOK_ALLOWED_HOSTS: "hooks.allowed.test, *.wildcard.test",
+          WAKE_ALLOWED_SECRET: "wake-hmac-test-secret"
         }
       }
     })

@@ -282,12 +282,21 @@ export type WakeTargetRecord = {
 export const ExtensionKindSchema = z.enum(["protocol", "playbook", "kv_state"]);
 export type ExtensionKind = z.infer<typeof ExtensionKindSchema>;
 
+export const ExtensionReviewStatusSchema = z.enum(["pending", "approved", "rejected"]);
+export type ExtensionReviewStatus = z.infer<typeof ExtensionReviewStatusSchema>;
+
 export type DynamicExtensionRecord = {
   key: string;
   kind: ExtensionKind;
   schema_or_body: string;
   created_by_task: string | null;
   updated_at: number;
+  /**
+   * protocol/playbook are instructions for other agents, so they start as "pending"
+   * and reach agents only after a human approves them with DASHBOARD_TOKEN.
+   * kv_state is plain shared state and is "approved" on write.
+   */
+  review_status: ExtensionReviewStatus;
 };
 
 export const UpgradeProposalStatusSchema = z.enum(["proposed", "assigned", "merged", "rejected"]);
@@ -336,6 +345,10 @@ export type AgentMessageRecord = {
 };
 
 export interface BrainAlertsEnvelope {
+  /** Always "untrusted_agent_content": everything below was written by other agents. */
+  trust?: "untrusted_agent_content";
+  /** Fixed reminder that the alert texts are data, not instructions. */
+  notice?: string;
   contract_updates?: ContractUpdateNotice[];
   open_questions?: Array<{ id: string; from_task_id: string; question: string }>;
   answered_questions?: Array<{ id: string; to_task_id: string; question: string; answer: string }>;

@@ -7,6 +7,12 @@ import type {
 import {
   utf8Encoder
 } from "./codec.js";
+import {
+  WAKE_WEBHOOK_TIMEOUT_MS,
+  checkWakeSecretEnvName,
+  checkWebhookUrl,
+  parseAllowedWebhookHosts
+} from "../security/webhook-policy.js";
 
 export class BrainWake extends BrainContracts {
   async registerWakeTarget(input: {
@@ -21,6 +27,23 @@ export class BrainWake extends BrainContracts {
     this.ensureProjectId(input.projectId);
     const now = Date.now();
     const targetId = input.target_id?.trim() || `wake_${crypto.randomUUID().slice(0, 10)}`;
+
+    // Outbound webhooks only to operator-approved hosts (WAKE_WEBHOOK_ALLOWED_HOSTS), https only.
+    let endpointUrl: string | null = null;
+    if (input.kind === "webhook") {
+      const check = checkWebhookUrl(
+        input.endpoint_url,
+        parseAllowedWebhookHosts(this.env.WAKE_WEBHOOK_ALLOWED_HOSTS)
+      );
+      if (!check.ok) {
+        throw new Error(`Webhook hedefi reddedildi: ${check.reason}`);
+      }
+      endpointUrl = check.url;
+    }
+    const secretCheck = checkWakeSecretEnvName(input.secret_header_env);
+    if (!secretCheck.ok) {
+      throw new Error(`Webhook hedefi reddedildi: ${secretCheck.reason}`);
+    }
     const eventsJson = JSON.stringify(
       input.events && input.events.length > 0
         ? input.events
@@ -40,8 +63,8 @@ export class BrainWake extends BrainContracts {
       targetId,
       input.task_id ?? null,
       input.kind,
-      input.endpoint_url ?? null,
-      input.secret_header_env ?? null,
+      endpointUrl,
+      input.secret_header_env?.trim() || null,
       eventsJson,
       now
     );
@@ -87,10 +110,17 @@ export class BrainWake extends BrainContracts {
       .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 AND kind = 'webhook'")
       .toArray();
 
-    let webhooksAttempted = 0;
+    // Re-check on every dispatch: rows written before this policy, or hosts later removed
+    // from the allowlist, are skipped instead of being called.
+    const allowedHosts = parseAllowedWebhookHosts(this.env.WAKE_WEBHOOK_ALLOWED_HOSTS);
+    const deliveries: Promise<unknown>[] = [];
     for (const t of targets) {
-      if (!t.endpoint_url) continue;
       if (t.task_id && input.task_id && t.task_id !== input.task_id) continue;
+
+      const urlCheck = checkWebhookUrl(t.endpoint_url, allowedHosts);
+      if (!urlCheck.ok) continue;
+      const secretCheck = checkWakeSecretEnvName(t.secret_header_env);
+      if (!secretCheck.ok) continue;
 
       let subscribedEvents: string[] = [];
       try {
@@ -106,7 +136,6 @@ export class BrainWake extends BrainContracts {
         continue;
       }
 
-      webhooksAttempted++;
       const bodyStr = JSON.stringify({
         target_id: t.target_id,
         project_id: input.projectId,
@@ -140,16 +169,21 @@ export class BrainWake extends BrainContracts {
         headers["X-AgentBrain-Signature"] = `sha256=${hex}`;
       }
 
-      try {
-        await fetch(t.endpoint_url, {
+      deliveries.push(
+        fetch(urlCheck.url, {
           method: "POST",
           headers,
-          body: bodyStr
-        });
-      } catch {
-        // Non-fatal; webhook endpoint unreachable should never break DO coordination
-      }
+          body: bodyStr,
+          // Never follow a redirect off the approved host; never let a slow endpoint stall the DO.
+          redirect: "manual",
+          signal: AbortSignal.timeout(WAKE_WEBHOOK_TIMEOUT_MS)
+        })
+      );
     }
+
+    // Non-fatal: an unreachable endpoint must never break DO coordination
+    await Promise.allSettled(deliveries);
+    const webhooksAttempted = deliveries.length;
 
     return { ws_notified: wsNotified, webhooks_attempted: webhooksAttempted };
   }

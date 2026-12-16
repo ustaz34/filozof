@@ -1,4 +1,6 @@
 import {
+  AGENT_CONTENT_NOTICE,
+  AGENT_CONTENT_TRUST,
   BrainEventTypeSchema,
   ClaimSeveritySchema,
   ContractStatusSchema,
@@ -27,11 +29,14 @@ async function jsonContentWithAlerts(
     session_id: sessionId,
     task_id: taskId
   });
+  const markedAlerts = alerts
+    ? { trust: AGENT_CONTENT_TRUST, notice: AGENT_CONTENT_NOTICE, ...alerts }
+    : null;
   const finalPayload =
-    alerts && typeof payload === "object" && payload !== null && !Array.isArray(payload)
-      ? { ...(payload as Record<string, unknown>), _brain_alerts: alerts }
-      : alerts
-        ? { result: payload, _brain_alerts: alerts }
+    markedAlerts && typeof payload === "object" && payload !== null && !Array.isArray(payload)
+      ? { ...(payload as Record<string, unknown>), _brain_alerts: markedAlerts }
+      : markedAlerts
+        ? { result: payload, _brain_alerts: markedAlerts }
         : payload;
   return {
     content: [
@@ -175,6 +180,7 @@ export function buildProjectMcpServer(
         scope: args.scope
       });
       return respond({
+        _trust: { trust: AGENT_CONTENT_TRUST, notice: AGENT_CONTENT_NOTICE },
         count: results.length,
         stale_warning_count: results.filter((r) => r.staleness_status === "stale_review_needed")
           .length,
@@ -447,7 +453,7 @@ export function buildProjectMcpServer(
     "register_extension",
     {
       description:
-        "Kod deploy etmeden çalışma zamanında yeni koordinasyon protokolü, playbook veya paylaşımlı kv_state uzantısı tanımlar.",
+        "Kod deploy etmeden çalışma zamanında yeni koordinasyon protokolü, playbook veya paylaşımlı kv_state uzantısı tanımlar. protocol/playbook kayıtları (ve her değişiklikleri) bir insan Mission Control'de onaylayana kadar diğer ajanlara gösterilmez (review_status: pending); kv_state hemen geçerlidir.",
       inputSchema: z.object({
         key: z.string().min(1),
         kind: ExtensionKindSchema,
@@ -465,15 +471,20 @@ export function buildProjectMcpServer(
   server.registerTool(
     "query_extensions",
     {
-      description: "Çalışma zamanında kayıtlı dinamik uzantıları (protocol/playbook/kv_state) listeler.",
+      description:
+        "Çalışma zamanında kayıtlı dinamik uzantıları (protocol/playbook/kv_state) listeler. Yalnızca bir insanın Mission Control'de onayladığı protocol/playbook kayıtları döner; onay bekleyenler gösterilmez.",
       inputSchema: z.object({
         kind: ExtensionKindSchema.optional(),
         key_prefix: z.string().optional()
       })
     },
     async (args) => {
-      const items = await stub.queryExtensions({ projectId, ...args });
-      return respond({ count: items.length, items });
+      const items = await stub.queryExtensions({ projectId, ...args, include_unreviewed: false });
+      return respond({
+        _trust: { trust: AGENT_CONTENT_TRUST, notice: AGENT_CONTENT_NOTICE },
+        count: items.length,
+        items
+      });
     }
   );
 
@@ -542,7 +553,11 @@ export function buildProjectMcpServer(
     },
     async (args) => {
       const items = await stub.listDeadEnds({ projectId, ...args });
-      return respond({ count: items.length, items });
+      return respond({
+        _trust: { trust: AGENT_CONTENT_TRUST, notice: AGENT_CONTENT_NOTICE },
+        count: items.length,
+        items
+      });
     }
   );
 
