@@ -212,6 +212,7 @@ export function getChangedFilesAgainstBase(
   defaultBranch: string,
   cwd: string = process.cwd()
 ): string[] {
+  cwd = getRepoRoot(cwd); // ls-files paths are cwd-relative; keep everything root-relative
   const files = new Set<string>();
   const ref = hasOriginRemote(cwd) ? `origin/${defaultBranch}` : defaultBranch;
   const add = (buf: Buffer) => {
@@ -427,17 +428,59 @@ export function createTaskWorktree(
   return { worktreePath, branchName };
 }
 
+export class WipCommitError extends Error {
+  constructor(public readonly hookOutput: string, public readonly files: string[]) {
+    super(
+      `WIP commit'i oluşturulamadı (büyük ihtimalle pre-commit kancası reddetti):\n${hookOutput.trim() || "(çıktı yok)"}`
+    );
+    this.name = "WipCommitError";
+  }
+}
+
+/**
+ * Stages ONLY tracked changes (`git add -u`) plus untracked files that are NOT ignored
+ * (`git ls-files --others --exclude-standard`), never `.agent-brain-local/`. No blind `git add -A`,
+ * so ignored scratch files and local credentials are never swept into a commit.
+ * Returns the staged path list.
+ */
+export function stageWorkingChanges(startDir: string = process.cwd()): string[] {
+  const cwd = getRepoRoot(startDir); // every path below is repo-root relative
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+  runGitRaw(["add", "-u"], cwd, { env }); // no pathspec = whole tree (git >= 2.0)
+  const untracked = splitNul(runGitRaw(["ls-files", "-z", "--others", "--exclude-standard"], cwd)).filter(
+    (p) => !isLocalStatePath(p)
+  );
+  if (untracked.length > 0) {
+    runGitRaw(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd, {
+      env,
+      input: untracked.join("\0") + "\0"
+    });
+  }
+  const staged = splitNul(runGitRaw(["diff", "--cached", "--name-only", "-z"], cwd));
+  const local = staged.filter(isLocalStatePath);
+  if (local.length > 0) {
+    runGitRaw(["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd, {
+      env,
+      input: local.join("\0") + "\0"
+    });
+  }
+  return staged.filter((p) => !isLocalStatePath(p));
+}
+
+export function wipBranchName(taskId: string): string {
+  return `wip/${taskId.replace(/[^a-zA-Z0-9._-]/g, "-")}`;
+}
+
 export function commitAndPushWipBranch(
   taskId: string,
   cwd: string = process.cwd(),
   pushToOrigin = true
-): { branchName: string; pushed: boolean; committed: boolean } {
-  const safeId = taskId.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const branchName = `wip/${safeId}`;
+): { branchName: string; pushed: boolean; committed: boolean; files: string[] } {
+  const branchName = wipBranchName(taskId);
   const current = getCurrentBranch(cwd);
 
   if (current !== branchName) {
-    const exists = tryRunGit(["rev-parse", "--verify", branchName], cwd);
+    const exists = tryRunGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], cwd);
     if (exists) {
       runGit(["checkout", branchName], cwd);
     } else {
@@ -445,11 +488,15 @@ export function commitAndPushWipBranch(
     }
   }
 
-  const status = runGit(["status", "--porcelain"], cwd);
+  const files = stageWorkingChanges(cwd);
   let committed = false;
-  if (status.length > 0) {
-    runGit(["add", "-A"], cwd);
-    runGit(["commit", "-m", `wip(${taskId}): handoff snapshot`], cwd);
+  if (files.length > 0) {
+    try {
+      runGitRaw(["commit", "-m", `wip(${taskId}): handoff snapshot`], cwd);
+    } catch (err) {
+      const detail = err instanceof GitCommandError ? `${err.stderr}\n${err.stdout}` : String(err);
+      throw new WipCommitError(detail, files);
+    }
     committed = true;
   }
 
@@ -459,13 +506,59 @@ export function commitAndPushWipBranch(
     pushed = true;
   }
 
-  return { branchName, pushed, committed };
+  return { branchName, pushed, committed, files };
 }
 
-export function fetchRebaseAndPushMain(
+export class RebaseConflictError extends Error {
+  constructor(public readonly upstream: string, public readonly conflictedFiles: string[], detail: string) {
+    super(
+      `'${upstream}' üzerine rebase çakıştı; rebase geri alındı (git rebase --abort), dal eski hâlinde. ` +
+        `Çakışan dosyalar: ${conflictedFiles.join(", ") || "(git bildirmedi)"}\n${detail.trim()}`
+    );
+    this.name = "RebaseConflictError";
+  }
+}
+
+/**
+ * `git rebase <upstream>`; on any failure collects the conflicted files, runs `git rebase --abort`
+ * so the repo is never left mid-rebase, and throws RebaseConflictError.
+ */
+export async function rebaseOrAbort(upstream: string, cwd: string = process.cwd()): Promise<void> {
+  try {
+    await runGitAsync(["rebase", upstream], cwd);
+  } catch (err) {
+    let conflicted: string[] = [];
+    try {
+      conflicted = splitNul(runGitRaw(["diff", "--name-only", "--diff-filter=U", "-z"], cwd));
+    } catch {
+      conflicted = [];
+    }
+    const inProgress = ["rebase-merge", "rebase-apply"].some((p) => {
+      const gitPath = tryRunGit(["rev-parse", "--path-format=absolute", "--git-path", p], cwd);
+      return gitPath ? fs.existsSync(gitPath) : false;
+    });
+    if (inProgress) {
+      runGitRaw(["rebase", "--abort"], cwd);
+    }
+    const detail = err instanceof GitCommandError ? `${err.stderr}\n${err.stdout}` : String(err);
+    throw new RebaseConflictError(upstream, conflicted, detail);
+  }
+}
+
+export interface LandingGitHooks {
+  /** Called after fetch+rebase, immediately before `git push`; throw to cancel the push. */
+  beforePush?: () => Promise<void>;
+}
+
+/**
+ * Fetch, rebase onto origin/<default> (aborting cleanly on conflict) and push HEAD to the default
+ * branch. Uses async git so landing-token renew timers keep running during slow hooks/network.
+ */
+export async function fetchRebaseAndPushMain(
   defaultBranch: string,
-  cwd: string = process.cwd()
-): { landedSha: string } {
+  cwd: string = process.cwd(),
+  hooks: LandingGitHooks = {}
+): Promise<{ landedSha: string }> {
   if (!hasOriginRemote(cwd)) {
     throw new Error("Git 'origin' uzak deposu tanımlı değil; main dalına push yapılamadı.");
   }
@@ -477,9 +570,10 @@ export function fetchRebaseAndPushMain(
     );
   }
 
-  runGit(["fetch", "origin", defaultBranch], cwd);
-  runGit(["rebase", `origin/${defaultBranch}`], cwd);
-  runGit(["push", "origin", `HEAD:${defaultBranch}`], cwd);
+  await runGitAsync(["fetch", "origin", defaultBranch], cwd);
+  await rebaseOrAbort(`origin/${defaultBranch}`, cwd);
+  if (hooks.beforePush) await hooks.beforePush();
+  await runGitAsync(["push", "origin", `HEAD:refs/heads/${defaultBranch}`], cwd);
   const landedSha = getHeadSha(cwd);
   return { landedSha };
 }

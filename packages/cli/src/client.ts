@@ -24,6 +24,14 @@ export interface BrainClientOptions {
   apiKey: string;
 }
 
+/** Error from the AgentBrain REST API, with the HTTP status (e.g. 409 = landing token no longer held). */
+export class AgentBrainApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = "AgentBrainApiError";
+  }
+}
+
 export class BrainClient {
   private readonly baseUrl: string;
   private readonly projectId: string;
@@ -59,7 +67,7 @@ export class BrainClient {
         typeof parsed === "object" && parsed !== null && "error" in parsed
           ? String((parsed as { error: unknown }).error)
           : `HTTP ${res.status}: ${text.slice(0, 300)}`;
-      throw new Error(`AgentBrain API hatası (${method} ${path}): ${errMsg}`);
+      throw new AgentBrainApiError(`AgentBrain API hatası (${method} ${path}): ${errMsg}`, res.status);
     }
 
     return parsed as T;
@@ -177,6 +185,27 @@ export class BrainClient {
 
   getLandingEntry(queueId: string): Promise<{ ok: true; entry: LandingQueueEntry }> {
     return this.request("GET", `landing/${encodeURIComponent(queueId)}`);
+  }
+
+  /** Extends the held landing token. 409 = not the holder / already expired (caller must not push). */
+  renewLanding(input: { queue_id: string; session_id: string }): Promise<{ ok: boolean; expires_at: number }> {
+    return this.request("POST", "landing/renew", input);
+  }
+
+  /**
+   * Drops a queue entry (waiting or granted) so the queue moves on. Falls back to
+   * `landing/complete {status:"aborted"}` on workers that predate the abort route.
+   */
+  async abortLanding(input: { queue_id: string; session_id: string; reason?: string }): Promise<{ ok: boolean }> {
+    try {
+      return await this.request<{ ok: boolean }>("POST", "landing/abort", input);
+    } catch (err) {
+      if (err instanceof AgentBrainApiError && err.status === 404 && /Unknown API route/.test(err.message)) {
+        await this.completeLanding({ queue_id: input.queue_id, status: "aborted" });
+        return { ok: true };
+      }
+      throw err;
+    }
   }
 
   completeLanding(input: {
