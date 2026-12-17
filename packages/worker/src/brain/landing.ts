@@ -13,6 +13,28 @@ import {
 } from "../landing/lanes.js";
 
 export class BrainLanding extends BrainEvolution {
+  /**
+   * The task a landing belongs to: explicit task_id, else the task the session is bound to,
+   * else the single unfinished task the session owns. Stored on the queue row so that
+   * completeLanding can mark the task landed, land its contracts and wake dependents (#8).
+   */
+  protected resolveLandingTaskId(sessionId: string, explicitTaskId?: string | null): string | null {
+    const explicit = explicitTaskId?.trim();
+    if (explicit) return explicit;
+    const bound = this.ctx.storage.sql
+      .exec<{ task_id: string | null }>("SELECT task_id FROM sessions WHERE session_id = ?", sessionId)
+      .toArray()[0]?.task_id;
+    if (bound) return bound;
+    const owned = this.ctx.storage.sql
+      .exec<{ task_id: string }>(
+        "SELECT task_id FROM tasks WHERE owner_session_id = ? AND status != 'landed' LIMIT 2",
+        sessionId
+      )
+      .toArray();
+    // Ambiguous ownership (several open tasks) is not guessed.
+    return owned.length === 1 ? owned[0]!.task_id : null;
+  }
+
   private getTaskMissingDependencies(taskId: string | null | undefined) {
     if (!taskId) return [];
     const taskRow = this.ctx.storage.sql
@@ -105,15 +127,7 @@ export class BrainLanding extends BrainEvolution {
 
     // Dependency-Gated Landing Check: block token if any depends_on task/contract is not 'landed'
     // unless caller explicitly invokes the logged escape hatch via override_reason.
-    const effectiveTaskId =
-      input.task_id ??
-      this.ctx.storage.sql
-        .exec<{ task_id: string | null }>(
-          "SELECT task_id FROM sessions WHERE session_id = ?",
-          input.session_id
-        )
-        .toArray()[0]?.task_id ??
-      null;
+    const effectiveTaskId = this.resolveLandingTaskId(input.session_id, input.task_id);
 
     const missingDeps = this.getTaskMissingDependencies(effectiveTaskId);
     if (missingDeps.length > 0) {
@@ -188,7 +202,7 @@ export class BrainLanding extends BrainEvolution {
          VALUES (?, ?, ?, ?, ?, ?, 'reverify_required', NULL, NULL, ?)`,
         queueId,
         input.session_id,
-        input.task_id ?? null,
+        effectiveTaskId,
         input.lane_id,
         input.base_sha,
         JSON.stringify(normalizedFiles),
@@ -229,7 +243,7 @@ export class BrainLanding extends BrainEvolution {
          VALUES (?, ?, ?, ?, ?, ?, 'waiting', NULL, NULL, ?)`,
         queueId,
         input.session_id,
-        input.task_id ?? null,
+        effectiveTaskId,
         input.lane_id,
         input.base_sha,
         JSON.stringify(normalizedFiles),
@@ -274,7 +288,7 @@ export class BrainLanding extends BrainEvolution {
        VALUES (?, ?, ?, ?, ?, ?, 'token_granted', ?, NULL, ?)`,
       queueId,
       input.session_id,
-      input.task_id ?? null,
+      effectiveTaskId,
       input.lane_id,
       input.base_sha,
       JSON.stringify(normalizedFiles),
@@ -439,6 +453,19 @@ export class BrainLanding extends BrainEvolution {
       // and unlock dependent tasks whose dependencies are now all 'landed'
       const unblockedTaskIds: string[] = [];
       const landedContractIds: string[] = [];
+
+      // Rows queued before #8 (or by a session bound to a task later) carry no task_id.
+      if (!entry.task_id) {
+        const derived = this.resolveLandingTaskId(entry.session_id, null);
+        if (derived) {
+          entry.task_id = derived;
+          this.ctx.storage.sql.exec(
+            "UPDATE landing_queue SET task_id = ? WHERE id = ?",
+            derived,
+            entry.id
+          );
+        }
+      }
 
       if (entry.task_id) {
         this.ctx.storage.sql.exec(
