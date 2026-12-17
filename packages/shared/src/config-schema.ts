@@ -14,7 +14,15 @@ export const LaneConfigSchema = z.object({
   mode: LaneModeSchema.default("parallel"),
   invalidatesAllLanes: z.boolean().optional().default(false),
   /** Glob patterns removed from `paths` (Ortak Beyin `disla`). `!pattern` entries in `paths` work too. */
-  exclude: z.array(z.string().min(1)).optional()
+  exclude: z.array(z.string().min(1)).optional(),
+  /**
+   * parallel-per-subdir only: helper sub-directories every sibling imports (default ["_shared"]).
+   * A change there locks the whole lane (or everything, see `sharedSubdirLock`). Entries without
+   * `/` are sub-directory names; entries with `/` or wildcards are globs on the file path.
+   */
+  sharedSubdirs: z.array(z.string().min(1)).optional(),
+  /** Lock used for a change in a shared sub-directory: "lane" (default) or "global". */
+  sharedSubdirLock: z.enum(["lane", "global"]).optional()
 });
 export type LaneConfig = z.infer<typeof LaneConfigSchema>;
 
@@ -245,31 +253,95 @@ export interface LaneClassification {
   invalidatesAllLanes: boolean;
 }
 
-function extractSubdirLockKey(lane: LaneConfig, matchedFiles: string[]): string {
+/** Lock key that serializes against every other landing. */
+export const GLOBAL_SERIAL_LOCK_KEY = "__GLOBAL_SERIAL__";
+/** Helper directories shared by every sibling sub-directory (Supabase edge functions `_shared`). */
+export const DEFAULT_SHARED_SUBDIRS: readonly string[] = ["_shared"];
+
+/** Directory part of a lane pattern before its first wildcard (`supabase/functions/iyzico-*` -> `supabase/functions`). */
+function patternBaseDir(pattern: string): string {
+  const norm = normalizeGlobPattern(pattern).replace(/\/+$/, "");
+  const wildcardIdx = norm.search(/[*?{]/);
+  if (wildcardIdx < 0) return norm;
+  const beforeWildcard = norm.slice(0, wildcardIdx);
+  const lastSlash = beforeWildcard.lastIndexOf("/");
+  return lastSlash >= 0 ? beforeWildcard.slice(0, lastSlash) : "";
+}
+
+function isSharedSubdir(lane: LaneConfig, file: string, subdirName: string): boolean {
+  const entries = lane.sharedSubdirs ?? DEFAULT_SHARED_SUBDIRS;
+  return entries.some((entry) => {
+    const e = entry.trim();
+    if (!e) return false;
+    // "name" matches the sub-directory name; "a/b/_shared" or a glob matches the file path.
+    return e.includes("/") || /[*?{]/.test(e) ? matchGlob(e, file) : e === subdirName;
+  });
+}
+
+interface SubdirLock {
+  key: string;
+  global: boolean;
+}
+
+function extractSubdirLockKey(lane: LaneConfig, matchedFiles: string[]): SubdirLock {
+  const bases = Array.from(
+    new Set(lane.paths.filter((p) => !p.trim().startsWith("!")).map(patternBaseDir).filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
+
   const subdirs = new Set<string>();
+  let laneWide = false;
   for (const file of matchedFiles) {
     const norm = normalizeRepoPath(file);
     let subdir = norm.split("/")[0] ?? "root";
-    for (const pat of lane.paths) {
-      const normPat = normalizeRepoPath(pat);
-      const wildcardIdx = normPat.indexOf("*");
-      const basePrefix =
-        wildcardIdx >= 0 ? normPat.slice(0, wildcardIdx).replace(/\/$/, "") : normPat;
-      if (basePrefix && norm.startsWith(basePrefix + "/")) {
-        const rest = norm.slice(basePrefix.length + 1);
-        const firstSeg = rest.split("/")[0];
-        if (firstSeg) {
-          subdir = `${basePrefix}/${firstSeg}`;
-          break;
+    for (const base of bases) {
+      if (norm.startsWith(base + "/")) {
+        const rest = norm.slice(base.length + 1);
+        const slash = rest.indexOf("/");
+        if (slash < 0) {
+          // A file directly in the lane's base dir (deno.json, import_map.json) affects every sub-directory.
+          laneWide = true;
+        } else {
+          const firstSeg = rest.slice(0, slash);
+          subdir = `${base}/${firstSeg}`;
+          if (isSharedSubdir(lane, norm, firstSeg)) laneWide = true;
         }
+        break;
       }
     }
+    if (!laneWide && isSharedSubdir(lane, norm, "")) laneWide = true;
     subdirs.add(subdir);
   }
-  if (subdirs.size === 1) {
-    return `${lane.id}:${Array.from(subdirs)[0]}`;
+  if (laneWide) {
+    return lane.sharedSubdirLock === "global"
+      ? { key: GLOBAL_SERIAL_LOCK_KEY, global: true }
+      : { key: `${lane.id}:*`, global: false };
   }
-  return `${lane.id}:*`;
+  if (subdirs.size === 1) {
+    return { key: `${lane.id}:${Array.from(subdirs)[0]}`, global: false };
+  }
+  return { key: `${lane.id}:*`, global: false };
+}
+
+function parseLockKey(key: string): { global: boolean; lanes: string[]; sub: string | null } {
+  if (key === GLOBAL_SERIAL_LOCK_KEY) return { global: true, lanes: [], sub: null };
+  const idx = key.indexOf(":");
+  if (idx >= 0) return { global: false, lanes: [key.slice(0, idx)], sub: key.slice(idx + 1) };
+  return { global: false, lanes: key.split("+").filter(Boolean), sub: null };
+}
+
+/**
+ * Whether two landing lock keys (as produced by `classifyChangedFiles`) cover overlapping code:
+ * `__GLOBAL_SERIAL__` conflicts with everything; `lane` / `lane:*` / multi-lane `a+b` cover the
+ * whole lane; `lane:sub/dir` conflicts only with the same sub-directory or a whole-lane key.
+ */
+export function lockKeysConflict(a: string, b: string): boolean {
+  if (a === b) return true;
+  const pa = parseLockKey(a);
+  const pb = parseLockKey(b);
+  if (pa.global || pb.global) return true;
+  if (!pa.lanes.some((l) => pb.lanes.includes(l))) return false;
+  if (pa.sub === null || pb.sub === null || pa.sub === "*" || pb.sub === "*") return true;
+  return pa.sub === pb.sub;
 }
 
 export function classifyChangedFiles(
@@ -331,6 +403,7 @@ export function classifyChangedFiles(
   const primaryLane = invalidatingLane ?? serialLane ?? matchedLanes[0]!;
 
   let effectiveLockKey = primaryLane.id;
+  let sharedSubdirGlobal = false;
   if (primaryLane.invalidatesAllLanes || primaryLane.mode === "serial") {
     effectiveLockKey = "__GLOBAL_SERIAL__";
   } else if (matchedLanes.length > 1) {
@@ -340,7 +413,9 @@ export function classifyChangedFiles(
       .join("+");
   } else if (primaryLane.mode === "parallel-per-subdir") {
     const filesForLane = laneHits.get(primaryLane.id)?.files ?? normalizedFiles;
-    effectiveLockKey = extractSubdirLockKey(primaryLane, filesForLane);
+    const subdirLock = extractSubdirLockKey(primaryLane, filesForLane);
+    effectiveLockKey = subdirLock.key;
+    sharedSubdirGlobal = subdirLock.global;
   }
 
   const testCommands = Array.from(new Set(matchedLanes.map((l) => l.testCommand)));
@@ -352,6 +427,7 @@ export function classifyChangedFiles(
     testCommands,
     hotAppendOnlyMatches,
     unmatchedFiles,
-    invalidatesAllLanes: matchedLanes.some((l) => Boolean(l.invalidatesAllLanes))
+    invalidatesAllLanes:
+      sharedSubdirGlobal || matchedLanes.some((l) => Boolean(l.invalidatesAllLanes))
   };
 }
