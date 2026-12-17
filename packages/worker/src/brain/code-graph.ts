@@ -10,11 +10,18 @@ import {
   normalizeRepoPath
 } from "@agent-brain/shared";
 import {
-  rankCodeNodesLexically,
-  removeCodeMapVectors,
-  searchCodeMapVectors,
-  upsertCodeMapVector
+  type SearchMode,
+  makeCodeMapVectorId,
+  queryVectorsByKind,
+  rankCodeNodesLexically
 } from "../memory/vector.js";
+import {
+  type VectorCoverage,
+  VECTOR_INLINE_MAX_ITEMS,
+  codeMapVectorCoverage,
+  enqueueVectorDeletions,
+  readCodeMapVectorPolicy
+} from "../memory/vector-queue.js";
 
 export class BrainCodeGraph extends BrainWake {
   async syncCodeGraph(input: {
@@ -41,6 +48,12 @@ export class BrainCodeGraph extends BrainWake {
     deleted_nodes: number;
     stale_memories_marked: number;
     vector_indexed: number;
+    /** File nodes still waiting for an embedding (processed by the DO alarm in batches). */
+    vector_pending: number;
+    /** File nodes the code-map vector policy/budget leaves to lexical search only (#17). */
+    vector_skipped: number;
+    vector_policy: { mode: string; budget: number };
+    vector_errors?: string[];
   }> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
@@ -69,23 +82,31 @@ export class BrainCodeGraph extends BrainWake {
       }
 
       const exportsJson = n.exports ? JSON.stringify(n.exports) : null;
+      // A changed node always goes back to "pending" so its vector is (re)built, independent of
+      // content_hash; a failed embedding is retried by the alarm queue (#16).
       this.ctx.storage.sql.exec(
-        `INSERT INTO code_nodes (node_id, node_type, path_or_name, content_hash, summary, exports_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO code_nodes (node_id, node_type, path_or_name, content_hash, summary, exports_json, updated_at,
+                                 vector_indexed, vector_attempts, vector_next_retry_at, vector_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL)
          ON CONFLICT(node_id) DO UPDATE SET
            node_type = excluded.node_type,
            path_or_name = excluded.path_or_name,
            content_hash = excluded.content_hash,
            summary = excluded.summary,
            exports_json = excluded.exports_json,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           vector_indexed = excluded.vector_indexed,
+           vector_attempts = 0,
+           vector_next_retry_at = 0,
+           vector_error = NULL`,
         n.node_id,
         n.node_type,
         normPath,
         n.content_hash ?? null,
         n.summary ?? null,
         exportsJson,
-        now
+        now,
+        n.node_type === "file" ? 0 : 3
       );
 
       upsertedNodes++;
@@ -142,15 +163,26 @@ export class BrainCodeGraph extends BrainWake {
       "Kod grafı güncellendi; ilişkili dosya değişti veya silindi."
     );
 
-    // Outside SQLite mutations: update Vectorize code_map summary cards ONLY for changed files
-    let vectorIndexed = 0;
-    for (const fileNode of changedFileNodes) {
-      const ok = await upsertCodeMapVector(this.env, projectId, fileNode);
-      if (ok) vectorIndexed++;
-    }
     if (deletedNodeIds.length > 0) {
-      await removeCodeMapVectors(this.env, projectId, deletedNodeIds);
+      enqueueVectorDeletions(
+        this.ctx.storage.sql,
+        deletedNodeIds.map((nid) => makeCodeMapVectorId(projectId, nid)),
+        now
+      );
     }
+
+    // Small syncs (hook / post-land incremental) embed inline in one batched AI call; big ones
+    // (initial index) only write SQLite here and leave embedding to the alarm queue, so one
+    // request never does hundreds of AI calls (#17).
+    const inline = changedFileNodes.length <= VECTOR_INLINE_MAX_ITEMS;
+    const q = await this.runVectorQueue(
+      inline
+        ? { nodeIds: changedFileNodes.map((n) => n.node_id), maxItems: VECTOR_INLINE_MAX_ITEMS }
+        : { maxItems: 0 }
+    );
+    await this.scheduleVectorWork();
+    const coverage = codeMapVectorCoverage(this.ctx.storage.sql);
+    const policy = readCodeMapVectorPolicy(this.env);
 
     this.broadcastWs({
       type: "STATE_CHANGED",
@@ -164,7 +196,11 @@ export class BrainCodeGraph extends BrainWake {
       upserted_edges: upsertedEdges,
       deleted_nodes: deletedNodeIds.length,
       stale_memories_marked: staleMarked,
-      vector_indexed: vectorIndexed
+      vector_indexed: q.indexed_node_ids.length,
+      vector_pending: coverage.pending,
+      vector_skipped: coverage.skipped,
+      vector_policy: policy,
+      ...(q.errors.length > 0 ? { vector_errors: q.errors.slice(0, 5) } : {})
     };
   }
 
@@ -247,26 +283,44 @@ export class BrainCodeGraph extends BrainWake {
     };
   }
 
-  async searchCodeMap(input: {
+  async searchCodeMapWithMode(input: {
     projectId: string;
     query: string;
     limit?: number;
-  }): Promise<CodeMapSearchResult[]> {
+  }): Promise<{
+    items: CodeMapSearchResult[];
+    search_mode: SearchMode;
+    search_reason?: string;
+    vector_coverage: VectorCoverage;
+  }> {
     const projectId = this.ensureProjectId(input.projectId);
     const limit = Math.min(Math.max(input.limit ?? 8, 1), 25);
 
     const nodes = this.ctx.storage.sql
-      .exec<CodeNodeRecord>("SELECT * FROM code_nodes ORDER BY updated_at DESC")
+      .exec<CodeNodeRecord & { vector_indexed: number }>("SELECT * FROM code_nodes ORDER BY updated_at DESC")
       .toArray();
-    if (nodes.length === 0) return [];
+    const coverage = codeMapVectorCoverage(this.ctx.storage.sql);
+    if (nodes.length === 0) {
+      return { items: [], search_mode: "lexical_fallback", search_reason: "empty_code_map", vector_coverage: coverage };
+    }
 
-    const nodeMap = new Map(nodes.map((n) => [n.node_id, n]));
-    const vecMatches = await searchCodeMapVectors(this.env, projectId, input.query, limit);
+    const byVectorId = new Map<string, CodeNodeRecord>();
+    for (const n of nodes) {
+      if (n.vector_indexed === 1) byVectorId.set(makeCodeMapVectorId(projectId, n.node_id), n);
+    }
+    const outcome = await queryVectorsByKind(
+      this.env,
+      projectId,
+      "code_map",
+      input.query,
+      Math.max(limit * 2, 10),
+      coverage.indexed
+    );
     const lexMatches = rankCodeNodesLexically(nodes, input.query, limit);
 
     const merged = new Map<string, { node: CodeNodeRecord; score: number }>();
-    for (const vm of vecMatches) {
-      const node = nodeMap.get(vm.nodeId);
+    for (const vm of outcome.matches) {
+      const node = byVectorId.get(vm.id);
       if (node) merged.set(node.node_id, { node, score: vm.score });
     }
     for (const lm of lexMatches) {
@@ -275,7 +329,7 @@ export class BrainCodeGraph extends BrainWake {
       else merged.set(lm.node.node_id, lm);
     }
 
-    return Array.from(merged.values())
+    const items = Array.from(merged.values())
       .sort((a, b) => b.score - a.score)
       .slice(0, limit)
       .map(({ node, score }) => {
@@ -296,5 +350,25 @@ export class BrainCodeGraph extends BrainWake {
           score
         };
       });
+    return {
+      items,
+      search_mode: outcome.search_mode,
+      ...(outcome.search_reason ? { search_reason: outcome.search_reason } : {}),
+      vector_coverage: coverage
+    };
+  }
+
+  /** Backward-compatible array form; every item carries search_mode / search_reason. */
+  async searchCodeMap(input: {
+    projectId: string;
+    query: string;
+    limit?: number;
+  }): Promise<Array<CodeMapSearchResult & { search_mode: SearchMode; search_reason?: string }>> {
+    const res = await this.searchCodeMapWithMode(input);
+    return res.items.map((item) => ({
+      ...item,
+      search_mode: res.search_mode,
+      ...(res.search_reason ? { search_reason: res.search_reason } : {})
+    }));
   }
 }

@@ -223,4 +223,13 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_messages_to ON agent_messages(to_task_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_messages_from ON agent_messages(from_task_id, status);
+
+-- 16. Kuyruktaki Vectorize silmeleri (silinen kod düğümleri / eskiyen hafıza; hata olursa alarm yeniden dener)
+CREATE TABLE IF NOT EXISTS vector_deletions (
+  vector_id TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL
+);
 `;

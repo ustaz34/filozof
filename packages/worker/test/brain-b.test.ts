@@ -1,6 +1,23 @@
+import { AgentBrainConfigSchema } from "@agent-brain/shared";
 import { env } from "cloudflare:workers";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { foldForSearch, rankMemoriesLexically } from "../src/memory/vector.js";
+import { FakeAi, FakeVectorize, injectVectorBindings, readRows } from "./helpers/fake-vector.js";
+
+function testConfig(projectId: string) {
+  return AgentBrainConfigSchema.parse({
+    projectId,
+    lanes: [{ id: "core", paths: ["**"], testCommand: "true" }],
+    flows: [{ id: "payments", paths: ["src/pay/**"] }]
+  });
+}
+
+async function drainAlarms(stub: DurableObjectStub, max = 50): Promise<number> {
+  let runs = 0;
+  while (runs < max && (await runDurableObjectAlarm(stub))) runs++;
+  return runs;
+}
 
 describe("brain-b: memory / vectors / graph / contracts / immunity / evolution", () => {
   it("#42 folds Turkish İ/ı/diacritics for lexical search", async () => {
@@ -34,5 +51,175 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
       5
     );
     expect(ranked).toHaveLength(1);
+  });
+
+  it("#3 memory search filters by kind, keeps topK valid and reports search_mode instead of failing silently", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("kind-proj");
+    const ai = new FakeAi();
+    const index = new FakeVectorize();
+    await injectVectorBindings(stub, ai, index);
+
+    // 120 code files whose summaries look exactly like the query flood the shared index
+    const nodes = Array.from({ length: 120 }, (_, i) => ({
+      node_id: `file:src/billing/invoice${i}.ts`,
+      node_type: "file" as const,
+      path_or_name: `src/billing/invoice${i}.ts`,
+      content_hash: `h${i}`,
+      summary: "billing invoice retry policy webhook",
+      exports: [`invoice${i}`]
+    }));
+    await stub.syncCodeGraph({ projectId: "kind-proj", nodes, edges: [] });
+    await drainAlarms(stub);
+    const mem = await stub.memorySave({
+      projectId: "kind-proj",
+      category: "pitfall",
+      content: "Fatura webhook yeniden deneme: billing retry policy idempotent olmalı"
+    });
+    expect(mem.vector_indexed).toBe(true);
+
+    const res = await stub.memorySearchWithMode({ projectId: "kind-proj", query: "billing invoice retry policy webhook", limit: 5 });
+    expect(res.search_mode).toBe("hybrid");
+    expect(res.items.map((i) => i.id)).toContain(mem.item.id);
+    expect(index.violations).toEqual([]);
+    for (const q of index.queries) {
+      expect(q.returnMetadata).toBe("indexed");
+      expect(q.topK).toBeLessThanOrEqual(100);
+    }
+    expect(index.queries.at(-1)?.filter).toMatchObject({ projectId: "kind-proj", status: "active", kind: "memory" });
+
+    const code = await stub.searchCodeMapWithMode({ projectId: "kind-proj", query: "invoice retry", limit: 5 });
+    expect(code.search_mode).toBe("hybrid");
+    expect(index.queries.at(-1)?.filter).toMatchObject({ kind: "code_map" });
+
+    // Vectorize outage: explicit lexical_fallback + reason, still answers lexically
+    index.failQuery = true;
+    const down = await stub.memorySearchWithMode({ projectId: "kind-proj", query: "webhook yeniden deneme" });
+    expect(down.search_mode).toBe("lexical_fallback");
+    expect(down.search_reason).toMatch(/vectorize_query_failed/);
+    expect(down.items.map((i) => i.id)).toContain(mem.item.id);
+    const arr = await stub.memorySearch({ projectId: "kind-proj", query: "webhook yeniden deneme" });
+    expect(arr[0]?.search_mode).toBe("lexical_fallback");
+    index.failQuery = false;
+
+    // Legacy index: vectors upserted before the `kind` metadata index existed
+    const legacy = env.PROJECT_BRAIN.getByName("kind-legacy-proj");
+    const ai2 = new FakeAi();
+    const idx2 = new FakeVectorize();
+    idx2.indexedProps = new Set(["projectId", "status"]);
+    await injectVectorBindings(legacy, ai2, idx2);
+    const old = await legacy.memorySave({ projectId: "kind-legacy-proj", category: "architecture", content: "Supabase RLS politikaları tenant_id ile süzer" });
+    const r1 = await legacy.memorySearchWithMode({ projectId: "kind-legacy-proj", query: "RLS tenant" });
+    expect(r1.search_mode).toBe("vector_kind_unfiltered");
+    expect(r1.search_reason).toMatch(/kind/);
+    expect(r1.items.map((i) => i.id)).toContain(old.item.id);
+    // owner creates the metadata index, then re-queues everything; alarm re-upserts with kind
+    idx2.indexedProps.add("kind");
+    const requeued = await legacy.reindexVectors({ projectId: "kind-legacy-proj" });
+    expect(requeued.memory_requeued).toBe(1);
+    await drainAlarms(legacy);
+    const r2 = await legacy.memorySearchWithMode({ projectId: "kind-legacy-proj", query: "RLS tenant" });
+    expect(r2.search_mode).toBe("hybrid");
+  });
+
+  it("#16 failed embeddings are retried by the alarm; content_hash does not block re-embedding", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("retry-proj");
+    const ai = new FakeAi();
+    const index = new FakeVectorize();
+    await injectVectorBindings(stub, ai, index);
+
+    ai.failAll = true;
+    const saved = await stub.memorySave({ projectId: "retry-proj", category: "decision", content: "Kargo eklentisi Yurtiçi API kullanır" });
+    expect(saved.vector_indexed).toBe(false);
+    const node = { node_id: "file:src/cargo.ts", node_type: "file" as const, path_or_name: "src/cargo.ts", content_hash: "c1", summary: "cargo" };
+    const s1 = await stub.syncCodeGraph({ projectId: "retry-proj", nodes: [node], edges: [] });
+    expect(s1.vector_indexed).toBe(0);
+    expect(s1.vector_pending).toBe(1);
+
+    const memRow = (await readRows<{ vector_indexed: number; vector_attempts: number; vector_next_retry_at: number; vector_error: string }>(
+      stub, "SELECT vector_indexed, vector_attempts, vector_next_retry_at, vector_error FROM memory_items WHERE id = ?", saved.item.id))[0]!;
+    expect(memRow.vector_indexed).toBe(0);
+    expect(memRow.vector_attempts).toBe(1);
+    expect(memRow.vector_next_retry_at).toBeGreaterThan(Date.now());
+    expect(memRow.vector_error).toMatch(/Workers AI/);
+    // an alarm is armed for the retry
+    const alarmAt = await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
+    expect(alarmAt).not.toBeNull();
+
+    // Same content_hash again: SQLite write skipped, but the node is still queued for embedding
+    const s2 = await stub.syncCodeGraph({ projectId: "retry-proj", nodes: [node], edges: [] });
+    expect(s2.skipped_unchanged).toBe(1);
+    expect(s2.vector_pending).toBe(1);
+
+    // AI recovers; simulate the backoff elapsing and run the alarm
+    ai.failAll = false;
+    await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE memory_items SET vector_next_retry_at = 0");
+      state.storage.sql.exec("UPDATE code_nodes SET vector_next_retry_at = 0");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    await drainAlarms(stub);
+    const after = await readRows<{ vector_indexed: number }>(stub, "SELECT vector_indexed FROM memory_items WHERE id = ?", saved.item.id);
+    expect(after[0]?.vector_indexed).toBe(1);
+    const nodeAfter = await readRows<{ vector_indexed: number }>(stub, "SELECT vector_indexed FROM code_nodes WHERE node_id = 'file:src/cargo.ts'");
+    expect(nodeAfter[0]?.vector_indexed).toBe(1);
+    expect(index.vectors.size).toBe(2);
+
+    // Superseding removes the old vector (queued delete) and indexes the new one
+    const v2 = await stub.memorySave({ projectId: "retry-proj", category: "decision", content: "Kargo eklentisi Aras API kullanır", supersedes_id: saved.item.id });
+    expect(v2.vector_indexed).toBe(true);
+    expect(index.deleted.some((id) => id.endsWith(saved.item.id))).toBe(true);
+  });
+
+  it("#17 big syncs defer embedding to batched alarm runs and respect the code-map vector budget", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("batch-proj");
+    const ai = new FakeAi();
+    const index = new FakeVectorize();
+    await injectVectorBindings(stub, ai, index);
+    await stub.configureProject({
+      projectId: "batch-proj",
+      config: testConfig("batch-proj")
+    });
+
+    const nodes = Array.from({ length: 500 }, (_, i) => ({
+      node_id: `file:src/${i < 40 ? "pay" : "misc"}/f${i}.ts`,
+      node_type: "file" as const,
+      path_or_name: `src/${i < 40 ? "pay" : "misc"}/f${i}.ts`,
+      content_hash: `h${i}`,
+      summary: `module ${i}`
+    }));
+    const res = await stub.syncCodeGraph({ projectId: "batch-proj", nodes, edges: [] });
+    expect(res.upserted_nodes).toBe(500);
+    expect(ai.calls).toHaveLength(0); // nothing embedded on the request path
+    expect(res.vector_pending).toBe(500);
+
+    const runs = await drainAlarms(stub);
+    expect(runs).toBeGreaterThanOrEqual(4); // 500 / 128 per run
+    expect(Math.max(...ai.calls)).toBeLessThanOrEqual(32);
+    expect(Math.max(...index.upsertBatches)).toBeLessThanOrEqual(1000);
+    expect(index.vectors.size).toBe(500);
+    expect(index.violations).toEqual([]);
+
+    // Budget mode (free tier): only 100 file vectors, flow files first
+    const small = env.PROJECT_BRAIN.getByName("budget-proj");
+    const ai2 = new FakeAi();
+    const idx2 = new FakeVectorize();
+    await injectVectorBindings(small, ai2, idx2, { VECTOR_CODE_MAP_BUDGET: "100" });
+    await small.configureProject({
+      projectId: "budget-proj",
+      config: testConfig("budget-proj")
+    });
+    const r2 = await small.syncCodeGraph({ projectId: "budget-proj", nodes, edges: [] });
+    expect(r2.vector_policy).toEqual({ mode: "budget", budget: 100 });
+    await drainAlarms(small);
+    const states = await readRows<{ vector_indexed: number; cnt: number }>(small,
+      "SELECT vector_indexed, COUNT(*) AS cnt FROM code_nodes GROUP BY vector_indexed ORDER BY vector_indexed");
+    expect(states).toEqual([{ vector_indexed: 1, cnt: 100 }, { vector_indexed: 2, cnt: 400 }]);
+    const payIndexed = await readRows<{ cnt: number }>(small,
+      "SELECT COUNT(*) AS cnt FROM code_nodes WHERE vector_indexed = 1 AND path_or_name LIKE 'src/pay/%'");
+    expect(payIndexed[0]?.cnt).toBe(40);
+    // skipped files are still found lexically
+    const lex = await small.searchCodeMapWithMode({ projectId: "budget-proj", query: "src/misc/f499.ts" });
+    expect(lex.items[0]?.path_or_name).toBe("src/misc/f499.ts");
+    expect(lex.vector_coverage).toEqual({ indexed: 100, pending: 0, skipped: 400 });
   });
 });

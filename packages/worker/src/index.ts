@@ -66,6 +66,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/**
+ * Per-request bounds for POST graph/sync (#17). Embedding is deferred to the DO alarm queue, so a
+ * request only does SQLite writes; these caps keep one request's CPU bounded. A 500-file chunk
+ * (~1,500 edges on Loop: 47k edges / 15k files) is far below them.
+ */
+const GRAPH_SYNC_MAX_NODES = 2000;
+const GRAPH_SYNC_MAX_EDGES = 20000;
+
 function validateProjectId(raw: string | undefined): string | null {
   if (!raw) return null;
   const decoded = decodeURIComponent(raw).trim();
@@ -180,13 +188,20 @@ async function handleRestApi(
       const q = url.searchParams.get("q") ?? "";
       const limit = Number(url.searchParams.get("limit") ?? "10");
       const scope = url.searchParams.get("scope") ?? undefined;
-      const items = await stub.memorySearch({
+      const res = await stub.memorySearchWithMode({
         projectId,
         query: q,
         limit: Number.isFinite(limit) ? limit : 10,
         scope
       });
-      return jsonResponse({ items });
+      return jsonResponse(res);
+    }
+
+    if (request.method === "POST" && subPath === "memory/reindex-vectors") {
+      const body = z
+        .object({ include_skipped: z.boolean().optional() })
+        .parse(await request.json().catch(() => ({})));
+      return jsonResponse(await stub.reindexVectors({ projectId, ...body }));
     }
 
     if (request.method === "POST" && subPath === "memory") {
@@ -327,7 +342,7 @@ async function handleRestApi(
               summary: z.string().nullable().optional(),
               exports: z.array(z.string()).optional()
             })
-          ),
+          ).max(GRAPH_SYNC_MAX_NODES, `Tek istekte en fazla ${GRAPH_SYNC_MAX_NODES} düğüm gönderilebilir; CLI kod grafını parçalara bölmeli.`),
           edges: z.array(
             z.object({
               from_node: z.string().min(1),
@@ -335,7 +350,7 @@ async function handleRestApi(
               edge_type: CodeEdgeTypeSchema,
               metadata_json: z.string().nullable().optional()
             })
-          ),
+          ).max(GRAPH_SYNC_MAX_EDGES, `Tek istekte en fazla ${GRAPH_SYNC_MAX_EDGES} kenar gönderilebilir; CLI kod grafını parçalara bölmeli.`),
           deleted_paths: z.array(z.string()).optional()
         })
         .parse(await request.json());
@@ -357,12 +372,12 @@ async function handleRestApi(
     if (request.method === "GET" && subPath === "graph/search") {
       const q = url.searchParams.get("q") ?? "";
       const limit = Number(url.searchParams.get("limit") ?? "8");
-      const items = await stub.searchCodeMap({
+      const res = await stub.searchCodeMapWithMode({
         projectId,
         query: q,
         limit: Number.isFinite(limit) ? limit : 8
       });
-      return jsonResponse({ items });
+      return jsonResponse(res);
     }
 
     if (request.method === "POST" && subPath === "wake/targets") {

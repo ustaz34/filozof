@@ -23,6 +23,7 @@ import {
   type WsAttachment
 } from "./codec.js";
 import { verifyDashboardTokenValue } from "../security/auth.js";
+import { VECTOR_MAX_ITEMS_PER_RUN } from "../memory/vector-queue.js";
 
 export class ProjectBrainDO extends BrainLanding {
   /**
@@ -81,6 +82,16 @@ export class ProjectBrainDO extends BrainLanding {
     }
 
     return Object.keys(alerts).length > 0 ? alerts : null;
+  }
+
+  /**
+   * Alarm: the landing/session cleanup in BrainLanding.alarm() first, then one bounded pass of
+   * the vector queue (#16/#17); the alarm is re-armed while vector work is due.
+   */
+  override async alarm(): Promise<void> {
+    await super.alarm();
+    await this.runVectorQueue({ maxItems: VECTOR_MAX_ITEMS_PER_RUN });
+    await this.scheduleVectorWork();
   }
 
   // ---------------------------------------------------------------------------

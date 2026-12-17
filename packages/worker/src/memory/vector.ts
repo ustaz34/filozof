@@ -23,28 +23,172 @@ export function makeCodeMapVectorId(projectId: string, nodeId: string): string {
   return `cm:${projectId.slice(0, 18)}:${safeNode.slice(-30)}:${suffix}`.slice(0, 64);
 }
 
+// ---------------------------------------------------------------------------
+// Platform limits this module relies on (checked 2026-12-17):
+// - Vectorize query topK: max 100 with returnMetadata "none"/"indexed", max 50 with
+//   returnMetadata "all" or returnValues true.
+//   https://developers.cloudflare.com/vectorize/reference/client-api/#topk
+//   https://developers.cloudflare.com/vectorize/platform/limits/
+// - Vectorize upsert batch: max 1000 vectors per call from a Worker binding.
+//   https://developers.cloudflare.com/vectorize/platform/limits/
+// - Metadata filters need a metadata index; vectors upserted BEFORE the index existed are not
+//   in it and must be re-upserted. Filter is applied first, topK taken from the filtered set.
+//   https://developers.cloudflare.com/vectorize/reference/metadata-filtering/
+// - Free plan: 5 million stored vector dimensions per account (= 4,882 bge-m3 vectors of 1024
+//   dims); Paid: first 10 million included. https://developers.cloudflare.com/workers/platform/pricing/#vectorize
+// - bge-m3: `text` accepts string | string[]; context window 60,000 tokens; `truncate_inputs`
+//   truncates instead of erroring. The docs do NOT state a maximum array length, so batches are
+//   kept small (EMBED_BATCH_SIZE) and each text is capped (EMBED_TEXT_MAX_CHARS).
+//   https://developers.cloudflare.com/workers-ai/models/bge-m3/
+// ---------------------------------------------------------------------------
+export const VECTORIZE_TOPK_MAX_INDEXED_METADATA = 100;
+export const VECTORIZE_TOPK_MAX_ALL_METADATA = 50;
+export const VECTORIZE_UPSERT_MAX_BATCH = 1000;
+export const EMBED_BATCH_SIZE = 32;
+export const EMBED_TEXT_MAX_CHARS = 2000;
+
+export type VectorKind = "memory" | "code_map";
+
+/**
+ * How a search was answered. Callers (MCP tools, REST, dashboard) must surface this so agents
+ * can tell a semantic answer from a keyword-only one; nothing falls back silently.
+ * - hybrid: vector (kind-filtered) + lexical merged
+ * - vector_kind_unfiltered: the `kind` metadata filter returned nothing although vectors of this
+ *   kind are indexed (index created before the `kind` metadata index) — ran an unfiltered
+ *   query and kept only this kind; results may be thinner.
+ * - lexical_fallback: no vector results at all; search_reason says why.
+ */
+export type SearchMode = "hybrid" | "vector_kind_unfiltered" | "lexical_fallback";
+
+export interface VectorQueryOutcome {
+  matches: Array<{ id: string; score: number; metadata?: Record<string, unknown> }>;
+  search_mode: SearchMode;
+  search_reason?: string;
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function clampText(text: string): string {
+  return text.length > EMBED_TEXT_MAX_CHARS ? text.slice(0, EMBED_TEXT_MAX_CHARS) : text;
+}
+
+/**
+ * Embeds many texts with as few Workers AI calls as possible. Result `vectors[i]` is null when
+ * the batch containing text i failed; `errors` carries the reason per failed batch.
+ */
+export async function generateEmbeddings(
+  ai: Ai | undefined,
+  texts: string[]
+): Promise<{ vectors: Array<number[] | null>; errors: string[]; calls: number }> {
+  const vectors: Array<number[] | null> = texts.map(() => null);
+  const errors: string[] = [];
+  if (!ai) return { vectors, errors: ["AI binding yok"], calls: 0 };
+  let calls = 0;
+  for (let start = 0; start < texts.length; start += EMBED_BATCH_SIZE) {
+    const chunk = texts.slice(start, start + EMBED_BATCH_SIZE).map(clampText);
+    calls++;
+    try {
+      const result = (await ai.run(EMBEDDING_MODEL as Parameters<Ai["run"]>[0], {
+        text: chunk,
+        truncate_inputs: true
+      } as never)) as { data?: number[][] };
+      const data = result?.data;
+      if (!Array.isArray(data) || data.length !== chunk.length) {
+        errors.push(
+          `Workers AI ${chunk.length} metin için ${Array.isArray(data) ? data.length : 0} vektör döndürdü`
+        );
+        continue;
+      }
+      for (let i = 0; i < chunk.length; i++) {
+        const vec = data[i];
+        vectors[start + i] = Array.isArray(vec) && vec.length > 0 ? vec : null;
+      }
+    } catch (err) {
+      errors.push(`Workers AI hatası: ${errText(err)}`);
+    }
+  }
+  if (errors.length > 0) {
+    console.warn(JSON.stringify({ level: "warn", msg: "Workers AI embedding batch failed", errors }));
+  }
+  return { vectors, errors, calls };
+}
+
 export async function generateEmbedding(
   ai: Ai | undefined,
   text: string
 ): Promise<number[] | null> {
-  if (!ai) {
-    return null;
+  if (!ai) return null;
+  const { vectors } = await generateEmbeddings(ai, [text]);
+  return vectors[0] ?? null;
+}
+
+export function memoryEmbeddingText(item: Pick<MemoryItem, "category" | "scope" | "content">): string {
+  return `[${item.category}] (${item.scope}) ${item.content}`;
+}
+
+export function codeMapEmbeddingText(node: CodeNodeRecord): string {
+  const exportsText = node.exports_json ? node.exports_json.slice(0, 400) : "";
+  return `[${node.node_type}] ${node.path_or_name} | ${node.summary ?? ""} | exports: ${exportsText}`;
+}
+
+export function memoryVectorMetadata(projectId: string, item: MemoryItem): Record<string, string> {
+  return {
+    projectId,
+    kind: "memory",
+    memoryId: item.id,
+    category: item.category,
+    scope: item.scope,
+    status: item.status
+  };
+}
+
+export function codeMapVectorMetadata(projectId: string, node: CodeNodeRecord): Record<string, string> {
+  return {
+    projectId,
+    kind: "code_map",
+    nodeId: node.node_id,
+    nodeType: node.node_type,
+    pathOrName: node.path_or_name,
+    status: "active"
+  };
+}
+
+/** Upserts in chunks of VECTORIZE_UPSERT_MAX_BATCH. Returns per-vector success. */
+export async function upsertVectorsBatched(
+  index: VectorizeIndex,
+  vectors: VectorizeVector[]
+): Promise<{ ok: boolean[]; errors: string[]; calls: number }> {
+  const ok = vectors.map(() => false);
+  const errors: string[] = [];
+  let calls = 0;
+  for (let start = 0; start < vectors.length; start += VECTORIZE_UPSERT_MAX_BATCH) {
+    const chunk = vectors.slice(start, start + VECTORIZE_UPSERT_MAX_BATCH);
+    calls++;
+    try {
+      await index.upsert(chunk);
+      for (let i = 0; i < chunk.length; i++) ok[start + i] = true;
+    } catch (err) {
+      errors.push(`Vectorize upsert hatası: ${errText(err)}`);
+    }
   }
+  return { ok, errors, calls };
+}
+
+export async function deleteVectorIds(
+  index: VectorizeIndex | undefined,
+  ids: string[]
+): Promise<{ ok: boolean; error?: string }> {
+  if (!index) return { ok: false, error: "MEMORY_INDEX binding yok" };
+  if (ids.length === 0) return { ok: true };
   try {
-    const result = (await ai.run(EMBEDDING_MODEL as Parameters<Ai["run"]>[0], {
-      text: [text]
-    })) as { data?: number[][] };
-    const vec = result?.data?.[0];
-    return Array.isArray(vec) && vec.length > 0 ? vec : null;
+    for (let start = 0; start < ids.length; start += VECTORIZE_UPSERT_MAX_BATCH) {
+      await index.deleteByIds(ids.slice(start, start + VECTORIZE_UPSERT_MAX_BATCH));
+    }
+    return { ok: true };
   } catch (err) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "Workers AI embedding generation skipped/fallback",
-        error: err instanceof Error ? err.message : String(err)
-      })
-    );
-    return null;
+    return { ok: false, error: `Vectorize silme hatası: ${errText(err)}` };
   }
 }
 
@@ -53,101 +197,112 @@ export async function upsertMemoryVector(
   projectId: string,
   item: MemoryItem
 ): Promise<boolean> {
-  if (!env.AI || !env.MEMORY_INDEX) {
-    return false;
-  }
-  const embedding = await generateEmbedding(
-    env.AI,
-    `[${item.category}] (${item.scope}) ${item.content}`
-  );
-  if (!embedding) {
-    return false;
-  }
-  try {
-    await env.MEMORY_INDEX.upsert([
-      {
-        id: makeVectorId(projectId, item.id),
-        values: embedding,
-        metadata: {
-          projectId,
-          kind: "memory",
-          memoryId: item.id,
-          category: item.category,
-          scope: item.scope,
-          status: item.status
-        }
-      }
-    ]);
-    return true;
-  } catch (err) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "Vectorize upsert failed, relying on DO SQLite storage",
-        error: err instanceof Error ? err.message : String(err)
-      })
-    );
-    return false;
-  }
+  if (!env.AI || !env.MEMORY_INDEX) return false;
+  const embedding = await generateEmbedding(env.AI, memoryEmbeddingText(item));
+  if (!embedding) return false;
+  const res = await upsertVectorsBatched(env.MEMORY_INDEX, [
+    { id: makeVectorId(projectId, item.id), values: embedding, metadata: memoryVectorMetadata(projectId, item) }
+  ]);
+  return res.ok[0] === true;
 }
 
 export async function removeSupersededVector(
   env: Env,
   projectId: string,
   memoryId: string
-): Promise<void> {
-  if (!env.MEMORY_INDEX) {
-    return;
+): Promise<boolean> {
+  const res = await deleteVectorIds(env.MEMORY_INDEX, [makeVectorId(projectId, memoryId)]);
+  return res.ok;
+}
+
+/**
+ * Kind-filtered vector query. Uses returnMetadata "indexed" so topK may go up to 100; callers
+ * map vector ids back to SQLite rows. `indexedCount` = how many vectors of this kind SQLite
+ * believes are indexed; when the kind filter returns nothing despite indexedCount > 0 we assume
+ * the `kind` metadata index is missing (index created by an older setup) and run one unfiltered
+ * query, reporting `vector_kind_unfiltered`.
+ */
+export async function queryVectorsByKind(
+  env: Env,
+  projectId: string,
+  kind: VectorKind,
+  queryText: string,
+  topK: number,
+  indexedCount: number
+): Promise<VectorQueryOutcome> {
+  if (!env.AI || !env.MEMORY_INDEX) {
+    return { matches: [], search_mode: "lexical_fallback", search_reason: "vector_bindings_missing: AI veya MEMORY_INDEX bağlı değil" };
   }
+  if (indexedCount <= 0) {
+    return { matches: [], search_mode: "lexical_fallback", search_reason: "no_indexed_vectors: bu türde henüz gömülmüş kayıt yok (kuyrukta olabilir)" };
+  }
+  const embedding = await generateEmbedding(env.AI, queryText);
+  if (!embedding) {
+    return { matches: [], search_mode: "lexical_fallback", search_reason: "embedding_failed: sorgu için Workers AI vektör üretemedi" };
+  }
+  const k = Math.min(Math.max(Math.trunc(topK), 1), VECTORIZE_TOPK_MAX_INDEXED_METADATA);
+  let filtered: VectorizeMatches;
   try {
-    await env.MEMORY_INDEX.deleteByIds([makeVectorId(projectId, memoryId)]);
-  } catch {
-    // Non-fatal; SQLite status='active' check enforces strong consistency regardless
+    filtered = await env.MEMORY_INDEX.query(embedding, {
+      topK: k,
+      filter: { projectId, status: "active", kind },
+      returnMetadata: "indexed"
+    });
+  } catch (err) {
+    console.warn(JSON.stringify({ level: "warn", msg: "Vectorize query failed", kind, error: errText(err) }));
+    return { matches: [], search_mode: "lexical_fallback", search_reason: `vectorize_query_failed: ${errText(err)}` };
+  }
+  const filteredMatches = (filtered.matches ?? []).map((m) => ({
+    id: m.id,
+    score: m.score,
+    metadata: m.metadata as Record<string, unknown> | undefined
+  }));
+  if (filteredMatches.length > 0) {
+    return { matches: filteredMatches, search_mode: "hybrid" };
+  }
+  // Kind filter returned nothing although SQLite says vectors exist: most likely the index has no
+  // `kind` metadata index yet (or the re-tag upserts are still queued). Try once without it.
+  try {
+    const unfiltered = await env.MEMORY_INDEX.query(embedding, {
+      topK: VECTORIZE_TOPK_MAX_INDEXED_METADATA,
+      filter: { projectId, status: "active" },
+      returnMetadata: "indexed"
+    });
+    return {
+      matches: (unfiltered.matches ?? []).map((m) => ({
+        id: m.id,
+        score: m.score,
+        metadata: m.metadata as Record<string, unknown> | undefined
+      })),
+      search_mode: "vector_kind_unfiltered",
+      search_reason:
+        "kind_filter_empty: 'kind' süzgeci sonuç vermedi; Vectorize'da 'kind' metadata dizini eksik olabilir (wrangler vectorize create-metadata-index ... --property-name=kind --type=string, ardından POST /api/:projectId/memory/reindex-vectors)."
+    };
+  } catch (err) {
+    return { matches: [], search_mode: "lexical_fallback", search_reason: `vectorize_query_failed: ${errText(err)}` };
   }
 }
 
+/** Backward-compatible helper: memory vector matches only (kind-filtered). */
 export async function searchVectorMatches(
   env: Env,
   projectId: string,
   query: string,
   limit: number
 ): Promise<Array<{ memoryId: string; score: number }>> {
-  if (!env.AI || !env.MEMORY_INDEX) {
-    return [];
+  const outcome = await queryVectorsByKind(env, projectId, "memory", query, Math.max(limit * 3, 10), 1);
+  const out: Array<{ memoryId: string; score: number }> = [];
+  for (const m of outcome.matches) {
+    if (m.metadata?.kind === "code_map" || m.id.startsWith("cm:")) continue;
+    const metaId =
+      typeof m.metadata?.memoryId === "string"
+        ? m.metadata.memoryId
+        : m.id.includes(":")
+          ? m.id.split(":").slice(1).join(":")
+          : m.id;
+    out.push({ memoryId: metaId, score: m.score });
   }
-  const embedding = await generateEmbedding(env.AI, query);
-  if (!embedding) {
-    return [];
-  }
-  try {
-    const matches = await env.MEMORY_INDEX.query(embedding, {
-      topK: Math.min(Math.max(limit * 3, 10), 30),
-      filter: { projectId, status: "active" },
-      returnMetadata: "all"
-    });
-    const out: Array<{ memoryId: string; score: number }> = [];
-    for (const m of matches.matches ?? []) {
-      // Backward compatible: older memory records had no `kind` field; exclude only `code_map`
-      if (m.metadata?.kind === "code_map") continue;
-      const metaId =
-        typeof m.metadata?.memoryId === "string"
-          ? m.metadata.memoryId
-          : m.id.includes(":")
-            ? m.id.split(":").slice(1).join(":")
-            : m.id;
-      out.push({ memoryId: metaId, score: m.score });
-    }
-    return out;
-  } catch (err) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "Vectorize query fallback to DO SQLite lexical scorer",
-        error: err instanceof Error ? err.message : String(err)
-      })
-    );
-    return [];
-  }
+  return out;
 }
 
 export async function upsertCodeMapVector(
@@ -155,90 +310,29 @@ export async function upsertCodeMapVector(
   projectId: string,
   node: CodeNodeRecord
 ): Promise<boolean> {
-  if (!env.AI || !env.MEMORY_INDEX) {
-    return false;
-  }
-  const exportsText = node.exports_json ? node.exports_json.slice(0, 400) : "";
-  const summaryCard = `[${node.node_type}] ${node.path_or_name} | ${node.summary ?? ""} | exports: ${exportsText}`;
-  const embedding = await generateEmbedding(env.AI, summaryCard);
-  if (!embedding) {
-    return false;
-  }
-  try {
-    await env.MEMORY_INDEX.upsert([
-      {
-        id: makeCodeMapVectorId(projectId, node.node_id),
-        values: embedding,
-        metadata: {
-          projectId,
-          kind: "code_map",
-          nodeId: node.node_id,
-          nodeType: node.node_type,
-          pathOrName: node.path_or_name,
-          status: "active"
-        }
-      }
-    ]);
-    return true;
-  } catch (err) {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "Code map Vectorize upsert failed, relying on DO SQLite",
-        error: err instanceof Error ? err.message : String(err)
-      })
-    );
-    return false;
-  }
+  if (!env.AI || !env.MEMORY_INDEX) return false;
+  const embedding = await generateEmbedding(env.AI, codeMapEmbeddingText(node));
+  if (!embedding) return false;
+  const res = await upsertVectorsBatched(env.MEMORY_INDEX, [
+    {
+      id: makeCodeMapVectorId(projectId, node.node_id),
+      values: embedding,
+      metadata: codeMapVectorMetadata(projectId, node)
+    }
+  ]);
+  return res.ok[0] === true;
 }
 
 export async function removeCodeMapVectors(
   env: Env,
   projectId: string,
   nodeIds: string[]
-): Promise<void> {
-  if (!env.MEMORY_INDEX || nodeIds.length === 0) {
-    return;
-  }
-  try {
-    await env.MEMORY_INDEX.deleteByIds(
-      nodeIds.map((nid) => makeCodeMapVectorId(projectId, nid))
-    );
-  } catch {
-    // Non-fatal
-  }
-}
-
-export async function searchCodeMapVectors(
-  env: Env,
-  projectId: string,
-  query: string,
-  limit: number
-): Promise<Array<{ nodeId: string; score: number }>> {
-  if (!env.AI || !env.MEMORY_INDEX) {
-    return [];
-  }
-  const embedding = await generateEmbedding(env.AI, query);
-  if (!embedding) {
-    return [];
-  }
-  try {
-    const matches = await env.MEMORY_INDEX.query(embedding, {
-      topK: Math.min(Math.max(limit * 2, 10), 25),
-      filter: { projectId, status: "active" },
-      returnMetadata: "all"
-    });
-    const out: Array<{ nodeId: string; score: number }> = [];
-    for (const m of matches.matches ?? []) {
-      if (m.metadata?.kind !== "code_map") continue;
-      if (typeof m.metadata?.nodeId === "string") {
-        out.push({ nodeId: m.metadata.nodeId, score: m.score });
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
+): Promise<boolean> {
+  const res = await deleteVectorIds(
+    env.MEMORY_INDEX,
+    nodeIds.map((nid) => makeCodeMapVectorId(projectId, nid))
+  );
+  return res.ok;
 }
 
 /**
