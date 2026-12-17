@@ -57,8 +57,31 @@ export const AgentBrainConfigSchema = z.object({
 
 export type AgentBrainConfig = z.infer<typeof AgentBrainConfigSchema>;
 
+/**
+ * Normalizes an already repo-relative path: `\` -> `/`, leading `./` removed, trimmed.
+ *
+ * Behaviour change (#1): absolute inputs are NOT turned into fake relative paths any more.
+ * Before, `/home/user/repo/src/a.ts` became `home/user/repo/src/a.ts`, which silently never
+ * matched anything. Now POSIX absolute paths keep their leading `/` (and Windows paths keep
+ * their drive / UNC prefix), so they can never collide with a repo-relative key. Callers that
+ * receive paths from Claude Code (hooks, MCP arguments) must convert them with
+ * `toRepoRelativePath` (paths.ts) first.
+ */
 export function normalizeRepoPath(filePath: string): string {
-  return filePath.replace(/\\/g, "/").replace(/^\.?\//, "").trim();
+  let out = filePath.trim().replace(/\\/g, "/");
+  while (out.startsWith("./")) {
+    out = out.slice(2);
+  }
+  return out;
+}
+
+/** Glob patterns are always repo-anchored: a leading `/` or `./` is dropped. */
+function normalizeGlobPattern(pattern: string): string {
+  let out = normalizeRepoPath(pattern);
+  while (out.startsWith("/")) {
+    out = out.slice(1);
+  }
+  return out;
 }
 
 /**
@@ -66,7 +89,7 @@ export function normalizeRepoPath(filePath: string): string {
  * Supports `**`, `*`, `?`, and exact file/folder paths.
  */
 export function matchGlob(pattern: string, rawPath: string): boolean {
-  const normPattern = normalizeRepoPath(pattern);
+  const normPattern = normalizeGlobPattern(pattern);
   const normPath = normalizeRepoPath(rawPath);
 
   if (normPattern === "**" || normPattern === "**/*") {
