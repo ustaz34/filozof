@@ -5,7 +5,7 @@ import {
   type AgentBrainConfig,
   type CodeEdgeType,
   type CodeNodeType,
-  matchGlob,
+  flowMatchesFile,
   normalizeRepoPath
 } from "@agent-brain/shared";
 
@@ -196,7 +196,7 @@ function analyzeFileContent(
 
   // 6. Configured flows from .agent-brain.json
   for (const flow of config?.flows ?? []) {
-    if (flow.paths.some((p) => matchGlob(p, relPath))) {
+    if (flowMatchesFile(flow, relPath)) {
       const fid = `flow:${flow.id}`;
       extraNodes.set(fid, {
         node_id: fid,

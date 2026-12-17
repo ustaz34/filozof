@@ -6,7 +6,7 @@ import {
   type CodeNodeRecord,
   type CodeNodeType,
   type ImpactRadiusResult,
-  matchGlob,
+  flowMatchesFile,
   normalizeRepoPath
 } from "@agent-brain/shared";
 import {
@@ -230,7 +230,7 @@ export class BrainCodeGraph extends BrainWake {
     // Also include matching `.agent-brain.json` configured flows
     const cfg = this.getStoredConfig();
     for (const fl of cfg?.flows ?? []) {
-      if (fl.paths.some((p) => matchGlob(p, normFile))) {
+      if (flowMatchesFile(fl, normFile)) {
         flows.add(fl.id);
       }
     }

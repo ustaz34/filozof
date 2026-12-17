@@ -12,14 +12,18 @@ export const LaneConfigSchema = z.object({
   paths: z.array(z.string().min(1)).min(1),
   testCommand: z.string().min(1),
   mode: LaneModeSchema.default("parallel"),
-  invalidatesAllLanes: z.boolean().optional().default(false)
+  invalidatesAllLanes: z.boolean().optional().default(false),
+  /** Glob patterns removed from `paths` (Ortak Beyin `disla`). `!pattern` entries in `paths` work too. */
+  exclude: z.array(z.string().min(1)).optional()
 });
 export type LaneConfig = z.infer<typeof LaneConfigSchema>;
 
 export const FlowConfigSchema = z.object({
   id: z.string().min(1).max(64),
   description: z.string().optional(),
-  paths: z.array(z.string().min(1)).min(1)
+  paths: z.array(z.string().min(1)).min(1),
+  /** Glob patterns removed from `paths`. `!pattern` entries in `paths` work too. */
+  exclude: z.array(z.string().min(1)).optional()
 });
 export type FlowConfig = z.infer<typeof FlowConfigSchema>;
 
@@ -84,49 +88,151 @@ function normalizeGlobPattern(pattern: string): string {
   return out;
 }
 
+const GLOB_CACHE_LIMIT = 4096;
+const globCache = new Map<string, RegExp | "ANY">();
+
+function escapeRegexChar(ch: string): string {
+  return "+.^$|()[]{}\\*?".includes(ch) ? "\\" + ch : ch;
+}
+
 /**
- * Lightweight, linear-safe glob matcher designed for <1ms Worker CPU budget.
- * Supports `**`, `*`, `?`, and exact file/folder paths.
+ * Finds matching `{`/`}` pairs (nested allowed). Unbalanced braces are left out and
+ * treated as literal characters.
  */
-export function matchGlob(pattern: string, rawPath: string): boolean {
-  const normPattern = normalizeGlobPattern(pattern);
-  const normPath = normalizeRepoPath(rawPath);
-
-  if (normPattern === "**" || normPattern === "**/*") {
-    return normPath.length > 0;
-  }
-  if (!normPattern.includes("*") && !normPattern.includes("?")) {
-    return normPath === normPattern;
-  }
-
-  let regexStr = "^";
-  for (let i = 0; i < normPattern.length; i++) {
-    const ch = normPattern[i]!;
-    if (ch === "*") {
-      const next = normPattern[i + 1];
-      const afterNext = normPattern[i + 2];
-      if (next === "*") {
-        if (afterNext === "/") {
-          regexStr += "(?:.*/)?";
-          i += 2;
-        } else {
-          regexStr += ".*";
-          i += 1;
-        }
-      } else {
-        regexStr += "[^/]*";
-      }
-    } else if (ch === "?") {
-      regexStr += "[^/]";
-    } else if ("+.^$|()[]{}\\".includes(ch)) {
-      regexStr += "\\" + ch;
-    } else {
-      regexStr += ch;
+function findBracePairs(pattern: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "{") {
+      stack.push(i);
+    } else if (ch === "}" && stack.length > 0) {
+      const open = stack.pop()!;
+      pairs.set(open, i);
     }
   }
-  regexStr += "$";
+  return pairs;
+}
 
-  return new RegExp(regexStr).test(normPath);
+function compileGlob(rawPattern: string): RegExp | "ANY" {
+  const cached = globCache.get(rawPattern);
+  if (cached) return cached;
+
+  let pattern = normalizeGlobPattern(rawPattern);
+  // "dir/" and "dir/**/" mean "everything below dir"
+  let dirOnly = false;
+  if (pattern.length > 1 && pattern.endsWith("/")) {
+    pattern = pattern.replace(/\/+$/, "");
+    dirOnly = !pattern.endsWith("**");
+  }
+
+  let compiled: RegExp | "ANY";
+  if (pattern === "**" || pattern === "**/*") {
+    compiled = "ANY";
+  } else {
+    const pairs = findBracePairs(pattern);
+    const closers = new Set(pairs.values());
+    const openStack: number[] = [];
+    let re = "^";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!;
+      if (ch === "*") {
+        if (pattern[i + 1] === "*") {
+          if (pattern[i + 2] === "/") {
+            re += "(?:.*/)?";
+            i += 2;
+          } else {
+            re += ".*";
+            i += 1;
+          }
+        } else {
+          re += "[^/]*";
+        }
+      } else if (ch === "?") {
+        re += "[^/]";
+      } else if (ch === "{" && pairs.has(i)) {
+        openStack.push(i);
+        re += "(?:";
+      } else if (ch === "}" && closers.has(i) && openStack.length > 0) {
+        openStack.pop();
+        re += ")";
+      } else if (ch === "," && openStack.length > 0) {
+        re += "|";
+      } else {
+        re += escapeRegexChar(ch);
+      }
+    }
+    if (dirOnly) {
+      re += "/.*";
+    } else if (!/[*?]/.test(pattern)) {
+      // Wildcard-free pattern (braces allowed): exact file, or a directory and everything below it.
+      re += "(?:/.*)?";
+    }
+    re += "$";
+    compiled = new RegExp(re);
+  }
+
+  if (globCache.size >= GLOB_CACHE_LIMIT) globCache.clear();
+  globCache.set(rawPattern, compiled);
+  return compiled;
+}
+
+/**
+ * Lightweight glob matcher designed for <1ms Worker CPU budget (compiled patterns are cached).
+ * Repo-relative, `/`-separated, case-sensitive. Supports:
+ * - `**` (any number of directories), `*` (anything but `/`), `?` (one char but `/`)
+ * - `{a,b}` brace alternation, nested allowed (`{src/{a,b},lib}/**`); unbalanced braces are literal
+ * - a leading `!` negates this single pattern (use `matchPathRules` for include/exclude lists)
+ * - a wildcard-free pattern matches that exact file AND, when it names a directory,
+ *   everything below it (`src` == `src` + `src/**`); a trailing `/` means "only below it"
+ */
+export function matchGlob(pattern: string, rawPath: string): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.startsWith("!")) {
+    return !matchGlob(trimmed.slice(1), rawPath);
+  }
+  const normPath = normalizeRepoPath(rawPath);
+  if (!normPath) return false;
+  const compiled = compileGlob(trimmed);
+  if (compiled === "ANY") return true;
+  return compiled.test(normPath);
+}
+
+/**
+ * Include/exclude list semantics (Ortak Beyin `kaliplar` + `disla`): the path matches when at
+ * least one positive pattern matches and no exclusion matches. Exclusions are the `!pattern`
+ * entries of `patterns` plus every entry of `exclude` (with or without a leading `!`).
+ */
+export function matchPathRules(
+  patterns: ReadonlyArray<string>,
+  exclude: ReadonlyArray<string> | null | undefined,
+  rawPath: string
+): boolean {
+  const negatives: string[] = [];
+  let included = false;
+  for (const p of patterns) {
+    const t = p.trim();
+    if (t.startsWith("!")) {
+      negatives.push(t.slice(1));
+    } else if (!included && matchGlob(t, rawPath)) {
+      included = true;
+    }
+  }
+  if (!included) return false;
+  for (const p of exclude ?? []) {
+    negatives.push(p.trim().replace(/^!/, ""));
+  }
+  return !negatives.some((n) => n && matchGlob(n, rawPath));
+}
+
+/** True when `file` belongs to the lane (`paths` minus `exclude` / `!` patterns). */
+export function laneMatchesFile(lane: Pick<LaneConfig, "paths" | "exclude">, file: string): boolean {
+  return matchPathRules(lane.paths, lane.exclude, file);
+}
+
+/** True when `file` belongs to the flow (`paths` minus `exclude` / `!` patterns). */
+export function flowMatchesFile(flow: Pick<FlowConfig, "paths" | "exclude">, file: string): boolean {
+  return matchPathRules(flow.paths, flow.exclude, file);
 }
 
 export interface LaneClassification {
@@ -177,7 +283,7 @@ export function classifyChangedFiles(
   for (const file of normalizedFiles) {
     let matchedAny = false;
     for (const lane of config.lanes) {
-      if (lane.paths.some((p) => matchGlob(p, file))) {
+      if (laneMatchesFile(lane, file)) {
         matchedAny = true;
         const existing = laneHits.get(lane.id);
         if (existing) {
@@ -193,7 +299,7 @@ export function classifyChangedFiles(
   }
 
   const hotAppendOnlyMatches = normalizedFiles.filter((file) =>
-    (config.hotAppendOnlyFiles ?? []).some((pat) => matchGlob(pat, file))
+    matchPathRules(config.hotAppendOnlyFiles ?? [], [], file)
   );
 
   // Fallback lane if files didn't match explicit lanes: prefer a core/serial lane, else last lane
