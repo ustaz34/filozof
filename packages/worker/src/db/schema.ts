@@ -223,4 +223,23 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_messages_to ON agent_messages(to_task_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_messages_from ON agent_messages(from_task_id, status);
+
+-- 16. Kalıcı Uyandırma Giden Kutusu (#29: tekrar deneme, soğuma, çift uyandırma engeli)
+CREATE TABLE IF NOT EXISTS wake_outbox (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  task_id TEXT,
+  event_type TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  payload_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wake_outbox_due ON wake_outbox(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_wake_outbox_dedupe ON wake_outbox(dedupe_key, created_at);
 `;

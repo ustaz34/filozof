@@ -359,3 +359,165 @@ describe("landing token renew, holder check and monotonic main (#21)", () => {
     expect((await stub.getRadar({ projectId })).latest_main_sha).toBe("sha_c");
   });
 });
+
+describe("single owner on resume, durable deduped wakes, landing never waits on wakes (#29)", () => {
+  async function pausedTask(projectId: string) {
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-orig", environment: "local", task_id: "task-r" });
+    await stub.saveHandoff({
+      projectId,
+      task_id: "task-r",
+      session_id: "sess-orig",
+      status: "paused",
+      snapshot: {
+        task_id: "task-r",
+        original_goal: "resume race",
+        current_cursor: { phase: "implementation", next_immediate_action: "continue" },
+        dead_ends_do_not_repeat: [],
+        files_touched_and_learned: [],
+        workspace_ref: { base_main_sha: "sha_0" },
+        updated_at: Date.now()
+      }
+    });
+    return stub;
+  }
+
+  it("lets exactly one of two concurrent resumers take the task (compare-and-set)", async () => {
+    const projectId = "resume-cas";
+    await pausedTask(projectId);
+    const [a, b] = await Promise.all([
+      post(projectId, "resume", { task_id: "task-r", new_session_id: "laptop", expected_owner_session_id: "sess-orig" }),
+      post(projectId, "resume", { task_id: "task-r", new_session_id: "cloud", expected_owner_session_id: "sess-orig" })
+    ]);
+    const statuses = [a.status, b.status].sort();
+    expect(statuses).toEqual([200, 409]);
+    const loser = a.status === 409 ? a : b;
+    expect(loser.json.code).toBe("owner_changed");
+    expect(["laptop", "cloud"]).toContain(loser.json.current_owner_session_id);
+  });
+
+  it("refuses to steal from a live owner without CAS, and logs an explicit takeover", async () => {
+    const projectId = "resume-live";
+    const stub = await pausedTask(projectId);
+    const first = await post(projectId, "resume", { task_id: "task-r", new_session_id: "laptop" });
+    expect(first.status).toBe(200); // paused task: free to take
+    await stub.recordToolTurn({ projectId, session_id: "laptop", task_id: "task-r", tool_name: "Edit", summary: "work" });
+
+    const second = await post(projectId, "resume", { task_id: "task-r", new_session_id: "cloud" });
+    expect(second.status).toBe(409);
+    expect(second.json.code).toBe("owner_active");
+    expect(second.json.current_owner_session_id).toBe("laptop");
+
+    const forced = await post(projectId, "resume", {
+      task_id: "task-r",
+      new_session_id: "cloud",
+      takeover: true,
+      takeover_reason: "laptop is offline"
+    });
+    expect(forced.status).toBe(200);
+    expect(forced.json.new_owner_session_id).toBe("cloud");
+    const snap = await stub.getDashboardSnapshot(projectId);
+    expect(snap.events.some((e) => e.event_type === "OVERRIDE_USED" && e.summary.includes("laptop is offline"))).toBe(true);
+  });
+
+  it("dedupes repeated wakes for the same task+event within the cooldown", async () => {
+    const projectId = "wake-dedupe";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerWakeTarget({
+      projectId,
+      target_id: "hook-1",
+      kind: "webhook",
+      endpoint_url: "https://hooks.allowed.test/wake",
+      events: ["AGENT_QUESTION"]
+    });
+    await stubWakeFetch(stub, () => new Response("ok", { status: 200 }));
+    const first = await stub.dispatchWake({ projectId, event_type: "AGENT_QUESTION", task_id: "t1", summary: "q1" });
+    const second = await stub.dispatchWake({ projectId, event_type: "AGENT_QUESTION", task_id: "t1", summary: "q2" });
+    const other = await stub.dispatchWake({ projectId, event_type: "AGENT_QUESTION", task_id: "t2", summary: "q3" });
+    expect(first.webhooks_attempted).toBe(1);
+    expect(second.webhooks_attempted).toBe(0);
+    expect(second.deduped).toBeGreaterThan(0);
+    expect(other.webhooks_attempted).toBe(1);
+    expect(await capturedRequests(stub)).toHaveLength(2);
+  });
+
+  it("retries a failed (non-2xx) delivery from the alarm with backoff and gives up after the max attempts", async () => {
+    const projectId = "wake-retry";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerWakeTarget({
+      projectId,
+      target_id: "hook-r",
+      kind: "webhook",
+      endpoint_url: "https://hooks.allowed.test/wake",
+      events: ["*"]
+    });
+    await stubWakeFetch(stub, (_url, attempt) => new Response("x", { status: attempt === 1 ? 503 : 200 }));
+    const res = await stub.dispatchWake({ projectId, event_type: "WAKE_TASK", task_id: "t", summary: "s" });
+    expect(res.queued_for_retry).toBe(1);
+    let rows = await sql<{ status: string; attempts: number; next_attempt_at: number }>(
+      stub,
+      "SELECT status, attempts, next_attempt_at FROM wake_outbox WHERE target_id = 'hook-r'"
+    );
+    expect(rows[0]).toMatchObject({ status: "pending", attempts: 1 });
+    expect(rows[0]!.next_attempt_at).toBeGreaterThan(Date.now());
+    expect(await runInDurableObject(stub, (_i: ProjectBrainDO, state) => state.storage.getAlarm())).not.toBeNull();
+
+    await sql(stub, "UPDATE wake_outbox SET next_attempt_at = ? WHERE target_id = 'hook-r'", Date.now() - 1);
+    await runInDurableObject(stub, async (_i: ProjectBrainDO, state) => {
+      await state.storage.setAlarm(Date.now() + 1000);
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    rows = await sql(stub, "SELECT status, attempts, next_attempt_at FROM wake_outbox WHERE target_id = 'hook-r'");
+    expect(rows[0]).toMatchObject({ status: "delivered", attempts: 2 });
+    expect(await capturedRequests(stub)).toHaveLength(2);
+
+    // Permanent failure: after the last allowed attempt the row is failed and an event is logged
+    await stubWakeFetch(stub, () => new Response("x", { status: 500 }));
+    await stub.dispatchWake({ projectId, event_type: "WAKE_TASK", task_id: "t-fail", summary: "s" });
+    await sql(stub, "UPDATE wake_outbox SET attempts = 7, next_attempt_at = ? WHERE task_id = 't-fail' AND target_id = 'hook-r'", Date.now() - 1);
+    await runInDurableObject(stub, async (_i: ProjectBrainDO, state) => {
+      await state.storage.setAlarm(Date.now() + 1000);
+    });
+    await runDurableObjectAlarm(stub);
+    rows = await sql(stub, "SELECT status, attempts, next_attempt_at FROM wake_outbox WHERE task_id = 't-fail' AND target_id = 'hook-r'");
+    expect(rows[0]).toMatchObject({ status: "failed", attempts: 8 });
+    const snap = await stub.getDashboardSnapshot(projectId);
+    expect(snap.events.some((e) => e.summary.includes("[WAKE_FAILED]"))).toBe(true);
+  });
+
+  it("completeLanding promotes the next landing and returns without waiting for wake deliveries", async () => {
+    const projectId = "land-async-wake";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.setTaskDependencies({ projectId, task_id: "be", depends_on: [] });
+    await stub.setTaskDependencies({ projectId, task_id: "fe", depends_on: ["be"] });
+    await stub.registerWakeTarget({
+      projectId,
+      target_id: "slow-hook",
+      kind: "webhook",
+      endpoint_url: "https://hooks.allowed.test/wake",
+      events: ["DEPENDENCY_READY"]
+    });
+    // A slow receiver: 1.5 s per delivery
+    await stubWakeFetch(stub, () => new Promise((r) => setTimeout(() => r(new Response("ok")), 1500)));
+
+    const holder = await stub.acquireLandingToken({
+      projectId,
+      session_id: "s-be",
+      task_id: "be",
+      lane_id: "web",
+      base_sha: "sha_0",
+      changed_files: ["apps/web/a.ts"]
+    });
+    const next = await acquire(stub, projectId, "s-next", "apps/web/b.ts");
+    const started = Date.now();
+    const done = await stub.completeLanding({ projectId, queue_id: holder.queue_id, landed_sha: "sha_1", status: "landed" });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(done.promoted_next?.id).toBe(next.queue_id);
+    const rows = await sql<{ status: string }>(stub, "SELECT status FROM wake_outbox WHERE target_id = 'slow-hook'");
+    expect(rows).toHaveLength(1);
+    // Delivery finishes in the background
+    await new Promise((r) => setTimeout(r, 2000));
+    const after = await sql<{ status: string }>(stub, "SELECT status FROM wake_outbox WHERE target_id = 'slow-hook'");
+    expect(after[0]!.status).toBe("delivered");
+  });
+});

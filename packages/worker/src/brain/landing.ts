@@ -854,7 +854,7 @@ export class BrainLanding extends BrainEvolution {
       this.setMeta("latest_main_grant_seq", String(entry.grant_seq ?? this.nextGrantSeq(now)), now);
     }
 
-    await this.finishLandedTask({
+    const pendingWakes = await this.finishLandedTask({
       projectId,
       entry,
       landedSha: input.landed_sha,
@@ -863,8 +863,23 @@ export class BrainLanding extends BrainEvolution {
       now
     });
 
+    // Hand the token on first; wake deliveries (network I/O) must never hold the queue (#29).
     this.expireDeadLandingEntries(now);
     const promotedNext = this.promoteNextWaitingLanding(now);
+    const outboxIds: string[] = [];
+    for (const w of pendingWakes) {
+      outboxIds.push(...this.enqueueWake(w).outbox_ids);
+    }
+    if (outboxIds.length > 0) {
+      // Durable outbox + alarm retry; waitUntil keeps the object alive while the first attempt runs.
+      // https://developers.cloudflare.com/durable-objects/api/state/ (waitUntil)
+      await this.scheduleAlarmNoLaterThan(now + 30_000);
+      this.ctx.waitUntil(
+        this.flushWakeOutbox({ ids: outboxIds }).catch((err) =>
+          console.error(JSON.stringify({ level: "error", where: "wake_flush", error: String(err) }))
+        )
+      );
+    }
     const updatedEntry = this.ctx.storage.sql
       .exec<LandingQueueEntry>("SELECT * FROM landing_queue WHERE id = ?", input.queue_id)
       .one();
@@ -891,8 +906,9 @@ export class BrainLanding extends BrainEvolution {
     normalizedFiles: string[];
     invalidatesAll: boolean;
     now: number;
-  }): Promise<void> {
+  }): Promise<PendingWake[]> {
     const { projectId, entry, landedSha, normalizedFiles, invalidatesAll, now } = params;
+    const wakes: PendingWake[] = [];
     // Release claims owned by this session/task on landed files, mark task & its contracts landed,
     // and unlock dependent tasks whose dependencies are now all 'landed'
     const unblockedTaskIds: string[] = [];
@@ -970,8 +986,8 @@ export class BrainLanding extends BrainEvolution {
               landed_sha: landedSha
             }
           });
-          await this.dispatchWake({
-            projectId,
+          // Wakes are only queued here; completeLanding dispatches them after promotion (#29).
+          wakes.push({
             event_type: "DEPENDENCY_READY",
             task_id: candidate.task_id,
             summary: `Görev '${candidate.task_id}' için bağımlılıklar tamamlandı (ready_to_land).`,
@@ -1005,6 +1021,7 @@ export class BrainLanding extends BrainEvolution {
         changed_files: normalizedFiles
       }
     });
+    return wakes;
   }
 
   async getLandingEntry(queueId: string): Promise<LandingQueueEntry | null> {
@@ -1062,6 +1079,14 @@ export class BrainLanding extends BrainEvolution {
       });
     }
 
+    // Retry due wake deliveries; a failure here must not stop the alarm from rescheduling.
+    // (Alarm retries stop after six failures: https://developers.cloudflare.com/durable-objects/api/alarms/)
+    try {
+      await this.flushWakeOutbox();
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", where: "alarm_wake_flush", error: String(err) }));
+    }
+
     // Only reschedule if active records still require future TTL supervision
     const remainingActive =
       (this.ctx.storage.sql
@@ -1076,8 +1101,17 @@ export class BrainLanding extends BrainEvolution {
         )
         .one().cnt ?? 0);
 
-    if (remainingActive > 0) {
-      await this.ctx.storage.setAlarm(now + DEFAULT_ALARM_INTERVAL_MS);
+    const nextWakeDue = this.ctx.storage.sql
+      .exec<{ next: number | null }>(
+        `SELECT MIN(CASE status WHEN 'pending' THEN next_attempt_at ELSE updated_at + 120000 END) AS next
+         FROM wake_outbox WHERE status IN ('pending', 'delivering')`
+      )
+      .one().next;
+    const candidates: number[] = [];
+    if (remainingActive > 0) candidates.push(now + DEFAULT_ALARM_INTERVAL_MS);
+    if (nextWakeDue !== null) candidates.push(Math.max(nextWakeDue, Date.now() + 1000));
+    if (candidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...candidates));
     }
   }
 }
@@ -1108,3 +1142,10 @@ export interface CompleteLandingConflict {
   code: "not_holder" | "expired" | "already_landed" | "not_found";
   error: string;
 }
+
+type PendingWake = {
+  event_type: string;
+  task_id?: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+};

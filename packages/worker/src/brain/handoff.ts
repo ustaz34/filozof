@@ -307,13 +307,30 @@ export class BrainHandoff extends BrainMemory {
     return { ok: true, heartbeat: now, tail_length: tailLength };
   }
 
-  async resumeTask(input: {
-    projectId: string;
-    task_id: string;
-    new_session_id?: string;
-    environment?: SessionEnvironment;
-    machine_label?: string;
-  }): Promise<ResumeTaskBundle> {
+  /** Throwing variant for RPC/MCP callers; REST uses resumeTaskChecked (409 on ownership conflict). */
+  async resumeTask(input: ResumeTaskInput): Promise<ResumeTaskBundle> {
+    const res = await this.resumeTaskChecked(input);
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    return res.bundle;
+  }
+
+  /**
+   * Ownership is a compare-and-set (#29): the resume succeeds only if
+   *  - `expected_owner_session_id` (when given) equals the current owner, or
+   *  - the current owner is free: none, the caller itself, idle/handed off/closed, its heartbeat
+   *    is older than the lease, or the task was explicitly released (status paused/queued), or
+   *  - `takeover: true` is given; that is logged as OVERRIDE_USED.
+   * The check and the ownership write run with no await in between, so two machines resuming
+   * the same task cannot both win.
+   */
+  async resumeTaskChecked(
+    input: ResumeTaskInput
+  ): Promise<
+    | { ok: true; bundle: ResumeTaskBundle }
+    | { ok: false; code: "owner_changed" | "owner_active"; error: string; current_owner_session_id: string | null }
+  > {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
 
@@ -329,6 +346,38 @@ export class BrainHandoff extends BrainMemory {
       input.new_session_id?.trim() || `sess_${crypto.randomUUID().slice(0, 12)}`;
     const prevOwner = existingTask.owner_session_id;
     const newExpiry = now + this.getLeaseTtlMs();
+
+    if (input.expected_owner_session_id !== undefined) {
+      const expected = input.expected_owner_session_id?.trim() || null;
+      if (expected !== prevOwner) {
+        return {
+          ok: false,
+          code: "owner_changed",
+          current_owner_session_id: prevOwner,
+          error: `Görev '${input.task_id}' sahibi değişti: beklenen '${expected ?? "yok"}', şu anki '${prevOwner ?? "yok"}'. Görev başka bir oturum tarafından devralınmış olabilir.`
+        };
+      }
+    } else if (prevOwner && prevOwner !== newSessionId && !input.takeover) {
+      const owner = this.ctx.storage.sql
+        .exec<SessionRecord>("SELECT * FROM sessions WHERE session_id = ?", prevOwner)
+        .toArray()[0];
+      const ownerLive =
+        owner !== undefined &&
+        owner.status === "active" &&
+        owner.last_heartbeat > now - this.getLeaseTtlMs();
+      const released = existingTask.status === "paused" || existingTask.status === "queued";
+      if (ownerLive && !released) {
+        return {
+          ok: false,
+          code: "owner_active",
+          current_owner_session_id: prevOwner,
+          error: `Görev '${input.task_id}' hâlâ etkin '${prevOwner}' oturumunda (${owner?.machine_label ?? "ajan"}). Devralmak için expected_owner_session_id='${prevOwner}' ya da takeover=true (gerekçeyle, kayda geçer) verin.`
+        };
+      }
+    }
+
+    const forcedTakeover =
+      Boolean(input.takeover) && prevOwner !== null && prevOwner !== newSessionId;
 
     // Atomic SQLite handoff block: session registration, old session status, task ownership & symbol claims transfer!
     this.ctx.storage.sql.exec(
@@ -421,6 +470,21 @@ export class BrainHandoff extends BrainMemory {
 
     const inlinePatch = await this.loadPatchArtifact(updatedTask.patch_ref);
 
+    if (forcedTakeover) {
+      await this.postEvent({
+        projectId,
+        from_session: newSessionId,
+        event_type: "OVERRIDE_USED",
+        target_scope: "all",
+        summary: `[KAÇIŞ KAPISI] Görev '${input.task_id}' '${prevOwner}' oturumundan zorla devralındı. Gerekçe: ${input.takeover_reason?.trim() || "belirtilmedi"}`,
+        payload: {
+          task_id: input.task_id,
+          previous_owner_session_id: prevOwner,
+          takeover_reason: input.takeover_reason ?? null
+        }
+      });
+    }
+
     await this.postEvent({
       projectId,
       from_session: newSessionId,
@@ -429,7 +493,7 @@ export class BrainHandoff extends BrainMemory {
       summary: `Görev '${input.task_id}' yeni oturum '${newSessionId}' tarafından devralındı (önceki: ${prevOwner ?? "yok"}).`
     });
 
-    return {
+    const bundle: ResumeTaskBundle = {
       task: updatedTask,
       new_owner_session_id: newSessionId,
       previous_owner_session_id: prevOwner,
@@ -439,6 +503,7 @@ export class BrainHandoff extends BrainMemory {
       critical_events: criticalEvents,
       inline_patch: inlinePatch
     };
+    return { ok: true, bundle };
   }
 
   // ---------------------------------------------------------------------------
@@ -534,4 +599,17 @@ export class BrainHandoff extends BrainMemory {
     });
     return { ok: true, task: updated };
   }
+}
+
+export interface ResumeTaskInput {
+  projectId: string;
+  task_id: string;
+  new_session_id?: string;
+  environment?: SessionEnvironment;
+  machine_label?: string;
+  /** Compare-and-set: the owner the caller saw (null = unowned). Mismatch => conflict. */
+  expected_owner_session_id?: string | null;
+  /** Explicit, logged takeover from a live owner. */
+  takeover?: boolean;
+  takeover_reason?: string;
 }

@@ -351,7 +351,9 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
       task_id: "task-42",
       new_session_id: "sess-2",
       environment: "local",
-      machine_label: "macbook-m4"
+      machine_label: "macbook-m4",
+      // sess-1 is still live: resume is a compare-and-set on the owner the caller saw (#29)
+      expected_owner_session_id: "sess-1"
     });
 
     expect(bundle.new_owner_session_id).toBe("sess-2");
@@ -547,7 +549,8 @@ describe("AgentBrain Worker & ProjectBrainDO", () => {
     const resumed = await stub.resumeTask({
       projectId: "post-tool-proj",
       task_id: "task-pt",
-      new_session_id: "sess-pt-2"
+      new_session_id: "sess-pt-2",
+      expected_owner_session_id: "sess-pt"
     });
     expect(resumed.verbatim_tail).toHaveLength(1);
     const storedOut = resumed.verbatim_tail[0]!.raw_output!;

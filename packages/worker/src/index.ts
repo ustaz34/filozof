@@ -296,10 +296,15 @@ async function handleRestApi(
           task_id: z.string().min(1),
           new_session_id: z.string().optional(),
           environment: SessionEnvironmentSchema.optional(),
-          machine_label: z.string().optional()
+          machine_label: z.string().optional(),
+          expected_owner_session_id: z.string().nullable().optional(),
+          takeover: z.boolean().optional(),
+          takeover_reason: z.string().max(500).optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.resumeTask({ projectId, ...body }));
+      const res = await stub.resumeTaskChecked({ projectId, ...body });
+      // 409: another live session owns the task (or the owner changed since the caller looked)
+      return jsonResponse(res.ok ? res.bundle : res, res.ok ? 200 : 409);
     }
 
     if (request.method === "POST" && subPath === "contracts/skeleton") {
