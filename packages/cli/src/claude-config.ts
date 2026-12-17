@@ -8,7 +8,16 @@ import path from "node:path";
 import { type AgentBrainConfig, AgentBrainConfigSchema, type LaneConfig } from "@agent-brain/shared";
 
 export const AGENT_BRAIN_MCP_SERVER = "agent-brain";
-export const AGENT_BRAIN_HOOK_ENDPOINTS = ["session-start", "pre-edit", "post-tool", "stop"] as const;
+/** Worker hook endpoints (/hooks/:projectId/<endpoint>); the old HTTP template used the first four. */
+export const AGENT_BRAIN_HOOK_ENDPOINTS = [
+  "session-start",
+  "pre-edit",
+  "post-tool",
+  "stop",
+  "session-end",
+  "subagent-start",
+  "subagent-stop"
+] as const;
 
 type JsonObject = Record<string, unknown>;
 
@@ -54,8 +63,18 @@ export function mergeMcpJson(existing: JsonObject | null, agentBrainServer: Json
 
 const AGENT_BRAIN_HOOK_URL = new RegExp(`/hooks/[^/]+/(${AGENT_BRAIN_HOOK_ENDPOINTS.join("|")})$`);
 
-/** Daha önce `agent-brain init` tarafından eklenmiş bir HTTP kancası mı? (Worker URL'si değişmiş olsa da tanınır.) */
+/**
+ * Daha önce `agent-brain init` tarafından eklenmiş bir kanca mı? Yeni komut kancası
+ * (`node …/.claude/hooks/agent-brain-hook.mjs <olay>`) ya da eski HTTP kancası (Worker URL'si
+ * değişmiş olsa da tanınır); ikisi de yeniden init'te çıkarılıp güncel grupla değiştirilir.
+ */
 export function isAgentBrainHook(hook: unknown): boolean {
+  if (isObject(hook) && hook.type === "command") {
+    const parts = [hook.command, ...(Array.isArray(hook.args) ? hook.args : [])].filter(
+      (v): v is string => typeof v === "string"
+    );
+    return parts.some((p) => p.includes("agent-brain-hook.mjs"));
+  }
   if (!isObject(hook) || hook.type !== "http" || typeof hook.url !== "string") return false;
   if (!AGENT_BRAIN_HOOK_URL.test(hook.url)) return false;
   const headers = isObject(hook.headers) ? hook.headers : {};

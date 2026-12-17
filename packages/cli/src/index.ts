@@ -37,11 +37,14 @@ import {
   collectMarkdownFiles,
   encodeClaudeProjectDir,
   mergeAgentBrainConfig,
+  isAgentBrainHook,
   mergeClaudeSettings,
   mergeMcpJson,
   prepareMemoryMarkdown,
   readExistingJsonObject
 } from "./claude-config.js";
+import { fetchHandoffPatch } from "./handoff-patch.js";
+import { AGENT_BRAIN_HOOK_SCRIPT, HOOK_SCRIPT_REL_PATH, agentBrainHooksConfig } from "./hook-script.js";
 import { readBeyinCandidates } from "./beyin-import.js";
 import {
   GitCommandError,
@@ -444,66 +447,18 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
 
   const claudeDir = path.join(cwd, ".claude");
   fs.mkdirSync(claudeDir, { recursive: true });
+  // #2 #23 #36 #37 #38: command hooks running .claude/hooks/agent-brain-hook.mjs (see hook-script.ts
+  // for why HTTP hooks cannot do SessionStart, machine name/branch or a visible fail-open warning).
   const claudeSettings = {
-    allowedHttpHookUrls: [`${workerUrl}/hooks/*`],
-    httpHookAllowedEnvVars: ["BRAIN_API_KEY"],
-    hooks: {
-      SessionStart: [
-        {
-          hooks: [
-            {
-              type: "http",
-              url: `${workerUrl}/hooks/${projectId}/session-start`,
-              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
-              allowedEnvVars: ["BRAIN_API_KEY"]
-            }
-          ]
-        }
-      ],
-      PreToolUse: [
-        {
-          matcher: "Edit|MultiEdit|Write",
-          hooks: [
-            {
-              type: "http",
-              url: `${workerUrl}/hooks/${projectId}/pre-edit`,
-              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
-              allowedEnvVars: ["BRAIN_API_KEY"]
-            }
-          ]
-        }
-      ],
-      PostToolUse: [
-        {
-          matcher: "Edit|MultiEdit|Write|Bash|NotebookEdit",
-          hooks: [
-            {
-              type: "http",
-              url: `${workerUrl}/hooks/${projectId}/post-tool`,
-              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
-              allowedEnvVars: ["BRAIN_API_KEY"]
-            }
-          ]
-        }
-      ],
-      Stop: [
-        {
-          hooks: [
-            {
-              type: "http",
-              url: `${workerUrl}/hooks/${projectId}/stop`,
-              headers: { Authorization: "Bearer ${BRAIN_API_KEY}" },
-              allowedEnvVars: ["BRAIN_API_KEY"]
-            }
-          ]
-        }
-      ]
-    }
+    hooks: agentBrainHooksConfig()
   };
   const mergedSettings = mergeClaudeSettings(existingSettings, claudeSettings);
 
   fs.writeFileSync(agentBrainPath, JSON.stringify(config, null, 2) + "\n", "utf8");
   fs.writeFileSync(mcpPath, JSON.stringify(mergedMcp, null, 2) + "\n", "utf8");
+  const hookScriptPath = path.join(cwd, HOOK_SCRIPT_REL_PATH);
+  fs.mkdirSync(path.dirname(hookScriptPath), { recursive: true });
+  fs.writeFileSync(hookScriptPath, AGENT_BRAIN_HOOK_SCRIPT, "utf8");
   fs.writeFileSync(
     claudeSettingsPath,
     JSON.stringify(mergedSettings, null, 2) + "\n",
@@ -803,9 +758,17 @@ async function cmdResume(
     machine_label: os.hostname()
   });
 
+  const patchInfo = (bundle as { patch_info?: { inline?: boolean; total_bytes?: number } }).patch_info;
   if (flags["apply-patch"] && bundle.inline_patch) {
     applyPatchText(bundle.inline_patch, cwd);
     console.log("[agent-brain] Kayıtlı patch yerel çalışma dizinine uygulandı.");
+  } else if (flags["apply-patch"] && patchInfo && patchInfo.inline === false) {
+    // #18: the patch was too large to inline; page it and verify sha256 before applying.
+    const full = await fetchHandoffPatch((offset) => client.getHandoffPatchChunk(taskId, offset));
+    applyPatchText(full.text, cwd);
+    console.log(
+      `[agent-brain] Kayıtlı patch ${full.chunks} parçada indirildi (sha256 ${full.sha256.slice(0, 12)} doğrulandı) ve uygulandı.`
+    );
   }
 
   console.log(JSON.stringify(bundle, null, 2));
@@ -1645,8 +1608,28 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
         Array.isArray(parsed.httpHookAllowedEnvVars) &&
         parsed.httpHookAllowedEnvVars.includes("BRAIN_API_KEY");
 
-      if (hasUrlMatch && hasEnvAllow) {
-        pass(".claude/settings.json", `allowedHttpHookUrls ve httpHookAllowedEnvVars uyumlu`);
+      const settingsHooks = (parsed as { hooks?: Record<string, Array<{ hooks?: unknown[] }>> }).hooks ?? {};
+      const commandEvents = Object.entries(settingsHooks)
+        .filter(([, groups]) =>
+          Array.isArray(groups) &&
+          groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => isAgentBrainHook(h) && (h as { type?: string }).type === "command"))
+        )
+        .map(([event]) => event);
+      const scriptExists = fs.existsSync(path.join(cwd, HOOK_SCRIPT_REL_PATH));
+      if (commandEvents.length > 0) {
+        // Command hooks (current template): no HTTP allow-lists needed; the script must exist.
+        if (!scriptExists) {
+          fail(".claude/settings.json", `${HOOK_SCRIPT_REL_PATH} bulunamadı ('agent-brain init' yeniden yazar)`);
+        } else if (!commandEvents.includes("SessionStart") || !commandEvents.includes("SessionEnd")) {
+          warn(".claude/settings.json", `AgentBrain kancaları eksik (${commandEvents.join(", ")}); 'agent-brain init' ile güncelleyin`);
+        } else {
+          pass(".claude/settings.json", `AgentBrain komut kancaları: ${commandEvents.join(", ")}`);
+        }
+      } else if (hasUrlMatch && hasEnvAllow) {
+        warn(
+          ".claude/settings.json",
+          "eski HTTP kancaları: SessionStart HTTP kancası Claude Code'da çalışmaz; 'agent-brain init' ile komut kancalarına geçin"
+        );
       } else {
         fail(
           ".claude/settings.json",

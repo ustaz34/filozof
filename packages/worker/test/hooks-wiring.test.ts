@@ -1,0 +1,386 @@
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import type { ProjectBrainDO } from "../src/brain-do.js";
+import type { Env } from "../src/env.js";
+import { handleHookRequest } from "../src/hooks/handler.js";
+
+const API_HEADERS = {
+  Authorization: "Bearer test-brain-secret-key",
+  "Content-Type": "application/json"
+};
+
+interface HookResult {
+  ok?: boolean;
+  allowed?: boolean;
+  ignored_path?: string;
+  file_path?: string;
+  changed_files?: string[];
+  deny_message?: string;
+  additionalContext?: string;
+  error?: string;
+  hookSpecificOutput?: {
+    hookEventName: string;
+    permissionDecision?: string;
+    permissionDecisionReason?: string;
+    additionalContext?: string;
+  };
+}
+
+async function hook(projectId: string, action: string, body: Record<string, unknown>) {
+  const res = await exports.default.fetch(`http://example.com/hooks/${projectId}/${action}`, {
+    method: "POST",
+    headers: API_HEADERS,
+    body: JSON.stringify(body)
+  });
+  return { status: res.status, body: await res.json<HookResult>() };
+}
+
+async function lock(projectId: string, sessionId: string, filePath: string) {
+  const stub = env.PROJECT_BRAIN.getByName(projectId);
+  await stub.registerSession({ projectId, session_id: sessionId, environment: "local" });
+  await stub.claimSymbols({
+    projectId,
+    session_id: sessionId,
+    file_path: filePath,
+    symbol_name: "*",
+    intent: "breaking refactor",
+    severity: "breaking_contract"
+  });
+}
+
+function sql<T>(projectId: string, query: string, ...params: unknown[]): Promise<T[]> {
+  const stub = env.PROJECT_BRAIN.getByName(projectId);
+  return runInDurableObject(stub, async (_i: ProjectBrainDO, state) =>
+    state.storage.sql.exec(query, ...params).toArray() as T[]
+  );
+}
+
+describe("#1 hook paths become repo-relative (Windows, POSIX, WSL, worktree)", () => {
+  const cases: Array<[string, Record<string, unknown>]> = [
+    [
+      "windows absolute + windows cwd",
+      { tool_input: { file_path: "C:\\Users\\faruk\\hadiaiai-hadiii\\src\\x.ts" }, cwd: "C:\\Users\\faruk\\hadiaiai-hadiii" }
+    ],
+    [
+      "windows lower-case drive, forward slashes",
+      { tool_input: { file_path: "c:/users/faruk/hadiaiai-hadiii/src/x.ts" }, cwd: "C:\\Users\\faruk\\hadiaiai-hadiii" }
+    ],
+    [
+      "posix absolute, cwd in a subdirectory, repo_root from the hook script",
+      { tool_input: { file_path: "/home/u/repo/src/x.ts" }, cwd: "/home/u/repo/supabase", repo_root: "/home/u/repo" }
+    ],
+    [
+      "posix relative to a subdirectory cwd",
+      { tool_input: { file_path: "../src/x.ts" }, cwd: "/home/u/repo/supabase", repo_root: "/home/u/repo" }
+    ],
+    [
+      "WSL /mnt/c path against a Windows root",
+      { tool_input: { file_path: "/mnt/c/Users/faruk/hadiaiai-hadiii/src/x.ts" }, cwd: "C:\\Users\\faruk\\hadiaiai-hadiii" }
+    ],
+    [
+      "git worktree: cwd/repo_root is the worktree, project_dir the main checkout",
+      {
+        tool_input: { file_path: "/tmp/wt/feature/src/x.ts" },
+        cwd: "/tmp/wt/feature",
+        repo_root: "/tmp/wt/feature",
+        project_dir: "/home/u/repo"
+      }
+    ]
+  ];
+
+  for (const [name, extra] of cases) {
+    it(`${name} hits the claim on src/x.ts`, async () => {
+      const projectId = `path-${name.replace(/[^a-z]/gi, "").slice(0, 30).toLowerCase()}`;
+      await lock(projectId, "sess-owner", "src/x.ts");
+      const r = await hook(projectId, "pre-edit", { session_id: "sess-other", ...extra });
+      expect(r.body.allowed).toBe(false);
+      expect(r.body.hookSpecificOutput?.permissionDecision).toBe("deny");
+    });
+  }
+
+  it("ignores paths outside the repo instead of storing them absolute", async () => {
+    const projectId = "path-outside";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-out", environment: "local", task_id: "task-out" });
+    const pre = await hook(projectId, "pre-edit", {
+      session_id: "sess-out",
+      cwd: "/home/u/repo",
+      tool_input: { file_path: "/home/u/.claude/CLAUDE.md" }
+    });
+    expect(pre.body.allowed).toBe(true);
+    expect(pre.body.ignored_path).toBe("outside_repo");
+    expect(pre.body.hookSpecificOutput?.permissionDecision).toBeUndefined();
+
+    const post = await hook(projectId, "post-tool", {
+      session_id: "sess-out",
+      cwd: "/home/u/repo",
+      tool_name: "Write",
+      tool_input: { file_path: "/home/u/.claude/CLAUDE.md" }
+    });
+    expect(post.body.file_path).toBeUndefined();
+    const inRepo = await hook(projectId, "post-tool", {
+      session_id: "sess-out",
+      cwd: "C:\\repo",
+      tool_name: "Edit",
+      tool_input: { file_path: "C:\\repo\\src\\app.ts" }
+    });
+    expect(inRepo.body.file_path).toBe("src/app.ts");
+    const [task] = await sql<{ verbatim_tail_json: string }>(projectId, "SELECT verbatim_tail_json FROM tasks WHERE task_id = 'task-out'");
+    expect(task!.verbatim_tail_json).not.toContain("/home/u/.claude");
+    expect(task!.verbatim_tail_json).toContain("src/app.ts");
+    expect(task!.verbatim_tail_json).not.toContain("C:\\\\repo");
+  });
+});
+
+describe("#30/#22 pre-edit decisions", () => {
+  it("non-blocking path returns only additionalContext, never permissionDecision allow", async () => {
+    const projectId = "pre-allow";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-a", environment: "local" });
+    await stub.claimSymbols({
+      projectId,
+      session_id: "sess-a",
+      file_path: "src/a.ts",
+      symbol_name: "*",
+      intent: "small tweak",
+      severity: "advisory"
+    });
+    const r = await hook(projectId, "pre-edit", { session_id: "sess-b", tool_input: { file_path: "src/a.ts" } });
+    expect(r.body.allowed).toBe(true);
+    expect(r.body.hookSpecificOutput?.hookEventName).toBe("PreToolUse");
+    expect(r.body.hookSpecificOutput?.additionalContext).toContain("small tweak");
+    expect(r.body.hookSpecificOutput).not.toHaveProperty("permissionDecision");
+  });
+
+  it("deny carries the deny_message with release_claims / override_claim", async () => {
+    const projectId = "pre-deny";
+    await lock(projectId, "sess-a", "src/core.ts");
+    const r = await hook(projectId, "pre-edit", { session_id: "sess-b", tool_input: { file_path: "src/core.ts" } });
+    expect(r.body.hookSpecificOutput?.permissionDecision).toBe("deny");
+    expect(r.body.hookSpecificOutput?.permissionDecisionReason).toContain("override_claim");
+    expect(r.body.hookSpecificOutput?.permissionDecisionReason).toContain("release_claims");
+    expect(r.body.deny_message).toContain("sess-a");
+  });
+
+  it("NotebookEdit (notebook_path) is checked like an edit (#36)", async () => {
+    const projectId = "pre-notebook";
+    await lock(projectId, "sess-a", "notebooks/analysis.ipynb");
+    const r = await hook(projectId, "pre-edit", {
+      session_id: "sess-b",
+      cwd: "/home/u/repo",
+      tool_name: "NotebookEdit",
+      tool_input: { notebook_path: "/home/u/repo/notebooks/analysis.ipynb", new_source: "x" }
+    });
+    expect(r.body.hookSpecificOutput?.permissionDecision).toBe("deny");
+  });
+
+  it("uses one Durable Object RPC per pre-edit (#50: was 6 with a file path, 2 without)", async () => {
+    const projectId = "pre-rpc";
+    const real = env.PROJECT_BRAIN.getByName(projectId);
+    await real.registerSession({ projectId, session_id: "sess-rpc", environment: "local" });
+    const calls: string[] = [];
+    const counting = new Proxy(real, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (typeof v === "function" && typeof prop === "string") {
+          return (...args: unknown[]) => {
+            calls.push(prop);
+            return (v as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return v;
+      }
+    });
+    const fakeEnv = { ...env, PROJECT_BRAIN: { getByName: () => counting } } as unknown as Env;
+    const req = (body: unknown) =>
+      new Request(`http://example.com/hooks/${projectId}/pre-edit`, { method: "POST", body: JSON.stringify(body) });
+    await handleHookRequest(req({ session_id: "sess-rpc", tool_input: { file_path: "src/a.ts" } }), fakeEnv, projectId, "pre-edit");
+    expect(calls).toEqual(["preEditBundle"]);
+    calls.length = 0;
+    await handleHookRequest(req({ session_id: "sess-rpc", tool_input: {} }), fakeEnv, projectId, "pre-edit");
+    expect(calls).toEqual(["preEditBundle"]);
+  });
+
+  it("fails open with a visible warning when the brain throws (#38)", async () => {
+    const broken = {
+      getByName: () =>
+        new Proxy(
+          {},
+          {
+            get: () => () => Promise.reject(new Error("DO overloaded"))
+          }
+        )
+    };
+    const res = await handleHookRequest(
+      new Request("http://example.com/hooks/x/pre-edit", {
+        method: "POST",
+        body: JSON.stringify({ session_id: "s", tool_input: { file_path: "src/a.ts" } })
+      }),
+      { ...env, PROJECT_BRAIN: broken } as unknown as Env,
+      "x",
+      "pre-edit"
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json<HookResult>();
+    expect(body.hookSpecificOutput?.hookEventName).toBe("PreToolUse");
+    expect(body.hookSpecificOutput?.additionalContext).toContain("yanıt veremedi");
+    expect(body.hookSpecificOutput).not.toHaveProperty("permissionDecision");
+  });
+});
+
+describe("#2/#37 session identity", () => {
+  it("SessionStart stores machine and branch and tells the agent its session_id", async () => {
+    const projectId = "ident-start";
+    const r = await hook(projectId, "session-start", {
+      session_id: "claude-uuid-1",
+      hook_event_name: "SessionStart",
+      machine_label: "FARUK-PC",
+      branch: "feature/kargo",
+      task_id: "task-kargo",
+      environment: "local"
+    });
+    expect(r.body.hookSpecificOutput?.hookEventName).toBe("SessionStart");
+    expect(r.body.hookSpecificOutput?.additionalContext).toContain('session_id="claude-uuid-1"');
+    expect(r.body.hookSpecificOutput?.additionalContext).toContain('task_id="task-kargo"');
+    const [row] = await sql<{ machine_label: string; branch: string; task_id: string }>(
+      projectId,
+      "SELECT machine_label, branch, task_id FROM sessions WHERE session_id = 'claude-uuid-1'"
+    );
+    expect(row).toEqual({ machine_label: "FARUK-PC", branch: "feature/kargo", task_id: "task-kargo" });
+  });
+
+  it("rejects a hook without session_id instead of a shared default identity", async () => {
+    const r = await hook("ident-none", "pre-edit", { tool_input: { file_path: "src/a.ts" } });
+    expect(r.status).toBe(400);
+    const rows = await sql<{ n: number }>("ident-none", "SELECT COUNT(*) AS n FROM sessions");
+    expect(rows[0]!.n).toBe(0);
+  });
+
+  it("gives a subagent its own identity; its parent's lock does not block it, a stranger's does (#36)", async () => {
+    const projectId = "ident-sub";
+    const start = await hook(projectId, "subagent-start", {
+      session_id: "parent-1",
+      agent_id: "agent-abc",
+      agent_type: "Explore"
+    });
+    expect(start.body.hookSpecificOutput?.hookEventName).toBe("SubagentStart");
+    expect(start.body.hookSpecificOutput?.additionalContext).toContain('session_id="parent-1~agent-abc"');
+
+    await lock(projectId, "parent-1", "src/own.ts");
+    const own = await hook(projectId, "pre-edit", {
+      session_id: "parent-1",
+      agent_id: "agent-abc",
+      tool_input: { file_path: "src/own.ts" }
+    });
+    expect(own.body.allowed).toBe(true);
+
+    await lock(projectId, "stranger", "src/foreign.ts");
+    const foreign = await hook(projectId, "pre-edit", {
+      session_id: "parent-1",
+      agent_id: "agent-abc",
+      tool_input: { file_path: "src/foreign.ts" }
+    });
+    expect(foreign.body.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // A claim made by the subagent is its own, and SubagentStop releases it.
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.claimSymbols({
+      projectId,
+      session_id: "parent-1~agent-abc",
+      file_path: "src/sub.ts",
+      symbol_name: "*",
+      intent: "sub work",
+      severity: "advisory"
+    });
+    await hook(projectId, "subagent-stop", { session_id: "parent-1", agent_id: "agent-abc" });
+    const left = await sql<{ n: number }>(projectId, "SELECT COUNT(*) AS n FROM symbol_claims WHERE session_id = 'parent-1~agent-abc'");
+    expect(left[0]!.n).toBe(0);
+  });
+});
+
+describe("#23 Stop is a turn end, SessionEnd ends the session", () => {
+  it("Stop keeps the session active and the task in progress; SessionEnd idles, releases and pauses", async () => {
+    const projectId = "stop-end";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-s", environment: "local", task_id: "task-s" });
+    await hook(projectId, "post-tool", { session_id: "sess-s", tool_name: "Edit", tool_input: { file_path: "src/a.ts" } });
+    await stub.claimSymbols({
+      projectId,
+      session_id: "sess-s",
+      file_path: "src/a.ts",
+      symbol_name: "*",
+      intent: "x",
+      severity: "advisory"
+    });
+
+    const stop = await hook(projectId, "stop", {
+      session_id: "sess-s",
+      hook_event_name: "Stop",
+      last_assistant_message: "Bitti: testler geçti"
+    });
+    expect(stop.body.hookSpecificOutput).toBeUndefined();
+    let [sess] = await sql<{ status: string }>(projectId, "SELECT status FROM sessions WHERE session_id = 'sess-s'");
+    let [task] = await sql<{ status: string; verbatim_tail_json: string }>(
+      projectId,
+      "SELECT status, verbatim_tail_json FROM tasks WHERE task_id = 'task-s'"
+    );
+    expect(sess!.status).toBe("active");
+    expect(task!.status).toBe("in_progress");
+    expect(task!.verbatim_tail_json).toContain("Bitti: testler geçti");
+
+    const end = await hook(projectId, "session-end", { session_id: "sess-s", hook_event_name: "SessionEnd", reason: "prompt_input_exit" });
+    expect(end.status).toBe(200);
+    [sess] = await sql<{ status: string }>(projectId, "SELECT status FROM sessions WHERE session_id = 'sess-s'");
+    [task] = await sql<{ status: string; verbatim_tail_json: string }>(projectId, "SELECT status, verbatim_tail_json FROM tasks WHERE task_id = 'task-s'");
+    expect(sess!.status).toBe("idle");
+    expect(task!.status).toBe("paused");
+    const claims = await sql<{ n: number }>(projectId, "SELECT COUNT(*) AS n FROM symbol_claims WHERE session_id = 'sess-s'");
+    expect(claims[0]!.n).toBe(0);
+  });
+});
+
+describe("#33 raw tool output is redacted and capped before storage", () => {
+  it("never stores a secret from tool_response or the Bash command", async () => {
+    const projectId = "redact-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-r", environment: "local", task_id: "task-r" });
+    const awsKey = "AKIA" + "QWERTYUIOPASDFGH";
+    const envSecret = "SUPABASE_SERVICE_ROLE_KEY=" + "sb" + "x9".repeat(20);
+    await hook(projectId, "post-tool", {
+      session_id: "sess-r",
+      tool_name: "Bash",
+      tool_input: { command: `curl -H "X-Key: ${awsKey}" https://api.test` },
+      tool_response: { stdout: `${envSecret}\n${"log line\n".repeat(20000)}`, stderr: "" }
+    });
+    const [task] = await sql<{ verbatim_tail_json: string }>(projectId, "SELECT verbatim_tail_json FROM tasks WHERE task_id = 'task-r'");
+    const tail = task!.verbatim_tail_json;
+    expect(tail).not.toContain(awsKey);
+    expect(tail).not.toContain("x9x9x9x9x9");
+    expect(tail).toContain("GİZLENDİ");
+    const turns = JSON.parse(tail) as Array<{ raw_output?: string }>;
+    expect(new TextEncoder().encode(turns[0]!.raw_output ?? "").byteLength).toBeLessThanOrEqual(3 * 1024);
+  });
+});
+
+describe("#36 Bash edits are seen through changed_files", () => {
+  it("records the changed files and warns when Bash wrote over another session's lock", async () => {
+    const projectId = "bash-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "sess-bash", environment: "local", task_id: "task-bash" });
+    await lock(projectId, "sess-owner", "src/locked.ts");
+    const r = await hook(projectId, "post-tool", {
+      session_id: "sess-bash",
+      cwd: "/home/u/repo",
+      repo_root: "/home/u/repo",
+      tool_name: "Bash",
+      tool_input: { command: "sed -i s/a/b/ src/locked.ts src/free.ts" },
+      changed_files: ["/home/u/repo/src/locked.ts", "src/free.ts", "/etc/hosts"]
+    });
+    expect(r.body.changed_files).toEqual(["src/locked.ts", "src/free.ts"]);
+    expect(r.body.hookSpecificOutput?.hookEventName).toBe("PostToolUse");
+    expect(r.body.hookSpecificOutput?.additionalContext).toContain("kırıcı kilidi");
+    const [task] = await sql<{ verbatim_tail_json: string }>(projectId, "SELECT verbatim_tail_json FROM tasks WHERE task_id = 'task-bash'");
+    expect(task!.verbatim_tail_json).toContain("değişen dosyalar: src/locked.ts, src/free.ts");
+  });
+});
