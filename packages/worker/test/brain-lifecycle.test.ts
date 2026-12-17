@@ -111,3 +111,92 @@ describe("handoff patch is paged, not returned whole (#18)", () => {
     expect(a.chunk + b.chunk).toBe(patch);
   });
 });
+
+describe("Stop is a turn end, SessionEnd is the session end (#23)", () => {
+  it("turn-end keeps session active and task in progress; end idles, releases, pauses; next turn restores", async () => {
+    const projectId = "turn-end-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "s1", environment: "local", task_id: "t1" });
+    await stub.saveHandoff({ projectId, task_id: "t1", session_id: "s1", status: "in_progress", snapshot: snapshot("t1") });
+    await stub.claimSymbols({ projectId, session_id: "s1", task_id: "t1", file_path: "src/a.ts", intent: "edit" });
+
+    const turn = await post(projectId, "sessions/turn-end", { session_id: "s1", task_id: "t1", summary: "cevap verdi" });
+    expect(turn.status).toBe(200);
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM sessions WHERE session_id = 's1'"))[0]!.status).toBe("active");
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM tasks WHERE task_id = 't1'"))[0]!.status).toBe("in_progress");
+    // A live owner between turns cannot be silently taken over
+    const steal = await post(projectId, "resume", { task_id: "t1", new_session_id: "s2" });
+    expect(steal.status).toBe(409);
+
+    const end = await post(projectId, "sessions/end", { session_id: "s1" });
+    expect(end.status).toBe(200);
+    expect(end.json).toMatchObject({ ok: true, found: true, released_claims: 1, paused_tasks: ["t1"] });
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM sessions WHERE session_id = 's1'"))[0]!.status).toBe("idle");
+    expect(await sql(stub, "SELECT id FROM symbol_claims WHERE session_id = 's1'")).toHaveLength(0);
+    expect((await sql<{ status: string; paused_reason: string }>(stub, "SELECT status, paused_reason FROM tasks WHERE task_id = 't1'"))[0])
+      .toEqual({ status: "paused", paused_reason: "session_end" });
+
+    // Owner comes back (claude --resume): its next tool turn restores the task and the session
+    await stub.recordToolTurn({ projectId, session_id: "s1", task_id: "t1", tool_name: "Edit", summary: "devam" });
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM tasks WHERE task_id = 't1'"))[0]!.status).toBe("in_progress");
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM sessions WHERE session_id = 's1'"))[0]!.status).toBe("active");
+
+    // An explicit handoff pause is not undone by the old owner's later tool turns
+    await stub.saveHandoff({ projectId, task_id: "t1", session_id: "s1", status: "paused", snapshot: snapshot("t1") });
+    await stub.recordToolTurn({ projectId, session_id: "s1", task_id: "t1", tool_name: "Bash", summary: "agent-brain handoff" });
+    expect((await sql<{ status: string }>(stub, "SELECT status FROM tasks WHERE task_id = 't1'"))[0]!.status).toBe("paused");
+  });
+});
+
+describe("claims can be released, overridden with a logged reason, and are kept alive by heartbeats (#22)", () => {
+  it("deny names holder/expiry/how; override bypass is per session and per claim; release frees the file", async () => {
+    const projectId = "claims-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "holder", environment: "local", machine_label: "pc-1" });
+    await stub.claimSymbols({
+      projectId,
+      session_id: "holder",
+      file_path: "src/api.ts",
+      intent: "imza değişiyor",
+      severity: "breaking_contract"
+    });
+
+    const denied = await stub.checkPreEdit({ projectId, session_id: "other", file_path: "src/api.ts" });
+    expect(denied.allowed).toBe(false);
+    expect(denied.denied?.[0]).toMatchObject({ holder_session_id: "holder", holder_machine_label: "pc-1", file_path: "src/api.ts" });
+    expect(denied.denied?.[0]?.expires_at).toBeGreaterThan(Date.now());
+    expect(denied.deny_message).toContain("override_claim");
+    expect(denied.deny_message).toContain("release_claims");
+
+    // Heartbeat (holder's own pre-edit elsewhere) extends the holder's claims
+    await sql(stub, "UPDATE symbol_claims SET expires_at = ? WHERE session_id = 'holder'", Date.now() + 5_000);
+    await stub.checkPreEdit({ projectId, session_id: "holder", file_path: "src/other.ts" });
+    const [{ expires_at }] = await sql<{ expires_at: number }>(stub, "SELECT expires_at FROM symbol_claims WHERE session_id = 'holder'");
+    expect(expires_at).toBeGreaterThan(Date.now() + 60_000);
+
+    const noReason = await post(projectId, "claims/override", { session_id: "other", file_path: "src/api.ts", reason: " " });
+    expect(noReason.status).toBe(409);
+    const ovr = await post(projectId, "claims/override", { session_id: "other", file_path: "src/api.ts", reason: "pc-1 çöktü" });
+    expect(ovr.status).toBe(200);
+    expect(ovr.json.bypassed_claims).toHaveLength(1);
+    const events = await sql<{ summary: string }>(stub, "SELECT summary FROM events WHERE event_type = 'OVERRIDE_USED'");
+    expect(events.some((e) => e.summary.includes("pc-1 çöktü"))).toBe(true);
+
+    // The bypass is honoured on later pre-edit checks (hooks never carry override_reason)
+    expect((await stub.checkPreEdit({ projectId, session_id: "other", file_path: "src/api.ts" })).allowed).toBe(true);
+    // ...but only for that session
+    expect((await stub.checkPreEdit({ projectId, session_id: "third", file_path: "src/api.ts" })).allowed).toBe(false);
+    // ...and only for the bypassed claims
+    await stub.claimSymbols({ projectId, session_id: "fourth", file_path: "src/api.ts", intent: "x", severity: "breaking_contract" });
+    expect((await stub.checkPreEdit({ projectId, session_id: "other", file_path: "src/api.ts" })).allowed).toBe(false);
+
+    const rel = await post(projectId, "claims/release", { session_id: "fourth" });
+    expect(rel.json).toMatchObject({ ok: true, released: 1 });
+    const relHolder = await post(projectId, "claims/release", { session_id: "holder", file_path: "src/api.ts" });
+    expect(relHolder.json.released).toBe(1);
+    expect((await stub.checkPreEdit({ projectId, session_id: "third", file_path: "src/api.ts" })).allowed).toBe(true);
+    const nothing = await post(projectId, "claims/override", { session_id: "third", file_path: "src/api.ts", reason: "r" });
+    expect(nothing.status).toBe(409);
+    expect(nothing.json.code).toBe("nothing_to_override");
+  });
+});

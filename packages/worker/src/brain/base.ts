@@ -45,6 +45,28 @@ export class BrainBase extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_landing_queue_session ON landing_queue(session_id, status)"
       );
+      // --- Session lifecycle and claim release/override (#22, #23) ---
+      // Why a task is paused: 'stop'/'session_end' pauses are undone by the owner's next tool turn;
+      // a handoff's explicit pause (NULL) is not.
+      ensureCol("tasks", "paused_reason", "TEXT");
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS claim_overrides (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          file_path TEXT NOT NULL,
+          symbol_name TEXT NOT NULL DEFAULT '*',
+          bypassed_claim_ids_json TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        )`
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_claim_overrides_session ON claim_overrides(session_id, file_path)"
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_claims_session ON symbol_claims(session_id)"
+      );
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

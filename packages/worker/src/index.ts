@@ -149,6 +149,51 @@ async function handleRestApi(
       return jsonResponse(await stub.registerSession({ projectId, ...body }));
     }
 
+    // #23: per-turn heartbeat (Claude Code Stop) vs. real session end (SessionEnd).
+    if (request.method === "POST" && subPath === "sessions/turn-end") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          task_id: z.string().optional(),
+          summary: z.string().optional(),
+          raw_output: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.recordTurnEnd({ projectId, ...body }));
+    }
+
+    if (request.method === "POST" && subPath === "sessions/end") {
+      const body = z
+        .object({ session_id: z.string().min(1), reason: z.string().max(200).optional() })
+        .parse(await request.json());
+      return jsonResponse(await stub.endSession({ projectId, ...body }));
+    }
+
+    // #22: release own claims / logged override of someone else's blocking claim.
+    if (request.method === "POST" && subPath === "claims/release") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          file_path: z.string().min(1).optional(),
+          symbol_name: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.releaseClaims({ projectId, ...body }));
+    }
+
+    if (request.method === "POST" && subPath === "claims/override") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          file_path: z.string().min(1),
+          symbol_name: z.string().optional(),
+          reason: z.string().min(1).max(500)
+        })
+        .parse(await request.json());
+      const res = await stub.overrideClaim({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : 409);
+    }
+
     if (request.method === "POST" && subPath === "claims") {
       const body = z
         .object({

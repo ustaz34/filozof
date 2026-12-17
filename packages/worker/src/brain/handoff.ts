@@ -181,6 +181,7 @@ export class BrainHandoff extends BrainMemory {
         lane_id = COALESCE(excluded.lane_id, tasks.lane_id),
         wip_branch = COALESCE(excluded.wip_branch, tasks.wip_branch),
         status = excluded.status,
+        paused_reason = NULL,
         handoff_snapshot_json = excluded.handoff_snapshot_json,
         patch_ref = COALESCE(excluded.patch_ref, tasks.patch_ref),
         depends_on_json = COALESCE(excluded.depends_on_json, tasks.depends_on_json),
@@ -236,6 +237,7 @@ export class BrainHandoff extends BrainMemory {
         input.session_id
       );
     }
+    if (!input.mark_stopped) this.extendSessionClaims(input.session_id, now);
 
     const effectiveTaskId = input.task_id ?? sessionRow?.task_id ?? null;
     let tailLength = 0;
@@ -272,10 +274,27 @@ export class BrainHandoff extends BrainMemory {
       tailLength = turns.length;
 
       if (taskRow) {
+        const pausedReason = (taskRow as TaskRecord & { paused_reason?: string | null }).paused_reason ?? null;
+        let nextStatus = taskRow.status;
+        let nextPausedReason = pausedReason;
+        if (input.mark_stopped && taskRow.status === "in_progress") {
+          nextStatus = "paused";
+          nextPausedReason = "stop";
+        } else if (
+          !input.mark_stopped &&
+          taskRow.status === "paused" &&
+          taskRow.owner_session_id === input.session_id &&
+          (pausedReason === "stop" || pausedReason === "session_end")
+        ) {
+          // #23: the owner is working again after a Stop/SessionEnd pause (not after an explicit handoff).
+          nextStatus = "in_progress";
+          nextPausedReason = null;
+        }
         this.ctx.storage.sql.exec(
-          "UPDATE tasks SET verbatim_tail_json = ?, status = ?, updated_at = ? WHERE task_id = ?",
+          "UPDATE tasks SET verbatim_tail_json = ?, status = ?, paused_reason = ?, updated_at = ? WHERE task_id = ?",
           JSON.stringify(turns),
-          input.mark_stopped && taskRow.status === "in_progress" ? "paused" : taskRow.status,
+          nextStatus,
+          nextPausedReason,
           now,
           effectiveTaskId
         );
@@ -362,6 +381,29 @@ export class BrainHandoff extends BrainMemory {
       done: end >= total,
       sha256: Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")
     };
+  }
+
+  /**
+   * End of one assistant turn (Claude Code `Stop` hook fires after every response, #23): records
+   * the turn summary and acts as a heartbeat. Unlike the legacy mark_stopped path it neither idles
+   * the session nor pauses the task; a real session end goes through endSession.
+   */
+  async recordTurnEnd(input: {
+    projectId: string;
+    session_id: string;
+    task_id?: string;
+    summary?: string;
+    raw_output?: string;
+  }): Promise<{ ok: true; heartbeat: number; tail_length: number }> {
+    return this.recordToolTurn({
+      projectId: input.projectId,
+      session_id: input.session_id,
+      task_id: input.task_id,
+      tool_name: "Stop",
+      summary: input.summary?.trim() || "Tur tamamlandı",
+      raw_output: input.raw_output,
+      mark_stopped: false
+    });
   }
 
   /** Throwing variant for RPC/MCP callers; REST uses resumeTaskChecked (409 on ownership conflict). */
@@ -485,7 +527,7 @@ export class BrainHandoff extends BrainMemory {
     }
 
     this.ctx.storage.sql.exec(
-      "UPDATE tasks SET owner_session_id = ?, status = 'in_progress', updated_at = ? WHERE task_id = ?",
+      "UPDATE tasks SET owner_session_id = ?, status = 'in_progress', paused_reason = NULL, updated_at = ? WHERE task_id = ?",
       newSessionId,
       now,
       input.task_id
