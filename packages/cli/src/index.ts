@@ -21,7 +21,18 @@ import { BrainClient } from "./client.js";
 import { attemptLanding, deriveTaskIdFromBranch } from "./land.js";
 import { checkLaneCommands, detectProjectLanes, detectTypecheckCommand, findOnPath, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
-import { mergeAgentBrainConfig, mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
+import {
+  claudeConfigRoots,
+  claudeProjectMemoryDirs,
+  collectMarkdownFiles,
+  encodeClaudeProjectDir,
+  mergeAgentBrainConfig,
+  mergeClaudeSettings,
+  mergeMcpJson,
+  prepareMemoryMarkdown,
+  readExistingJsonObject
+} from "./claude-config.js";
+import { readBeyinCandidates } from "./beyin-import.js";
 import {
   GitCommandError,
   WipCommitError,
@@ -930,52 +941,24 @@ async function cmdConfigSync(flags: Record<string, string | boolean>): Promise<v
   console.log(`[agent-brain] '${config.projectId}' yapılandırması Durable Object'e senkronize edildi.`);
 }
 
-function discoverLocalMemoryFiles(cwd: string, explicitFrom?: string): string[] {
-  const collectMd = (target: string): string[] => {
-    if (!fs.existsSync(target)) return [];
-    const stat = fs.statSync(target);
-    if (stat.isFile()) {
-      return target.toLowerCase().endsWith(".md") ? [target] : [];
-    }
-    if (stat.isDirectory()) {
-      return fs
-        .readdirSync(target)
-        .filter((f) => f.toLowerCase().endsWith(".md"))
-        .map((f) => path.join(target, f))
-        .filter((p) => fs.statSync(p).isFile());
-    }
-    return [];
-  };
-
+function discoverLocalMemoryFiles(cwd: string, explicitFrom?: string, extraConfigDirs: string[] = []): string[] {
   if (explicitFrom) {
     const resolved = path.resolve(invocationCwd, explicitFrom);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Belirtilen kaynak bulunamadı: ${resolved}`);
     }
-    return collectMd(resolved);
+    return collectMarkdownFiles(resolved);
   }
 
+  // #43: Claude Code's own folder for this repo (CLAUDE_CODE_REMOTE_MEMORY_DIR / CLAUDE_CONFIG_DIR / ~/.claude).
   const found = new Set<string>();
-  const encodedCwd = path.resolve(cwd).replace(/[:\\/\s]+/g, "-").replace(/^-+/, "");
-  const claudeProjectsDir = path.join(os.homedir(), ".claude", "projects");
-
-  if (fs.existsSync(claudeProjectsDir)) {
-    for (const entry of fs.readdirSync(claudeProjectsDir)) {
-      const normEntry = entry.replace(/^-+/, "").toLowerCase();
-      if (normEntry === encodedCwd.toLowerCase()) {
-        const memDir = path.join(claudeProjectsDir, entry, "memory");
-        for (const f of collectMd(memDir)) found.add(f);
-      }
-    }
+  const roots = claudeConfigRoots(process.env, extraConfigDirs.map((d) => path.resolve(invocationCwd, d)));
+  for (const memDir of claudeProjectMemoryDirs(cwd, roots)) {
+    for (const f of collectMarkdownFiles(memDir)) found.add(f);
   }
-
-  for (const localCandidate of [
-    path.join(cwd, ".claude", "memory"),
-    path.join(cwd, "MEMORY.md")
-  ]) {
-    for (const f of collectMd(localCandidate)) found.add(f);
+  for (const localCandidate of [path.join(cwd, ".claude", "memory"), path.join(cwd, "MEMORY.md")]) {
+    for (const f of collectMarkdownFiles(localCandidate)) found.add(f);
   }
-
   return Array.from(found);
 }
 
@@ -985,26 +968,41 @@ async function cmdMigrateMemory(flags: Record<string, string | boolean>): Promis
   const dryRun = Boolean(flags["dry-run"]);
   const autoYes = Boolean(flags.yes || flags.y);
   const fromPath = typeof flags.from === "string" ? flags.from : undefined;
-
-  const files = discoverLocalMemoryFiles(cwd, fromPath);
-  if (files.length === 0) {
-    console.log(
-      "[agent-brain] Taşınacak yerel Markdown hafıza dosyası bulunamadı. Özel bir yol için --from <yol> kullanabilirsiniz."
-    );
-    return;
-  }
+  const fromBeyin = typeof flags["from-beyin"] === "string" ? flags["from-beyin"] : undefined;
+  const extraConfigDirs = typeof flags["claude-config-dir"] === "string" ? [flags["claude-config-dir"]] : [];
 
   const allCandidates: MemoryMigrationCandidate[] = [];
-  for (const file of files) {
-    const content = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
-    const label = path.basename(file);
-    allCandidates.push(...parseMemoryCandidatesFromMarkdown(content, label));
+  let sourceLabel: string;
+  if (fromBeyin) {
+    const dbPath = path.resolve(invocationCwd, fromBeyin);
+    allCandidates.push(...(await readBeyinCandidates(dbPath)));
+    sourceLabel = `Ortak Beyin: ${dbPath}`;
+  } else {
+    const files = discoverLocalMemoryFiles(cwd, fromPath, extraConfigDirs);
+    if (files.length === 0) {
+      const roots = claudeConfigRoots(process.env, extraConfigDirs);
+      console.log(
+        `[agent-brain] Taşınacak yerel Markdown hafıza dosyası bulunamadı (aranan: ${roots.map((r) => path.join(r, "projects", encodeClaudeProjectDir(path.resolve(cwd)), "memory")).join(", ")}, .claude/memory, MEMORY.md). Özel bir yol için --from <yol>, Ortak Beyin için --from-beyin <beyin.db> kullanabilirsiniz.`
+      );
+      return;
+    }
+    const baseDir = fromPath ? path.resolve(invocationCwd, fromPath) : null;
+    for (const file of files) {
+      const raw = fs.readFileSync(file, "utf8");
+      const label = baseDir && fs.statSync(baseDir).isDirectory() ? path.relative(baseDir, file) : path.basename(file);
+      allCandidates.push(...parseMemoryCandidatesFromMarkdown(prepareMemoryMarkdown(raw, file), label));
+    }
+    sourceLabel = `${files.length} dosya`;
+  }
+  if (allCandidates.length === 0) {
+    console.log(`[agent-brain] Taşınacak hafıza adayı bulunamadı (${sourceLabel}).`);
+    return;
   }
 
   const accepted = allCandidates.filter((c) => c.rejectedReason === null);
   const rejected = allCandidates.filter((c) => c.rejectedReason !== null);
 
-  console.log(`\n=== AGENTBRAIN MEMORY MIGRATION ÖNİZLEME (${files.length} dosya) ===`);
+  console.log(`\n=== AGENTBRAIN MEMORY MIGRATION ÖNİZLEME (${sourceLabel}) ===`);
   console.log(`  Toplam aday : ${allCandidates.length}`);
   console.log(`  Temiz aday  : ${accepted.length}`);
   console.log(`  Reddedilen  : ${rejected.length} (secret/token/yerel yol koruması)\n`);
@@ -1627,7 +1625,7 @@ Kullanım:
   agent-brain daemon [--task <id>]
   agent-brain channel [--task <id>]
   agent-brain wake-register --kind <claude_routine|webhook|daemon_ws> --url <endpoint> [--task <id>] [--secret-env <NAME>]
-  agent-brain migrate-memory [--from <path>] [--dry-run] [--yes]
+  agent-brain migrate-memory [--from <dosya|klasör>] [--from-beyin <beyin.db>] [--claude-config-dir <dizin>] [--dry-run] [--yes]
   agent-brain config-sync
 
 Ortam Değişkenleri:
