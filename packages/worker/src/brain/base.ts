@@ -67,6 +67,15 @@ export class BrainBase extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_claims_session ON symbol_claims(session_id)"
       );
+      // --- Indexes for alarm cleanup and status scans (#48) ---
+      this.ctx.storage.sql.exec(
+        `CREATE INDEX IF NOT EXISTS idx_landing_queue_status ON landing_queue(status);
+         CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status, last_heartbeat);
+         CREATE INDEX IF NOT EXISTS idx_claims_expires ON symbol_claims(expires_at);
+         CREATE INDEX IF NOT EXISTS idx_landed_commits_parent ON landed_commits(parent_base_sha);
+         CREATE INDEX IF NOT EXISTS idx_patch_blobs_created ON patch_blobs(created_at);
+         CREATE INDEX IF NOT EXISTS idx_tasks_patch_ref ON tasks(patch_ref)`
+      );
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

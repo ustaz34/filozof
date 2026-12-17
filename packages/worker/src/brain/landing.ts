@@ -12,6 +12,15 @@ import {
   evaluateReverifyRequirement
 } from "../landing/lanes.js";
 import { landingPromoteFreshnessMs, landingWaitLeaseMs } from "./settings.js";
+import {
+  type PruneReport,
+  type RetentionPolicy,
+  DAY_MS,
+  DEFAULT_RETENTION,
+  PRUNE_BATCH_ROWS,
+  RetentionPolicyPatchSchema,
+  RetentionPolicySchema
+} from "./retention.js";
 
 export class BrainLanding extends BrainEvolution {
   /**
@@ -69,30 +78,41 @@ export class BrainLanding extends BrainEvolution {
   // 6. Trunk-Based Parallel Lane Landing Token Protocol
   // ---------------------------------------------------------------------------
 
+  /**
+   * Commits recorded after `baseSha`, read through indexes (#48) instead of loading the whole
+   * history on every acquire. An unknown base needs a re-verify anyway, so it returns no commits.
+   */
   private getCommitsAfterBase(baseSha: string): {
     commits: LandedCommitRecord[];
     known: boolean;
   } {
-    const allCommits = this.ctx.storage.sql
-      .exec<LandedCommitRecord>("SELECT * FROM landed_commits ORDER BY seq ASC")
-      .toArray();
-
-    if (allCommits.length === 0) {
-      return { commits: [], known: true };
+    const bySha = this.ctx.storage.sql
+      .exec<{ seq: number }>("SELECT seq FROM landed_commits WHERE sha = ?", baseSha)
+      .toArray()[0];
+    if (bySha) {
+      return {
+        commits: this.ctx.storage.sql
+          .exec<LandedCommitRecord>("SELECT * FROM landed_commits WHERE seq > ? ORDER BY seq ASC", bySha.seq)
+          .toArray(),
+        known: true
+      };
     }
-
-    // Check if baseSha matches any commit's sha or the very first commit's parent_base_sha
-    const matchByShaIdx = allCommits.findIndex((c) => c.sha === baseSha);
-    if (matchByShaIdx >= 0) {
-      return { commits: allCommits.slice(matchByShaIdx + 1), known: true };
+    const byParent = this.ctx.storage.sql
+      .exec<{ seq: number | null }>(
+        "SELECT MIN(seq) AS seq FROM landed_commits WHERE parent_base_sha = ?",
+        baseSha
+      )
+      .one().seq;
+    if (byParent !== null) {
+      return {
+        commits: this.ctx.storage.sql
+          .exec<LandedCommitRecord>("SELECT * FROM landed_commits WHERE seq >= ? ORDER BY seq ASC", byParent)
+          .toArray(),
+        known: true
+      };
     }
-
-    const matchByParentIdx = allCommits.findIndex((c) => c.parent_base_sha === baseSha);
-    if (matchByParentIdx >= 0) {
-      return { commits: allCommits.slice(matchByParentIdx), known: true };
-    }
-
-    return { commits: allCommits, known: false };
+    const any = this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM landed_commits LIMIT 1").toArray();
+    return { commits: [], known: any.length === 0 };
   }
 
   // ---------------------------------------------------------------------------
@@ -1036,6 +1056,147 @@ export class BrainLanding extends BrainEvolution {
   // 7. Alarms API Cleanup (Zero-Cost Idle Free-Tier Friendly)
   // ---------------------------------------------------------------------------
 
+  getRetentionPolicy(): RetentionPolicy {
+    const raw = this.getMeta("retention_json");
+    if (!raw) return DEFAULT_RETENTION;
+    try {
+      return RetentionPolicySchema.parse(JSON.parse(raw));
+    } catch {
+      return DEFAULT_RETENTION;
+    }
+  }
+
+  /** Merges `retention` into the stored policy (#48); unknown keys are rejected. */
+  async setRetentionPolicy(input: {
+    projectId: string;
+    retention: Partial<RetentionPolicy>;
+  }): Promise<{ ok: true; retention: RetentionPolicy }> {
+    this.ensureProjectId(input.projectId);
+    const patch = RetentionPolicyPatchSchema.strict().parse(input.retention);
+    const merged = RetentionPolicySchema.parse({ ...this.getRetentionPolicy(), ...patch });
+    this.setMeta("retention_json", JSON.stringify(merged));
+    return { ok: true, retention: merged };
+  }
+
+  /**
+   * Deletes what no longer serves coordination (#48). Runs from the alarm at most once per
+   * `pruneIntervalMinutes` unless `force`; each table loses at most PRUNE_BATCH_ROWS rows per run.
+   */
+  async pruneStorage(input: { now?: number; force?: boolean } = {}): Promise<PruneReport> {
+    const now = input.now ?? Date.now();
+    const policy = this.getRetentionPolicy();
+    const report: PruneReport = {
+      ran: false,
+      sessions: 0,
+      landing_rows: 0,
+      landed_commits: 0,
+      events: 0,
+      landed_patches_dropped: 0,
+      patch_blobs: 0,
+      r2_objects: 0,
+      wake_outbox: 0,
+      claim_overrides: 0
+    };
+    const last = Number(this.getMeta("last_prune_at") ?? "0");
+    if (!input.force && now - last < policy.pruneIntervalMinutes * 60_000) return report;
+    this.setMeta("last_prune_at", String(now), now);
+    report.ran = true;
+
+    const sql = this.ctx.storage.sql;
+    // Counted before deleting: rowsWritten also counts index writes, so it is not a row count.
+    const del = (table: string, where: string, ...params: unknown[]): number => {
+      const pick = `SELECT rowid FROM ${table} WHERE ${where} LIMIT ${PRUNE_BATCH_ROWS}`;
+      const n = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM (${pick})`, ...params).one().n;
+      if (n > 0) sql.exec(`DELETE FROM ${table} WHERE rowid IN (${pick})`, ...params);
+      return n;
+    };
+
+    report.sessions = del(
+      "sessions",
+      "status != 'active' AND last_heartbeat < ?",
+      now - policy.sessionDays * DAY_MS
+    );
+    report.landing_rows = del(
+      "landing_queue",
+      "status NOT IN ('waiting', 'token_granted') AND COALESCE(updated_at, created_at) < ?",
+      now - policy.landingDays * DAY_MS
+    );
+    const maxSeq = sql.exec<{ m: number | null }>("SELECT MAX(seq) AS m FROM landed_commits").one().m;
+    if (maxSeq !== null) {
+      report.landed_commits = del("landed_commits", "seq <= ?", maxSeq - policy.landedCommitsKeep);
+    }
+    report.events = del("events", "created_at < ?", now - policy.eventDays * DAY_MS);
+    const eventCount = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM events").one().n;
+    if (eventCount > policy.eventMaxRows) {
+      const cut = sql
+        .exec<{ created_at: number }>(
+          "SELECT created_at FROM events ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+          policy.eventMaxRows
+        )
+        .toArray()[0];
+      if (cut) report.events += del("events", "created_at <= ?", cut.created_at);
+    }
+    report.wake_outbox = del(
+      "wake_outbox",
+      "status NOT IN ('pending', 'delivering') AND updated_at < ?",
+      now - policy.wakeOutboxDays * DAY_MS
+    );
+    report.claim_overrides = del("claim_overrides", "expires_at <= ?", now);
+
+    // Patches of long-landed tasks: the change is on main, the blob is dead weight.
+    const landedCutoff = now - policy.landedPatchDays * DAY_MS;
+    report.landed_patches_dropped = sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM tasks WHERE status = 'landed' AND patch_ref IS NOT NULL AND updated_at < ?",
+        landedCutoff
+      )
+      .one().n;
+    if (report.landed_patches_dropped > 0) {
+      sql.exec(
+        "UPDATE tasks SET patch_ref = NULL WHERE status = 'landed' AND patch_ref IS NOT NULL AND updated_at < ?",
+        landedCutoff
+      );
+    }
+
+    const graceCutoff = now - policy.orphanPatchGraceMinutes * 60_000;
+    report.patch_blobs = del(
+      "patch_blobs",
+      `created_at < ? AND ('sqlite:' || patch_key) NOT IN (SELECT patch_ref FROM tasks WHERE patch_ref IS NOT NULL)`,
+      graceCutoff
+    );
+    report.r2_objects = await this.pruneOrphanR2Patches(graceCutoff);
+    return report;
+  }
+
+  /**
+   * One R2 list page per run (list returns at most 1000 keys and delete takes at most 1000:
+   * https://developers.cloudflare.com/r2/api/workers/workers-api-reference/); the cursor is kept
+   * in project_meta so the next run continues.
+   */
+  private async pruneOrphanR2Patches(graceCutoff: number): Promise<number> {
+    const bucket = this.env.ARTIFACTS_BUCKET;
+    if (!bucket) return 0;
+    const projectId = this.getMeta("project_id") ?? "default";
+    const cursor = this.getMeta("r2_prune_cursor") ?? undefined;
+    const listing = await bucket.list({ prefix: `patches/${projectId}/`, limit: 1000, cursor });
+    const referenced = new Set(
+      this.ctx.storage.sql
+        .exec<{ patch_ref: string }>("SELECT patch_ref FROM tasks WHERE patch_ref LIKE 'r2:%'")
+        .toArray()
+        .map((r) => r.patch_ref.slice(3))
+    );
+    const orphans = listing.objects
+      .filter((o) => !referenced.has(o.key) && o.uploaded.getTime() < graceCutoff)
+      .map((o) => o.key);
+    if (orphans.length > 0) await bucket.delete(orphans);
+    if (listing.truncated) {
+      this.setMeta("r2_prune_cursor", listing.cursor);
+    } else {
+      this.ctx.storage.sql.exec("DELETE FROM project_meta WHERE key = 'r2_prune_cursor'");
+    }
+    return orphans.length;
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     const idleCutoff = now - this.getLeaseTtlMs();
@@ -1077,6 +1238,13 @@ export class BrainLanding extends BrainEvolution {
         reason: "alarm_cleanup",
         timestamp: now
       });
+    }
+
+    // Retention (#48): throttled, batched; a failure must not stop the alarm either.
+    try {
+      await this.pruneStorage({ now });
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", where: "alarm_prune", error: String(err) }));
     }
 
     // Retry due wake deliveries; a failure here must not stop the alarm from rescheduling.

@@ -200,3 +200,104 @@ describe("claims can be released, overridden with a logged reason, and are kept 
     expect(nothing.json.code).toBe("nothing_to_override");
   });
 });
+
+describe("alarm prunes storage by a configurable retention policy (#48)", () => {
+  it("deletes old idle sessions, finished landing rows, old events, old landed_commits and orphan patches", async () => {
+    const projectId = "prune-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.registerSession({ projectId, session_id: "live", environment: "local" });
+    const day = 24 * 60 * 60 * 1000;
+    const old = Date.now() - 40 * day;
+
+    const set = await exports.default.fetch(API(projectId, "retention"), {
+      method: "PUT",
+      headers: HEADERS,
+      body: JSON.stringify({ landedCommitsKeep: 50 })
+    });
+    expect(set.status).toBe(200);
+    expect(((await set.json()) as any).retention).toMatchObject({ landedCommitsKeep: 50, eventDays: 30 });
+    const bad = await exports.default.fetch(API(projectId, "retention"), {
+      method: "PUT",
+      headers: HEADERS,
+      body: JSON.stringify({ noSuchKey: 1 })
+    });
+    expect(bad.status).toBe(400);
+
+    await runInDurableObject(stub, async (_i: ProjectBrainDO, state) => {
+      const q = state.storage.sql;
+      q.exec("INSERT INTO sessions (session_id, environment, status, last_heartbeat, created_at) VALUES ('gone', 'local', 'idle', ?, ?)", old, old);
+      q.exec("INSERT INTO sessions (session_id, environment, status, last_heartbeat, created_at) VALUES ('recent-idle', 'local', 'idle', ?, ?)", Date.now(), Date.now());
+      q.exec("INSERT INTO landing_queue (id, session_id, lane_id, base_sha, changed_files_json, status, created_at) VALUES ('lq-old', 's', 'l', 'b', '[]', 'landed', ?)", old);
+      q.exec("INSERT INTO landing_queue (id, session_id, lane_id, base_sha, changed_files_json, status, created_at, lease_expires_at) VALUES ('lq-wait', 's', 'l', 'b', '[]', 'waiting', ?, ?)", old, Date.now() + day);
+      for (let i = 0; i < 60; i++) {
+        q.exec(
+          "INSERT INTO landed_commits (sha, parent_base_sha, lane_id, lock_key, changed_files_json, session_id, created_at) VALUES (?, ?, 'l', 'l', '[]', 's', ?)",
+          `sha_${i}`, i === 0 ? "root" : `sha_${i - 1}`, old
+        );
+      }
+      q.exec("INSERT INTO events (id, from_session, target_scope, event_type, summary, created_at) VALUES ('e-old', 's', 'all', 'LANDED', 'x', ?)", old);
+      q.exec("INSERT INTO events (id, from_session, target_scope, event_type, summary, created_at) VALUES ('e-new', 's', 'all', 'LANDED', 'x', ?)", Date.now());
+      const blob = new Uint8Array([1, 2, 3]);
+      q.exec("INSERT INTO patch_blobs (patch_key, task_id, payload, raw_bytes, created_at) VALUES ('orphan', 't0', ?, 3, ?)", blob, old);
+      q.exec("INSERT INTO patch_blobs (patch_key, task_id, payload, raw_bytes, created_at) VALUES ('kept', 't1', ?, 3, ?)", blob, old);
+      q.exec("INSERT INTO patch_blobs (patch_key, task_id, payload, raw_bytes, created_at) VALUES ('landed-p', 't2', ?, 3, ?)", blob, old);
+      q.exec("INSERT INTO patch_blobs (patch_key, task_id, payload, raw_bytes, created_at) VALUES ('fresh-orphan', 't3', ?, 3, ?)", blob, Date.now());
+      q.exec("INSERT INTO tasks (task_id, title, original_goal, status, patch_ref, updated_at) VALUES ('t1', 't1', 'g', 'paused', 'sqlite:kept', ?)", old);
+      q.exec("INSERT INTO tasks (task_id, title, original_goal, status, patch_ref, updated_at) VALUES ('t2', 't2', 'g', 'landed', 'sqlite:landed-p', ?)", old);
+      q.exec("INSERT INTO wake_outbox (id, dedupe_key, target_id, event_type, summary, status, next_attempt_at, created_at, updated_at) VALUES ('w-old', 'd', 'tg', 'X', 's', 'delivered', 0, ?, ?)", old, old);
+      q.exec("INSERT INTO wake_outbox (id, dedupe_key, target_id, event_type, summary, status, next_attempt_at, created_at, updated_at) VALUES ('w-pend', 'd2', 'tg', 'X', 's', 'pending', ?, ?, ?)", Date.now() + day, old, old);
+    });
+
+    const res = await post(projectId, "maintenance/prune", {});
+    expect(res.status).toBe(200);
+    expect(res.json.report).toMatchObject({
+      ran: true,
+      sessions: 1,
+      landing_rows: 1,
+      landed_commits: 10,
+      events: 1,
+      landed_patches_dropped: 1,
+      patch_blobs: 2,
+      wake_outbox: 1
+    });
+    const ids = async (q: string) => (await sql<{ id: string }>(stub, q)).map((r) => r.id).sort();
+    expect(await ids("SELECT session_id AS id FROM sessions")).toEqual(["live", "recent-idle"]);
+    expect(await ids("SELECT id FROM landing_queue")).toEqual(["lq-wait"]);
+    expect(await ids("SELECT id FROM events")).toEqual(["e-new"]);
+    expect(await ids("SELECT patch_key AS id FROM patch_blobs")).toEqual(["fresh-orphan", "kept"]);
+    expect(await ids("SELECT id FROM wake_outbox")).toEqual(["w-pend"]);
+    const commits = await sql<{ sha: string }>(stub, "SELECT sha FROM landed_commits ORDER BY seq ASC");
+    expect(commits).toHaveLength(50);
+    expect(commits[0]!.sha).toBe("sha_10");
+
+    // The alarm path is throttled: right after a run it does nothing
+    const again = await runInDurableObject(stub, (i: ProjectBrainDO) => i.pruneStorage());
+    expect(again.ran).toBe(false);
+    await runDurableObjectAlarm(stub);
+
+    const indexes = (await sql<{ name: string }>(stub, "SELECT name FROM sqlite_master WHERE type = 'index'")).map((r) => r.name);
+    for (const name of ["idx_landing_queue_status", "idx_sessions_status", "idx_claims_expires", "idx_landed_commits_parent"]) {
+      expect(indexes).toContain(name);
+    }
+  });
+
+  it("acquire reads landed_commits by index: a pruned base is unknown and needs a re-verify", async () => {
+    const projectId = "prune-acquire-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await runInDurableObject(stub, async (_i: ProjectBrainDO, state) => {
+      const q = state.storage.sql;
+      q.exec("INSERT INTO landed_commits (sha, parent_base_sha, lane_id, lock_key, changed_files_json, session_id, created_at) VALUES ('m1', 'm0', 'l', 'l', '[\"x.ts\"]', 's', 1)");
+      q.exec("INSERT INTO landed_commits (sha, parent_base_sha, lane_id, lock_key, changed_files_json, session_id, created_at) VALUES ('m2', 'm1', 'l', 'l', '[\"y.ts\"]', 's', 2)");
+      q.exec("INSERT INTO project_meta (key, value, updated_at) VALUES ('latest_main_sha', 'm2', 1)");
+    });
+    const known = await stub.acquireLandingToken({
+      projectId, session_id: "a", lane_id: "web", base_sha: "m1", changed_files: ["z.ts"]
+    });
+    expect(known.status).toBe("token_granted");
+    await stub.completeLanding({ projectId, queue_id: known.queue_id, status: "aborted", session_id: "a" });
+    const unknown = await stub.acquireLandingToken({
+      projectId, session_id: "b", lane_id: "web", base_sha: "pruned-or-foreign", changed_files: ["z.ts"]
+    });
+    expect(unknown.status).toBe("reverify_required");
+  });
+});

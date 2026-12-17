@@ -19,6 +19,7 @@ import { z } from "zod";
 import { ProjectBrainDO } from "./brain-do.js";
 import type { Env } from "./env.js";
 import { handleHookRequest } from "./hooks/handler.js";
+import { RetentionPolicyPatchSchema } from "./brain/retention.js";
 import { handleMcpRequest } from "./mcp/handler.js";
 import {
   checkWakeSecretEnvName,
@@ -134,6 +135,21 @@ async function handleRestApi(
 
     if (request.method === "GET" && subPath === "config") {
       return jsonResponse({ config: await stub.getProjectConfig(projectId) });
+    }
+
+    // #48: storage retention policy and an on-demand prune run.
+    if (request.method === "GET" && subPath === "retention") {
+      return jsonResponse({ ok: true, retention: await stub.getRetentionPolicy() });
+    }
+
+    if (request.method === "PUT" && subPath === "retention") {
+      // Validated here as well, so a bad body is a 400 without an error crossing the DO RPC.
+      const retention = RetentionPolicyPatchSchema.strict().parse(await request.json());
+      return jsonResponse(await stub.setRetentionPolicy({ projectId, retention }));
+    }
+
+    if (request.method === "POST" && subPath === "maintenance/prune") {
+      return jsonResponse({ ok: true, report: await stub.pruneStorage({ force: true }) });
     }
 
     if (request.method === "POST" && subPath === "sessions") {
