@@ -522,4 +522,46 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     const row = await readRows<{ content: string }>(stub, "SELECT content FROM memory_items");
     expect(row[0]?.content).toBe("Token'lar Supabase secrets ile verilir");
   });
+  it("#48 retention: alarm prunes resolved dead ends, orphan dead_end_seen, old delivered messages; status indexes", async () => {
+    const pid = "prune-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    await stub.registerSession({ projectId: pid, session_id: "live-sess", environment: "local", task_id: "t1" });
+    const keep = await stub.reportDeadEnd({ projectId: pid, scope_paths: ["src/a.ts"], symptom: "aktif", tried_approach: "x", why_failed: "y" });
+    const old = await stub.reportDeadEnd({ projectId: pid, scope_paths: ["src/b.ts"], symptom: "eski", tried_approach: "x", why_failed: "y" });
+    await stub.resolveDeadEnd({ projectId: pid, id: old.id, resolution: "çözüldü" });
+    const day = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+      const sql = state.storage.sql;
+      sql.exec("UPDATE dead_ends SET resolved_at = ? WHERE id = ?", now - 200 * day, old.id);
+      sql.exec("INSERT INTO dead_end_seen VALUES (?, 'gone-sess', ?)", keep.id, now - 10 * day);
+      sql.exec("INSERT INTO dead_end_seen VALUES (?, 'live-sess', ?)", keep.id, now - 10 * day);
+      sql.exec("INSERT INTO dead_end_seen VALUES (?, 'gone-sess-2', ?)", keep.id, now - 1 * day);
+      sql.exec("INSERT INTO dead_end_seen VALUES (?, 'live-sess', ?)", old.id, now);
+      sql.exec(
+        `INSERT INTO agent_messages (id, from_task_id, to_task_id, question, answer, status, delivered_to_target, delivered_to_sender, created_at, answered_at)
+         VALUES ('m-old', 'a', 'b', 'q', 'ans', 'answered', 1, 1, ?, ?), ('m-new', 'a', 'b', 'q', 'ans', 'answered', 1, 1, ?, ?),
+                ('m-undelivered', 'a', 'b', 'q', 'ans', 'answered', 1, 0, ?, ?), ('m-open-old', 'a', 'b', 'q', NULL, 'open', 1, 0, ?, NULL)`,
+        now - 40 * day, now - 40 * day, now, now, now - 40 * day, now - 40 * day, now - 100 * day
+      );
+    });
+    await runInDurableObject(stub, async (instance: { alarm(): Promise<void> }) => {
+      await instance.alarm();
+    });
+    const de = await readRows<{ id: string }>(stub, "SELECT id FROM dead_ends");
+    expect(de.map((r) => r.id)).toEqual([keep.id]);
+    const seen = await readRows<{ session_id: string }>(stub, "SELECT session_id FROM dead_end_seen ORDER BY session_id");
+    expect(seen.map((r) => r.session_id)).toEqual(["gone-sess-2", "live-sess"]);
+    const msgs = await readRows<{ id: string }>(stub, "SELECT id FROM agent_messages ORDER BY id");
+    expect(msgs.map((r) => r.id)).toEqual(["m-new", "m-undelivered"]);
+
+    const plans = await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) =>
+      JSON.stringify([
+        state.storage.sql.exec("EXPLAIN QUERY PLAN SELECT * FROM memory_items WHERE status = 'active'").toArray(),
+        state.storage.sql.exec("EXPLAIN QUERY PLAN SELECT * FROM dead_ends WHERE status = 'active' ORDER BY created_at DESC").toArray()
+      ])
+    );
+    expect(plans).toMatch(/idx_memory_items_status/);
+    expect(plans).toMatch(/idx_dead_ends_status/);
+  });
 });

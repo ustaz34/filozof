@@ -7,6 +7,19 @@ import {
   normalizeRepoPath
 } from "@agent-brain/shared";
 
+/**
+ * Retention for this package's tables (#48), applied by the alarm (pruneImmunityTables):
+ * - dead_end_seen: rows of resolved/deleted dead ends at once; rows of sessions that no longer
+ *   exist after DEAD_END_SEEN_ORPHAN_MS.
+ * - dead_ends: resolved ones after RESOLVED_DEAD_END_RETENTION_MS (active ones are kept).
+ * - agent_messages: answered and delivered to the asker after ANSWERED_MESSAGE_RETENTION_MS;
+ *   open questions already delivered to the target after OPEN_MESSAGE_RETENTION_MS.
+ */
+export const DEAD_END_SEEN_ORPHAN_MS = 7 * 24 * 60 * 60 * 1000;
+export const RESOLVED_DEAD_END_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+export const ANSWERED_MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const OPEN_MESSAGE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
 /** Max dead ends returned by listDeadEnds (applied AFTER status/file filtering, #41). */
 export const DEAD_END_LIST_LIMIT = 100;
 
@@ -201,6 +214,37 @@ export class BrainImmunity extends BrainCodeGraph {
     }
 
     return matched;
+  }
+
+  /** Retention pass for dead_ends / dead_end_seen / agent_messages (#48). Synchronous SQL only. */
+  protected pruneImmunityTables(now: number = Date.now()): {
+    dead_end_seen: number;
+    dead_ends: number;
+    agent_messages: number;
+  } {
+    const sql = this.ctx.storage.sql;
+    const deadEnds = sql.exec(
+      "DELETE FROM dead_ends WHERE status = 'resolved' AND COALESCE(resolved_at, created_at) < ?",
+      now - RESOLVED_DEAD_END_RETENTION_MS
+    ).rowsWritten;
+    const seen =
+      sql.exec(
+        `DELETE FROM dead_end_seen
+         WHERE dead_end_id NOT IN (SELECT id FROM dead_ends WHERE status = 'active')`
+      ).rowsWritten +
+      sql.exec(
+        `DELETE FROM dead_end_seen
+         WHERE seen_at < ? AND session_id NOT IN (SELECT session_id FROM sessions)`,
+        now - DEAD_END_SEEN_ORPHAN_MS
+      ).rowsWritten;
+    const msgs = sql.exec(
+      `DELETE FROM agent_messages
+       WHERE (status = 'answered' AND delivered_to_sender = 1 AND COALESCE(answered_at, created_at) < ?)
+          OR (status = 'open' AND delivered_to_target = 1 AND created_at < ?)`,
+      now - ANSWERED_MESSAGE_RETENTION_MS,
+      now - OPEN_MESSAGE_RETENTION_MS
+    ).rowsWritten;
+    return { dead_end_seen: seen, dead_ends: deadEnds, agent_messages: msgs };
   }
 
   async askAgent(input: {

@@ -201,6 +201,9 @@ CREATE TABLE IF NOT EXISTS dead_ends (
   created_at INTEGER NOT NULL
 );
 
+-- #48: status filters on the hot paths (search/staleness, dead-end delivery)
+CREATE INDEX IF NOT EXISTS idx_dead_ends_status ON dead_ends(status, created_at);
+
 CREATE TABLE IF NOT EXISTS dead_end_seen (
   dead_end_id TEXT NOT NULL,
   session_id TEXT NOT NULL,

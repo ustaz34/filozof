@@ -152,10 +152,13 @@ export class ProjectBrainDO extends BrainLanding {
 
   /**
    * Alarm: the landing/session cleanup in BrainLanding.alarm() first, then one bounded pass of
-   * the vector queue (#16/#17); the alarm is re-armed while vector work is due.
+   * the vector queue (#16/#17); the alarm is re-armed while vector work is due. Also prunes
+   * dead ends / dead_end_seen / agent_messages (#48). Superseded-memory vectors are deleted by
+   * the vector queue itself.
    */
   override async alarm(): Promise<void> {
     await super.alarm();
+    this.pruneImmunityTables();
     await this.runVectorQueue({ maxItems: VECTOR_MAX_ITEMS_PER_RUN });
     await this.scheduleVectorWork();
   }

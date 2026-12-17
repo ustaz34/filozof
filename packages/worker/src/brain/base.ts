@@ -54,6 +54,8 @@ export class BrainBase extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_code_nodes_vector_pending ON code_nodes(vector_indexed, vector_next_retry_at)"
       );
+      // #48: memory_items(status) for search/staleness scans (here, after related_files_json exists)
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items(status)");
       // Memory review / staleness bookkeeping (#39)
       ensureCol("memory_items", "reviewed_at", "INTEGER");
       ensureCol("memory_items", "review_note", "TEXT");
