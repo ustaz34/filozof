@@ -17,7 +17,7 @@ import {
   upsertManagedRuleBlock
 } from "@agent-brain/shared";
 import { runClaudeChannelBridge } from "./channel.js";
-import { BrainClient } from "./client.js";
+import { AgentBrainApiError, BrainClient } from "./client.js";
 import { attemptLanding, deriveTaskIdFromBranch } from "./land.js";
 import { checkLaneCommands, detectProjectLanes, detectTypecheckCommand, findOnPath, inferProjectSlug } from "./detect.js";
 import {
@@ -231,6 +231,11 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
       }
       console.log(`[agent-brain] Cloudflare Secret yüklendi: ${secretName}`);
     }
+    // #32: admin routes (config change, approvals, retention, prune, reindex) and the dashboard's
+    // approval buttons accept DASHBOARD_TOKEN only; it is not stored anywhere locally.
+    console.log(
+      `[agent-brain] DASHBOARD_TOKEN (Mission Control ve yönetici uçları için; parola yöneticinize kaydedin, bir daha gösterilmez, ajanlara vermeyin): ${dashboardToken}`
+    );
   }
 
   let routineUrl =
@@ -820,6 +825,11 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
   const taskId =
     typeof flags.task === "string" ? flags.task : deriveTaskIdFromBranch(getCurrentBranch(cwd));
   const dryRun = Boolean(flags["dry-run"]);
+  const landStartedAt = Date.now();
+  const landChunkFiles = typeof flags["chunk-files"] === "string" ? Number(flags["chunk-files"]) : undefined;
+  if (landChunkFiles !== undefined && (!Number.isFinite(landChunkFiles) || landChunkFiles < 1)) {
+    throw new Error("--chunk-files pozitif bir sayı olmalı.");
+  }
   const waitSeconds =
     typeof flags["wait-seconds"] === "string" && Number(flags["wait-seconds"]) > 0
       ? Number(flags["wait-seconds"])
@@ -830,8 +840,17 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
     console.log("[agent-brain] Uyarı: görev kimliği yok (--task verilmedi, dal wip/<görev> değil); iniş göreve bağlanmayacak.");
   }
 
-  // Sync latest local `.agent-brain.json` rules so DO evaluates exact lanes
-  await client.syncConfig(config);
+  // Sync latest local `.agent-brain.json` rules so DO evaluates exact lanes. Since #32 the worker
+  // accepts BRAIN_API_KEY here only for an unchanged config (or the first one): a changed config
+  // needs DASHBOARD_TOKEN, so land goes on with the rules already on the worker.
+  try {
+    await client.syncConfig(config);
+  } catch (err) {
+    if (!(err instanceof AgentBrainApiError && err.status === 403)) throw err;
+    console.warn(
+      "[agent-brain] Uyarı: yerel .agent-brain.json Worker'dakinden farklı ve ajan anahtarı ayarı değiştiremez (DASHBOARD_TOKEN gerekir). İniş Worker'daki şerit kurallarıyla sürüyor. Proje sahibi: BRAIN_API_KEY=<DASHBOARD_TOKEN> agent-brain config-sync"
+    );
+  }
 
   // Ctrl+C while queued/holding the token: release the entry so nobody waits on a dead one.
   let releaseCurrent: ((reason: string) => Promise<void>) | null = null;
@@ -938,18 +957,28 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
           full: true,
           onlyFiles: changedFiles
         });
-        if (scanned.nodes.length > 0 || scanned.edges.length > 0) {
-          const syncRes = await client.syncCodeGraph({
-            nodes: scanned.nodes,
-            edges: scanned.edges,
-            deleted_paths: scanned.deleted_paths
-          });
+        if (scanned.nodes.length > 0 || scanned.edges.length > 0 || scanned.deleted_paths.length > 0) {
+          // #17: same chunked, retrying sender as `agent-brain index`, so a big landing (many files,
+          // a regenerated types file) is not one oversized request. session/task/changed_at let
+          // the worker keep the lander's own memories fresh (#39).
+          const chunks = buildGraphSyncChunks(scanned, { maxFiles: landChunkFiles });
+          const syncRes = await sendGraphSyncChunks(
+            chunks,
+            (body) =>
+              client.syncCodeGraph(
+                { ...body, session_id: sessionId, task_id: taskId ?? undefined, changed_at: landStartedAt },
+                { timeoutMs: GRAPH_SYNC_TIMEOUT_MS }
+              ),
+            { maxAttempts: 3 }
+          );
           console.log(
-            `[agent-brain] Artımlı kod grafı güncellendi: ${syncRes.upserted_nodes} düğüm, ${syncRes.upserted_edges} kenar.`
+            `[agent-brain] Artımlı kod grafı güncellendi (${syncRes.chunks_sent} parça): ${syncRes.upserted_nodes} düğüm, ${syncRes.upserted_edges} kenar.`
           );
         }
-      } catch {
-        // Non-fatal after successful landing
+      } catch (err) {
+        // Non-fatal after successful landing; `agent-brain index` resends what is missing.
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[agent-brain] Uyarı: iniş sonrası kod grafı gönderilemedi (${msg}); 'agent-brain index' ile tamamlayın.`);
       }
       return;
     }
@@ -1703,7 +1732,7 @@ Kullanım:
   agent-brain status [--scope <path>]
   agent-brain handoff <task-id> [--goal <metin>] [--next <adım>] [--profile <dir>]
   agent-brain resume <task-id> [--apply-patch]
-  agent-brain land [--session <id>] [--task <id>] [--override-reason <metin>] [--dry-run]
+  agent-brain land [--session <id>] [--task <id>] [--override-reason <metin>] [--dry-run] [--chunk-files 25]
   agent-brain index [--full] [--files a.ts,b.ts] [--chunk-files 25]
   agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]
   agent-brain daemon [--task <id>]

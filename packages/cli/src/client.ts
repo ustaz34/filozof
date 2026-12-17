@@ -166,6 +166,10 @@ export class BrainClient {
       metadata_json?: string | null;
     }>;
     deleted_paths?: string[];
+    /** Who changed the files and when (#39): the worker keeps their own memories fresh. */
+    session_id?: string;
+    task_id?: string;
+    changed_at?: number;
   }, options: { timeoutMs?: number } = {}): Promise<{
     upserted_nodes: number;
     skipped_unchanged: number;
