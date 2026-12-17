@@ -81,3 +81,102 @@ describe("indexer — #5 dosya listesi git'ten gelir", () => {
     }
   });
 });
+
+describe("indexer — #14 CRLF/BOM ve sürüm özetin parçası", () => {
+  it("produces the same content_hash for LF, CRLF and BOM+CRLF checkouts", () => {
+    const hashes: string[] = [];
+    for (const variant of ["lf", "crlf", "bom"]) {
+      const dir = makeTmpDir(`ab-idx-eol-${variant}-`);
+      try {
+        const lf = 'import { b } from "./b";\nexport const a = b + 1;\n';
+        const text = variant === "lf" ? lf : lf.replace(/\n/g, "\r\n");
+        write(dir, "src/a.ts", variant === "bom" ? `\uFEFF${text}` : text);
+        write(dir, "src/b.ts", "export const b = 1;\n");
+        const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+        const node = scan.nodes.find((n) => n.node_id === "file:src/a.ts");
+        assert.ok(node?.content_hash);
+        hashes.push(node.content_hash);
+        assert.ok(
+          scan.edges.some((e) => e.from_node === "file:src/a.ts" && e.to_node === "file:src/b.ts")
+        );
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    assert.equal(new Set(hashes).size, 1);
+  });
+
+  it("streams CRLF split across read chunks correctly", () => {
+    const dir = makeTmpDir("ab-idx-eol-chunk-");
+    try {
+      // 1 MiB read buffer: put a CRLF exactly on the chunk boundary
+      const pad = "x".repeat(1024 * 1024 - 1);
+      write(dir, "a.sql", `${pad}\r\nCREATE TABLE t1 (id int);\r\n`);
+      write(dir, "b.sql", `${pad}\nCREATE TABLE t1 (id int);\n`);
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const a = scan.nodes.find((n) => n.node_id === "file:a.sql");
+      const b = scan.nodes.find((n) => n.node_id === "file:b.sql");
+      assert.ok(a?.content_hash);
+      assert.equal(a.content_hash, b?.content_hash);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("indexer — #7 büyük dosyalar sessizce atlanmaz", () => {
+  it("keeps nodes for files over 512 KB and analyses a bounded head of huge files", async () => {
+    const { ANALYZE_HEAD_BYTES } = await import("./indexer.js");
+    const dir = makeTmpDir("ab-idx-big-");
+    try {
+      write(dir, "src/dep.ts", "export const d = 1;\n");
+      // ~1 MB generated types file: imports at the top must still be seen
+      write(
+        dir,
+        "src/types/supabase.ts",
+        `import { d } from "../dep";\nexport type Json = string;\n${"// filler line\n".repeat(70000)}`
+      );
+      // larger than the analysis head: DDL in the head is indexed, the tail is not
+      write(
+        dir,
+        "supabase/migrations/1_big.sql",
+        `CREATE TABLE head_table (id int);\n${"-- x\n".repeat(Math.ceil(ANALYZE_HEAD_BYTES / 5) + 10)}CREATE TABLE tail_table (id int);\n`
+      );
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      assert.ok(scan.nodes.some((n) => n.node_id === "file:src/types/supabase.ts"));
+      assert.ok(
+        scan.edges.some(
+          (e) => e.from_node === "file:src/types/supabase.ts" && e.to_node === "file:src/dep.ts"
+        )
+      );
+      const big = scan.nodes.find((n) => n.node_id === "file:supabase/migrations/1_big.sql");
+      assert.ok(big);
+      assert.match(big.summary ?? "", /büyük dosya/);
+      assert.ok(scan.edges.some((e) => e.to_node === "table:head_table"));
+      assert.ok(!scan.edges.some((e) => e.to_node === "table:tail_table"));
+      assert.deepEqual(scan.large_files.sort(), ["src/types/supabase.ts", "supabase/migrations/1_big.sql"]);
+      assert.deepEqual(scan.truncated_files, ["supabase/migrations/1_big.sql"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("indexer — #14 eski önbellekten yükseltme", () => {
+  it("re-sends every file exactly once after the indexer version changes", async () => {
+    const crypto = await import("node:crypto");
+    const dir = makeTmpDir("ab-idx-ver-");
+    try {
+      const content = "export const a = 1;\n";
+      write(dir, "src/a.ts", content);
+      // cache written by the old indexer: plain sha256 of the raw text
+      const legacy = { "src/a.ts": crypto.createHash("sha256").update(content).digest("hex").slice(0, 16) };
+      const first = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: legacy });
+      assert.equal(first.changed_files, 1);
+      const second = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: first.next_cache });
+      assert.equal(second.changed_files, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

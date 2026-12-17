@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   type AgentBrainConfig,
   type CodeEdgeType,
@@ -25,6 +26,17 @@ const IGNORED_DIRS = new Set([
 
 const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sql"]);
 
+/**
+ * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
+ * an upgrade each file is re-sent (and re-embedded) exactly once, then stays stable again.
+ */
+export const INDEXER_VERSION = "2";
+
+/** Files larger than this are still indexed (node + hash), but only this head is analysed. */
+export const ANALYZE_HEAD_BYTES = 4 * 1024 * 1024;
+/** Files above this size are reported as "large" in the scan summary. */
+export const LARGE_FILE_BYTES = 512 * 1024;
+
 export interface ScannedNode {
   node_id: string;
   node_type: CodeNodeType;
@@ -47,6 +59,10 @@ export interface CodeGraphScanResult {
   deleted_paths: string[];
   scanned_files: number;
   changed_files: number;
+  /** Files bigger than LARGE_FILE_BYTES that were indexed (they used to be skipped silently). */
+  large_files: string[];
+  /** Files bigger than ANALYZE_HEAD_BYTES: node + hash kept, only the head was analysed. */
+  truncated_files: string[];
   file_source: "git" | "walk";
   next_cache: Record<string, string>;
 }
@@ -145,6 +161,88 @@ function isIndexable(rel: string): boolean {
 
 function sha256Short(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Normalises text the way git's autocrlf would store it: a leading UTF-8 BOM is dropped and CRLF
+ * becomes LF, so a Windows checkout (core.autocrlf=true) and a Linux checkout of the same commit
+ * produce the same hash.
+ */
+export function normalizeSourceText(text: string): string {
+  const noBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  return noBom.replace(/\r\n/g, "\n");
+}
+
+/**
+ * Streams a file once: hashes the whole normalised text (BOM stripped, CRLF -> LF, chunk-boundary
+ * safe) and keeps at most `headBytes` of it for analysis. Memory stays bounded for huge files.
+ */
+export function readSourceForIndex(
+  absPath: string,
+  headBytes: number = ANALYZE_HEAD_BYTES
+): { contentHash: string; head: string; size: number; truncated: boolean } {
+  const fd = fs.openSync(absPath, "r");
+  try {
+    const hash = crypto.createHash("sha256");
+    const decoder = new StringDecoder("utf8");
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    let size = 0;
+    let first = true;
+    let carryCR = false;
+    let head = "";
+    let headLen = 0;
+    let truncated = false;
+    const feed = (chunkText: string) => {
+      let text = chunkText;
+      if (first && text.length > 0) {
+        if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+        first = false;
+      }
+      if (carryCR) {
+        text = "\r" + text;
+        carryCR = false;
+      }
+      if (text.endsWith("\r")) {
+        carryCR = true;
+        text = text.slice(0, -1);
+      }
+      text = text.replace(/\r\n/g, "\n");
+      if (text.length === 0) return;
+      hash.update(text, "utf8");
+      if (!truncated) {
+        const bytes = Buffer.byteLength(text, "utf8");
+        if (headLen + bytes <= headBytes) {
+          head += text;
+          headLen += bytes;
+        } else {
+          // cut the head at the last complete line that fits
+          const remaining = Buffer.from(text, "utf8").subarray(0, headBytes - headLen).toString("utf8");
+          const lastNl = remaining.lastIndexOf("\n");
+          head += lastNl >= 0 ? remaining.slice(0, lastNl + 1) : remaining;
+          headLen = headBytes;
+          truncated = true;
+        }
+      }
+    };
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      size += n;
+      feed(decoder.write(buf.subarray(0, n)));
+    }
+    feed(decoder.end());
+    if (carryCR) {
+      hash.update("\r", "utf8");
+      if (!truncated && headLen < headBytes) head += "\r";
+    }
+    return { contentHash: hash.digest("hex").slice(0, 16), head, size, truncated };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function finalNodeHash(contentHash: string): string {
+  return sha256Short(`agent-brain-indexer/v${INDEXER_VERSION}\0${contentHash}`);
 }
 
 function resolveRelativeImport(
@@ -328,18 +426,22 @@ export function scanProjectCodeGraph(options: {
   const nextCache: Record<string, string> = { ...previousCache };
   let changedFiles = 0;
 
+  const largeFiles: string[] = [];
+  const truncatedFiles: string[] = [];
+
   for (const relPath of targetFiles) {
     const absPath = path.join(cwd, relPath);
-    let content: string;
+    let read: ReturnType<typeof readSourceForIndex>;
     try {
-      const stat = fs.statSync(absPath);
-      if (stat.size > 512 * 1024) continue; // skip huge generated bundles
-      content = fs.readFileSync(absPath, "utf8");
+      read = readSourceForIndex(absPath);
     } catch {
       continue;
     }
+    if (read.size > LARGE_FILE_BYTES) largeFiles.push(relPath);
+    if (read.truncated) truncatedFiles.push(relPath);
+    const content = read.head;
 
-    const hash = sha256Short(content);
+    const hash = finalNodeHash(read.contentHash);
     nextCache[relPath] = hash;
 
     if (!full && previousCache[relPath] === hash) {
@@ -348,6 +450,11 @@ export function scanProjectCodeGraph(options: {
 
     changedFiles++;
     const analyzed = analyzeFileContent(relPath, content, allFileSet, config);
+    if (read.truncated) {
+      analyzed.summary = `${analyzed.summary} | büyük dosya: yalnız ilk ${Math.round(
+        ANALYZE_HEAD_BYTES / (1024 * 1024)
+      )} MB işlendi`;
+    }
     const fileNodeId = `file:${relPath}`;
     nodesMap.set(fileNodeId, {
       node_id: fileNodeId,
@@ -382,6 +489,8 @@ export function scanProjectCodeGraph(options: {
     deleted_paths: deletedPaths,
     scanned_files: targetFiles.length,
     file_source: listed.source,
+    large_files: largeFiles,
+    truncated_files: truncatedFiles,
     changed_files: changedFiles,
     next_cache: nextCache
   };

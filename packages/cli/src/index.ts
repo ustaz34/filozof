@@ -1084,6 +1084,13 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
     previousCache: prevCache
   });
 
+  if (scanned.large_files.length > 0 || scanned.truncated_files.length > 0) {
+    const sample = scanned.truncated_files.slice(0, 5).join(", ");
+    console.log(
+      `[agent-brain] Büyük dosyalar: ${scanned.large_files.length} dosya 512 KB'tan büyük ve dizine alındı; ${scanned.truncated_files.length} dosya 4 MB sınırını aştı, yalnız ilk 4 MB işlendi${sample ? ` (${sample}${scanned.truncated_files.length > 5 ? ", ..." : ""})` : ""}.`
+    );
+  }
+
   if (scanned.nodes.length === 0 && scanned.deleted_paths.length === 0) {
     console.log(
       `[agent-brain] Değişen dosya yok (${scanned.scanned_files} dosya tarandı). Tam tarama için --full kullanın.`
