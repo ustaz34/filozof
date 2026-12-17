@@ -166,6 +166,81 @@ describe("agent-brain hook script (command hooks)", () => {
   });
 });
 
+describe("hook script: missing environment check (session start)", () => {
+  function writeEnvSetup(repo: string): void {
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, ".agent-brain.json"), "utf8")) as Record<string, unknown>;
+    cfg.requiredEnv = ["SET_IN_PROCESS", { name: "PAYMENT_KEY", purpose: "ödeme testleri" }, "IN_DOTENV", "EMPTY_IN_DOTENV"];
+    fs.writeFileSync(path.join(repo, ".agent-brain.json"), JSON.stringify(cfg));
+    fs.writeFileSync(
+      path.join(repo, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          search: { type: "http", url: "https://mcp.test/x", headers: { Authorization: "Bearer ${SEARCH_TOKEN}" } },
+          withDefault: { command: "node", args: ["x.js"], env: { REGION: "${REGION:-eu}" } },
+          gone: { command: "definitely-not-a-real-cmd-xyz", args: [] }
+        }
+      })
+    );
+    fs.writeFileSync(path.join(repo, ".env"), "export IN_DOTENV=abc\nEMPTY_IN_DOTENV=\n# SEARCH_TOKEN=commented\n");
+  }
+
+  it("lists missing names (never values) and merges them with the brain's context", async () => {
+    await withServer(
+      () => ({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: 'session_id="s1"' } }),
+      async (url) => {
+        const repo = setupRepo(url);
+        writeEnvSetup(repo);
+        const r = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { SET_IN_PROCESS: "value-xyz" });
+        assert.equal(r.status, 0);
+        const out = JSON.parse(r.stdout) as { systemMessage: string; hookSpecificOutput: Record<string, string> };
+        const ctx = out.hookSpecificOutput.additionalContext!;
+        assert.equal(out.hookSpecificOutput.hookEventName, "SessionStart");
+        assert.match(ctx, /^session_id="s1"\n\n\[AgentBrain ORTAM\]/);
+        assert.match(ctx, /PAYMENT_KEY \(ödeme testleri\)/);
+        assert.match(ctx, /SEARCH_TOKEN \(MCP: search\)/);
+        assert.match(ctx, /EMPTY_IN_DOTENV/);
+        assert.match(ctx, /definitely-not-a-real-cmd-xyz \(MCP: gone\)/);
+        assert.doesNotMatch(ctx, /SET_IN_PROCESS|IN_DOTENV \(|REGION|value-xyz|abc/);
+        assert.match(ctx, /\.env dosyasına/);
+        assert.match(out.systemMessage, /Eksik ortam ayarı/);
+      }
+    );
+  });
+
+  it("names cloud environment settings in a cloud session, and still reports when the brain is down", async () => {
+    let deadUrl = "";
+    await withServer(() => ({}), async (url) => {
+      deadUrl = url;
+    });
+    const repo = setupRepo(deadUrl);
+    writeEnvSetup(repo);
+    const r = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { CLAUDE_CODE_REMOTE: "true" });
+    const out = JSON.parse(r.stdout) as { systemMessage: string; hookSpecificOutput: Record<string, string> };
+    assert.match(out.hookSpecificOutput.additionalContext!, /ulaşılamadı/);
+    assert.match(out.hookSpecificOutput.additionalContext!, /bulut ortamının ortam ayarlarına/);
+    assert.match(out.systemMessage, /SEARCH_TOKEN/);
+    // also without the brain key
+    const noKey = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { BRAIN_API_KEY: "" });
+    assert.match(JSON.parse(noKey.stdout).hookSpecificOutput.additionalContext, /BRAIN_API_KEY[\s\S]*PAYMENT_KEY/);
+  });
+
+  it("prints nothing extra when everything is set, and only checks at session start", async () => {
+    await withServer(
+      () => ({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ok" } }),
+      async (url) => {
+        const repo = setupRepo(url);
+        writeEnvSetup(repo);
+        fs.rmSync(path.join(repo, ".mcp.json"));
+        const env = { SET_IN_PROCESS: "1", PAYMENT_KEY: "1", EMPTY_IN_DOTENV: "1" };
+        const r = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, env);
+        assert.deepEqual(JSON.parse(r.stdout), { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ok" } });
+        const post = await runHook(repo, "post-tool", { session_id: "s1", cwd: repo, tool_name: "Write", tool_input: {} });
+        assert.equal(post.stdout, "");
+      }
+    );
+  });
+});
+
 describe("hook template (.claude/settings.json)", () => {
   it("uses command hooks with timeouts for every event, including SessionEnd and subagents (#23 #36 #38)", () => {
     const hooks = agentBrainHooksConfig() as Record<string, Array<{ matcher?: string; hooks: Array<Record<string, unknown>> }>>;

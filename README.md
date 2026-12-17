@@ -106,6 +106,7 @@ Her proje `.agent-brain.json` içindeki opsiyonel `memoryPolicy` alanı ile orta
 
 * **Yönetilen `CLAUDE.md` Bloğu:** `agent-brain init` komutu `CLAUDE.md` (veya `managedRuleFiles` içindeki diğer dosyalar) yoksa oluşturur; dosya zaten varsa kullanıcının mevcut içeriğine dokunmadan yalnızca `<!-- agent-brain:start --> ... <!-- agent-brain:end -->` bloğunu ekler veya günceller (şablon: [templates/agent-brain-rules.md](templates/agent-brain-rules.md)).
 * **Otomatik Hook Hatırlatmaları:** `autoInjectSessionRule: true` iken `SessionStart` her oturuma kısa ortak hafıza protokolünü enjekte eder; `nudgeOnLocalMemoryWrite: true` iken bir ajan `MEMORY.md`, `*/memory/*.md` veya `CLAUDE.md` düzenlediğinde işlem bloklanmadan `memory_save` uyarısı verilir.
+* **Eksik Ortam Uyarısı (kasa yok, yalnız adlar):** `SessionStart` her oturumda eksik ortam değişkenlerini ve MCP komutlarını bulur: `.agent-brain.json` içindeki `requiredEnv` listesi (`["STRIPE_KEY", {"name": "MAPS_KEY", "purpose": "harita testleri"}]`), `.mcp.json` içinde varsayılanı olmayan `${AD}` başvuruları ve PATH'te bulunmayan stdio MCP komutları (`uvx`, `npx` …). Süreçte ya da yerel `.env`/`.env.local` dosyasında tanımlı olan ad eksik sayılmaz (yalnız anahtar adları okunur). Eksikler ajana bildirilir; ajan kullanıcıya bulut oturumunda ortam ayarlarına, yerelde `.env`'e ya da kabuğa eklemesini söyler. Değerler hiçbir zaman okunmaz, beyne, dosyaya ya da sohbete yazılmaz.
 * **Yerel Hafızayı Ortak Beyne Taşıma (`migrate-memory`):**
 
 ```bash

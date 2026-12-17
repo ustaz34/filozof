@@ -80,6 +80,9 @@ function print(obj) {
   process.stdout.write(JSON.stringify(obj));
 }
 
+// Session-start environment note (missing env vars / MCP commands); added to every output.
+let envNote = null;
+
 function warn(reason) {
   const text =
     "[AgentBrain UYARI] Ortak beyne ulaşılamadı (" + reason + "); bu adımda koordinasyon (kilit, radar, uyarılar) devre dışı. " +
@@ -87,8 +90,8 @@ function warn(reason) {
   const name = EVENT_NAMES[EVENT];
   if (name) {
     print({
-      systemMessage: text,
-      hookSpecificOutput: { hookEventName: name, additionalContext: text }
+      systemMessage: envNote ? text + "\n" + envNote.short : text,
+      hookSpecificOutput: { hookEventName: name, additionalContext: envNote ? text + "\n\n" + envNote.context : text }
     });
   } else {
     process.stderr.write(text + "\n");
@@ -122,7 +125,12 @@ function loadConfig(startDirs) {
         try {
           const cfg = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
           if (cfg && cfg.projectId && (process.env.AGENT_BRAIN_URL || cfg.workerUrl)) {
-            return { projectId: String(cfg.projectId), workerUrl: String(process.env.AGENT_BRAIN_URL || cfg.workerUrl) };
+            return {
+              projectId: String(cfg.projectId),
+              workerUrl: String(process.env.AGENT_BRAIN_URL || cfg.workerUrl),
+              dir,
+              requiredEnv: Array.isArray(cfg.requiredEnv) ? cfg.requiredEnv : []
+            };
           }
         } catch {
           return null;
@@ -177,6 +185,109 @@ function changedSince(before, after) {
   return out;
 }
 
+// --- Missing environment check (session start) ---------------------------------------------
+// Names come from .agent-brain.json "requiredEnv", from env references in .mcp.json that have
+// no default (dollar-brace NAME brace), and stdio MCP commands that are not on PATH. A name
+// counts as set when the process has it or a local .env / .env.local declares it. Only NAMES
+// are ever read or printed: values never leave this machine.
+const MAX_ENV_REPORT = 20;
+const ENV_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(:-[^}]*)?\}/g;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+}
+function envFileKeys(dir) {
+  const keys = new Set();
+  for (const name of [".env", ".env.local"]) {
+    let text = "";
+    try {
+      text = fs.readFileSync(path.join(dir, name), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+      if (m && m[2].trim() !== "" && m[2].trim() !== '""' && m[2].trim() !== "''") keys.add(m[1]);
+    }
+  }
+  return keys;
+}
+function commandOnPath(cmd) {
+  if (!cmd || typeof cmd !== "string") return true;
+  if (/[\\/]/.test(cmd)) return fs.existsSync(cmd);
+  const exts = process.platform === "win32" ? ["", ...(process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
+  for (const d of (process.env.PATH || "").split(path.delimiter)) {
+    if (!d) continue;
+    for (const ext of exts) {
+      try {
+        if (fs.statSync(path.join(d, cmd + ext)).isFile()) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+function collectEnvRefs(value, out) {
+  if (typeof value === "string") {
+    for (const m of value.matchAll(ENV_REF_RE)) if (!m[2]) out.add(m[1]);
+  } else if (Array.isArray(value)) {
+    for (const v of value) collectEnvRefs(v, out);
+  } else if (value && typeof value === "object") {
+    for (const v of Object.values(value)) collectEnvRefs(v, out);
+  }
+}
+function environmentNote(rootDir, requiredEnv) {
+  if (!rootDir) return null;
+  const needed = new Map(); // name -> reasons[]
+  const add = (name, why) => {
+    if (!ENV_NAME_RE.test(name)) return;
+    if (!needed.has(name)) needed.set(name, []);
+    if (why && !needed.get(name).includes(why)) needed.get(name).push(why);
+  };
+  for (const e of Array.isArray(requiredEnv) ? requiredEnv : []) {
+    if (typeof e === "string") add(e, "");
+    else if (e && typeof e.name === "string") add(e.name, typeof e.purpose === "string" ? e.purpose.slice(0, 200) : "");
+  }
+  const missingCmds = [];
+  const mcp = readJson(path.join(rootDir, ".mcp.json"));
+  const servers = mcp && mcp.mcpServers && typeof mcp.mcpServers === "object" ? mcp.mcpServers : {};
+  for (const [server, def] of Object.entries(servers)) {
+    if (!def || typeof def !== "object") continue;
+    const refs = new Set();
+    collectEnvRefs(def, refs);
+    for (const r of refs) add(r, "MCP: " + server);
+    const stdio = !def.type || def.type === "stdio";
+    if (stdio && typeof def.command === "string" && !def.command.includes("$") && !commandOnPath(def.command)) {
+      missingCmds.push(def.command + " (MCP: " + server + ")");
+    }
+  }
+  const fileKeys = envFileKeys(rootDir);
+  const missing = [];
+  for (const [name, why] of needed) {
+    if ((process.env[name] || "") !== "" || fileKeys.has(name)) continue;
+    missing.push(why.length ? name + " (" + why.join(", ") + ")" : name);
+  }
+  if (!missing.length && !missingCmds.length) return null;
+  const more = (list) =>
+    list.length > MAX_ENV_REPORT ? list.slice(0, MAX_ENV_REPORT).join("; ") + "; +" + (list.length - MAX_ENV_REPORT) + " daha" : list.join("; ");
+  const parts = [];
+  if (missing.length) parts.push("eksik ortam değişkeni: " + more(missing));
+  if (missingCmds.length) parts.push("bulunamayan komut: " + more(missingCmds));
+  const where =
+    process.env.CLAUDE_CODE_REMOTE === "true"
+      ? "bulut ortamının ortam ayarlarına (environment variables) eklemesi"
+      : "yerelde .env dosyasına ya da kabuk ortamına eklemesi";
+  const context =
+    "[AgentBrain ORTAM] Bu oturumda " + parts.join(" | ") + ". " +
+    "Bunlara bağlı araçlar çalışmayabilir. Kullanıcıya hangilerinin eksik olduğunu ve " + where + " gerektiğini kısaca söyle " +
+    "(eksik komutlar için kurulum gerekir). Değerleri sohbete yazmasını isteme; değerleri dosyaya, commit'e ya da beyne yazma.";
+  return { context, short: "[AgentBrain] Eksik ortam ayarı: " + parts.join(" | ") };
+}
+
 async function main() {
   const raw = await readStdin();
   let input = {};
@@ -202,6 +313,13 @@ async function main() {
     return;
   }
   const cfg = loadConfig([projectDir, cwd]);
+  if (EVENT === "session-start") {
+    try {
+      envNote = environmentNote(cfg ? cfg.dir : projectDir || git(["rev-parse", "--show-toplevel"], cwd), cfg ? cfg.requiredEnv : []);
+    } catch {
+      envNote = null;
+    }
+  }
   if (!cfg) return warn(".agent-brain.json bulunamadı");
   const apiKey = process.env.BRAIN_API_KEY || "";
   if (!apiKey) return warn("BRAIN_API_KEY ortam değişkeni tanımlı değil");
@@ -274,7 +392,18 @@ async function main() {
   const name = EVENT_NAMES[EVENT];
   const hso = json && json.hookSpecificOutput;
   // Only fields from the Claude Code hook output schema are printed.
-  if (name && hso && typeof hso === "object" && hso.hookEventName === name) {
+  const ok = name && hso && typeof hso === "object" && hso.hookEventName === name;
+  if (envNote && name) {
+    const base = ok && typeof hso.additionalContext === "string" ? hso.additionalContext : "";
+    print({
+      systemMessage: envNote.short,
+      hookSpecificOutput: {
+        ...(ok ? hso : {}),
+        hookEventName: name,
+        additionalContext: base ? base + "\n\n" + envNote.context : envNote.context
+      }
+    });
+  } else if (ok) {
     print({ hookSpecificOutput: hso });
   }
 }

@@ -44,6 +44,18 @@ export const MemoryPolicySchema = z.object({
 });
 export type MemoryPolicy = z.infer<typeof MemoryPolicySchema>;
 
+export const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+export const RequiredEnvSchema = z.union([
+  z.string().regex(ENV_NAME_PATTERN, "requiredEnv names must look like ENV_NAME"),
+  z.object({
+    name: z.string().regex(ENV_NAME_PATTERN, "requiredEnv names must look like ENV_NAME"),
+    purpose: z.string().max(200).optional()
+  })
+]);
+
+export type RequiredEnv = z.infer<typeof RequiredEnvSchema>;
+
 export const AgentBrainConfigSchema = z.object({
   projectId: z
     .string()
@@ -66,7 +78,14 @@ export const AgentBrainConfigSchema = z.object({
     nudgeOnLocalMemoryWrite: true,
     autoInjectSessionRule: true
   }),
-  flows: z.array(FlowConfigSchema).optional().default([])
+  flows: z.array(FlowConfigSchema).optional().default([]),
+  /**
+   * Environment variables the project needs in every agent session (names only, never values).
+   * The SessionStart hook reports missing ones so the agent can tell the user where to add
+   * them (cloud environment settings, a local .env or the shell). `${VAR}` references in
+   * .mcp.json are found automatically and need not be listed here.
+   */
+  requiredEnv: z.array(RequiredEnvSchema).max(100).optional().default([])
 });
 
 export type AgentBrainConfig = z.infer<typeof AgentBrainConfigSchema>;
