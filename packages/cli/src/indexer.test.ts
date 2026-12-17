@@ -180,3 +180,219 @@ describe("indexer — #14 eski önbellekten yükseltme", () => {
     }
   });
 });
+
+function edgeSet(scan: { edges: Array<{ from_node: string; to_node: string; edge_type: string }> }): Set<string> {
+  return new Set(scan.edges.map((e) => `${e.from_node} -> ${e.to_node} [${e.edge_type}]`));
+}
+
+describe("indexer — #4 içe aktarma kapsamı", () => {
+  it("resolves tsconfig paths (via extends), dynamic/side-effect/re-export/require/template imports", () => {
+    const dir = makeTmpDir("ab-idx-imp-");
+    try {
+      write(
+        dir,
+        "tsconfig.base.json",
+        `{
+  // JSONC: comments and trailing commas are allowed
+  "compilerOptions": { "paths": { "@/*": ["./src/*"], }, },
+}`
+      );
+      write(dir, "tsconfig.json", `{ "extends": "./tsconfig.base", "compilerOptions": { "strict": true } }`);
+      write(
+        dir,
+        "src/pages/Home.tsx",
+        [
+          'import "./side";',
+          "const q = 1;",
+          'import { Button } from "@/components/Button";',
+          'import "@/styles/global.css";',
+          'const Lazy = React.lazy(() => import("@/pages/Lazy"));',
+          "const Tpl = () => import(`./Tpl`);",
+          "const Dyn = (n: string) => import(`./dyn/${n}`);",
+          'export { a, b } from "./ab";',
+          'export * from "./star";',
+          'export * as ns from "./ns";',
+          'const r = require("./req");',
+          "// import { ghost } from './commented-out';",
+          'const s = "import x from \'./in-a-string\'";',
+          "export { q };",
+          "export default function () { return <div>Don't break the lexer</div>; }",
+          'import type { T } from "@/types/t";',
+          'import { missing } from "./does-not-exist";',
+          'import { m } from "@/missing/thing";',
+          'import React from "react";'
+        ].join("\n")
+      );
+      for (const f of [
+        "src/pages/side.ts",
+        "src/components/Button.tsx",
+        "src/pages/Lazy.tsx",
+        "src/pages/Tpl.tsx",
+        "src/pages/ab.ts",
+        "src/pages/star.ts",
+        "src/pages/ns.ts",
+        "src/pages/req.js",
+        "src/pages/commented-out.ts",
+        "src/pages/in-a-string.ts",
+        "src/types/t.ts"
+      ]) {
+        write(dir, f, "export const v = 1;\n");
+      }
+      write(dir, "src/styles/global.css", "body{}\n");
+
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const edges = edgeSet(scan);
+      const from = "file:src/pages/Home.tsx";
+      for (const target of [
+        "src/pages/side.ts",
+        "src/components/Button.tsx",
+        "src/pages/Lazy.tsx",
+        "src/pages/Tpl.tsx",
+        "src/pages/ab.ts",
+        "src/pages/star.ts",
+        "src/pages/ns.ts",
+        "src/pages/req.js",
+        "src/types/t.ts"
+      ]) {
+        assert.ok(edges.has(`${from} -> file:${target} [imports]`), `missing edge to ${target}`);
+      }
+      assert.ok(!edges.has(`${from} -> file:src/pages/commented-out.ts [imports]`));
+      assert.ok(!edges.has(`${from} -> file:src/pages/in-a-string.ts [imports]`));
+
+      const home = scan.nodes.find((n) => n.node_id === from);
+      assert.deepEqual(
+        [...(home?.exports ?? [])].sort(),
+        ["* from ./star", "a", "b", "default", "ns", "q"].sort()
+      );
+
+      // ./does-not-exist and @/missing/thing are the only unresolved local specifiers
+      assert.equal(scan.import_stats.unresolved_local, 2);
+      assert.equal(scan.import_stats.alias, 5);
+      assert.equal(scan.import_stats.alias_resolved, 4);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Deno edge functions: explicit .ts, ../_shared, npm:/jsr:/https: specifiers", () => {
+    const dir = makeTmpDir("ab-idx-deno-");
+    try {
+      write(dir, "tsconfig.json", `{ "compilerOptions": { "baseUrl": "./", "paths": { "@/*": ["./src/*"] } } }`);
+      write(
+        dir,
+        "supabase/functions/send-mail/index.ts",
+        [
+          'import { cors } from "../_shared/cors.ts";',
+          'import { z } from "npm:zod@3";',
+          'import { assert } from "jsr:@std/assert";',
+          'import { serve } from "https://deno.land/std@0.168.0/http/server.ts";',
+          'import { shared } from "../../../shared/money.ts";',
+          "Deno.serve(() => new Response(cors + z + assert + serve + shared));"
+        ].join("\n")
+      );
+      write(dir, "supabase/functions/_shared/cors.ts", "export const cors = 1;\n");
+      write(dir, "shared/money.ts", "export const shared = 1;\n");
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const edges = edgeSet(scan);
+      const from = "file:supabase/functions/send-mail/index.ts";
+      assert.ok(edges.has(`${from} -> file:supabase/functions/_shared/cors.ts [imports]`));
+      assert.ok(edges.has(`${from} -> file:shared/money.ts [imports]`));
+      assert.equal(scan.import_stats.unresolved_local, 0);
+      assert.equal(scan.import_stats.external, 3);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the nearest tsconfig: mobile paths to ../src, moduleSuffixes, missing package extends", () => {
+    const dir = makeTmpDir("ab-idx-mobil-");
+    try {
+      write(dir, "tsconfig.json", `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`);
+      write(
+        dir,
+        "mobil/tsconfig.json",
+        `{ "extends": "expo/tsconfig.base", "compilerOptions": { "moduleSuffixes": [".native", ""], "paths": { "@/*": ["../src/*"], "@loop/shared/*": ["../shared/*"] } } }`
+      );
+      write(
+        dir,
+        "mobil/app.ts",
+        'import { env } from "./env";\nimport { x } from "@/lib/x";\nimport { y } from "@loop/shared/y";\n'
+      );
+      write(dir, "mobil/env.ts", "export const env = 'web';\n");
+      write(dir, "mobil/env.native.ts", "export const env = 'native';\n");
+      write(dir, "src/lib/x.ts", "export const x = 1;\n");
+      write(dir, "shared/y.ts", "export const y = 1;\n");
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const edges = edgeSet(scan);
+      assert.ok(edges.has("file:mobil/app.ts -> file:mobil/env.native.ts [imports]"));
+      assert.ok(!edges.has("file:mobil/app.ts -> file:mobil/env.ts [imports]"));
+      assert.ok(edges.has("file:mobil/app.ts -> file:src/lib/x.ts [imports]"));
+      assert.ok(edges.has("file:mobil/app.ts -> file:shared/y.ts [imports]"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps TS ESM '.js' specifiers to .ts sources and resolves index files", () => {
+    const dir = makeTmpDir("ab-idx-esm-");
+    try {
+      write(dir, "src/a.ts", 'import { b } from "./b.js";\nimport { c } from "./c";\n');
+      write(dir, "src/b.ts", "export const b = 1;\n");
+      write(dir, "src/c/index.ts", "export const c = 1;\n");
+      const edges = edgeSet(scanProjectCodeGraph({ cwd: dir, config: null, full: true }));
+      assert.ok(edges.has("file:src/a.ts -> file:src/b.ts [imports]"));
+      assert.ok(edges.has("file:src/a.ts -> file:src/c/index.ts [imports]"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("re-resolves dependents when a previously missing import target appears (full and --files)", () => {
+    const dir = makeTmpDir("ab-idx-dep-");
+    try {
+      write(dir, "src/a.ts", 'import { later } from "./later";\nexport const a = later;\n');
+      write(dir, "src/other.ts", "export const o = 1;\n");
+      const s1 = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      assert.equal(s1.import_stats.unresolved_local, 1);
+      assert.ok(!edgeSet(s1).has("file:src/a.ts -> file:src/later.ts [imports]"));
+
+      write(dir, "src/later.ts", "export const later = 1;\n");
+
+      // incremental full-tree scan: a.ts text is unchanged but its edge set changed
+      const s2 = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: s1.next_cache });
+      const sent2 = s2.nodes.filter((n) => n.node_type === "file").map((n) => n.path_or_name).sort();
+      assert.deepEqual(sent2, ["src/a.ts", "src/later.ts"]);
+      assert.ok(edgeSet(s2).has("file:src/a.ts -> file:src/later.ts [imports]"));
+      const aHash1 = s1.nodes.find((n) => n.node_id === "file:src/a.ts")?.content_hash;
+      const aHash2 = s2.nodes.find((n) => n.node_id === "file:src/a.ts")?.content_hash;
+      assert.notEqual(aHash1, aHash2); // worker only replaces edges of nodes whose hash changed
+
+      // --files mode only lists the new file; the dependent is found through the cache
+      const s3 = scanProjectCodeGraph({
+        cwd: dir,
+        config: null,
+        onlyFiles: ["src/later.ts"],
+        previousCache: s1.next_cache
+      });
+      const sent3 = s3.nodes.filter((n) => n.node_type === "file").map((n) => n.path_or_name).sort();
+      assert.deepEqual(sent3, ["src/a.ts", "src/later.ts"]);
+
+      // and once synced, nothing is re-sent
+      const s4 = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: s2.next_cache });
+      assert.equal(s4.changed_files, 0);
+
+      // deleting it again re-sends the dependent (edge gone) and deletes the node
+      fs.rmSync(path.join(dir, "src/later.ts"));
+      const s5 = scanProjectCodeGraph({
+        cwd: dir,
+        config: null,
+        onlyFiles: ["src/later.ts"],
+        previousCache: s2.next_cache
+      });
+      assert.deepEqual(s5.deleted_paths, ["src/later.ts"]);
+      assert.ok(s5.nodes.some((n) => n.node_id === "file:src/a.ts"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

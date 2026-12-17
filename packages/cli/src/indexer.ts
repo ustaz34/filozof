@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import ts from "typescript";
 import {
   type AgentBrainConfig,
   type CodeEdgeType,
@@ -24,7 +25,7 @@ const IGNORED_DIRS = new Set([
   ".agent-brain-local"
 ]);
 
-const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sql"]);
+const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql"]);
 
 /**
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
@@ -64,7 +65,9 @@ export interface CodeGraphScanResult {
   /** Files bigger than ANALYZE_HEAD_BYTES: node + hash kept, only the head was analysed. */
   truncated_files: string[];
   file_source: "git" | "walk";
-  next_cache: Record<string, string>;
+  /** Resolution statistics over every analysed or re-resolved file. */
+  import_stats: ImportStats;
+  next_cache: IndexCache;
 }
 
 function walkIndexableFiles(rootDir: string, currentDir: string, out: string[]): void {
@@ -241,40 +244,477 @@ export function readSourceForIndex(
   }
 }
 
-function finalNodeHash(contentHash: string): string {
-  return sha256Short(`agent-brain-indexer/v${INDEXER_VERSION}\0${contentHash}`);
+function finalNodeHash(contentHash: string, importTargets: string[]): string {
+  // Tables/endpoints/exports derive from the content (+ indexer version). Import edges also depend
+  // on which files exist and on tsconfig: the resolved targets are hashed too, so a dependent whose
+  // resolution changed (e.g. a missing import target appeared) is re-sent and the worker replaces
+  // its outgoing edges. (Flow membership is not hashed: the worker re-evaluates configured flows
+  // from the stored .agent-brain.json when answering impact queries.)
+  return sha256Short(
+    `agent-brain-indexer/v${INDEXER_VERSION}\0${contentHash}\0${importTargets.join("\n")}`
+  );
 }
 
-function resolveRelativeImport(
-  fromRelFile: string,
-  specifier: string,
-  allFileSet: Set<string>
-): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const fromDir = path.posix.dirname(fromRelFile);
-  const rawJoined = normalizeRepoPath(path.posix.join(fromDir, specifier));
-  const strippedJs = rawJoined.replace(/\.(?:js|mjs|cjs)$/, "");
+// ---------------------------------------------------------------------------------------------
+// Module facts (imports / exports) from the TypeScript parser.
+//
+// Why the TypeScript parser and not a regex or es-module-lexer: on the Loop repo (12.5k JS/TS
+// files) es-module-lexer 1.7 threw parse errors on 1,838 files (TSX/JSX), the old regex ran
+// `[\s\S]*?` past side-effect imports to the next `from`. ts.createSourceFile is error tolerant
+// (8 files with diagnostics, all still yielded their imports) and understands TS, JSX, comments,
+// strings and template literals exactly. Only changed files are parsed (~0.7 ms/file).
+// ---------------------------------------------------------------------------------------------
 
-  const candidates = [
-    rawJoined,
-    `${strippedJs}.ts`,
-    `${strippedJs}.tsx`,
-    `${strippedJs}.js`,
-    `${strippedJs}.jsx`,
-    `${strippedJs}/index.ts`,
-    `${strippedJs}/index.tsx`,
-    `${strippedJs}/index.js`
-  ];
-  for (const c of candidates) {
-    if (allFileSet.has(c)) return c;
-  }
+export interface ModuleFacts {
+  /** Module specifiers in source order, de-duplicated (static, side-effect, re-export, dynamic, require). */
+  specifiers: string[];
+  /** Exported names: declarations, `export { a, b }`, `export * as ns`, `* from <spec>`, `default`. */
+  exports: string[];
+}
+
+function scriptKindFor(relPath: string): ts.ScriptKind {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  if (ext === ".tsx") return ts.ScriptKind.TSX;
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return ts.ScriptKind.TS;
+  if (ext === ".jsx") return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+function literalText(node: ts.Node | undefined): string | null {
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
   return null;
+}
+
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  return (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
+}
+
+function bindingNames(name: ts.BindingName, out: string[]): void {
+  if (ts.isIdentifier(name)) {
+    out.push(name.text);
+    return;
+  }
+  for (const el of name.elements) {
+    if (ts.isBindingElement(el)) bindingNames(el.name, out);
+  }
+}
+
+export function parseSourceFile(relPath: string, text: string): ts.SourceFile {
+  return ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, false, scriptKindFor(relPath));
+}
+
+export function extractModuleFacts(relPath: string, text: string, sf?: ts.SourceFile): ModuleFacts {
+  const source = sf ?? parseSourceFile(relPath, text);
+  const specifiers: string[] = [];
+  const seenSpecs = new Set<string>();
+  const exports: string[] = [];
+  const seenExports = new Set<string>();
+  const addSpec = (spec: string | null) => {
+    if (spec === null || spec.length === 0 || seenSpecs.has(spec)) return;
+    seenSpecs.add(spec);
+    specifiers.push(spec);
+  };
+  const addExport = (name: string) => {
+    if (!name || seenExports.has(name)) return;
+    seenExports.add(name);
+    exports.push(name);
+  };
+
+  // Top-level export declarations
+  for (const st of source.statements) {
+    if (ts.isExportDeclaration(st)) {
+      const spec = literalText(st.moduleSpecifier);
+      if (!st.exportClause) {
+        if (spec) addExport(`* from ${spec}`);
+      } else if (ts.isNamespaceExport(st.exportClause)) {
+        addExport(st.exportClause.name.text);
+      } else {
+        for (const el of st.exportClause.elements) addExport(el.name.text);
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(st)) {
+      addExport(st.isExportEquals ? "export=" : "default");
+      continue;
+    }
+    if (!hasModifier(st, ts.SyntaxKind.ExportKeyword)) continue;
+    const isDefault = hasModifier(st, ts.SyntaxKind.DefaultKeyword);
+    if (ts.isVariableStatement(st)) {
+      const names: string[] = [];
+      for (const d of st.declarationList.declarations) bindingNames(d.name, names);
+      names.forEach(addExport);
+    } else if (
+      ts.isFunctionDeclaration(st) ||
+      ts.isClassDeclaration(st) ||
+      ts.isInterfaceDeclaration(st) ||
+      ts.isTypeAliasDeclaration(st) ||
+      ts.isEnumDeclaration(st) ||
+      ts.isModuleDeclaration(st)
+    ) {
+      const name = st.name && (ts.isIdentifier(st.name) || ts.isStringLiteral(st.name)) ? st.name.text : null;
+      if (name) addExport(name);
+      else if (isDefault) addExport("default");
+    }
+  }
+
+  // Every module reference anywhere in the file (dynamic import()/require can be nested)
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      addSpec(literalText(node.moduleSpecifier));
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference)
+    ) {
+      addSpec(literalText(node.moduleReference.expression));
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+        addSpec(literalText(node.arguments[0])); // import("./x"), import(`./x`), React.lazy(() => import(...))
+      } else if (ts.isIdentifier(callee) && callee.text === "require" && node.arguments.length >= 1) {
+        addSpec(literalText(node.arguments[0]));
+      }
+    } else if (ts.isImportTypeNode(node)) {
+      const arg = node.argument;
+      if (ts.isLiteralTypeNode(arg)) addSpec(literalText(arg.literal));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+
+  return { specifiers, exports };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Module resolution: relative paths, tsconfig/jsconfig `paths` + `baseUrl` (with `extends`),
+// `moduleSuffixes`, TS ESM `.js` -> `.ts` mapping, index files, Deno explicit `.ts` extensions.
+// URL-like specifiers (npm:, jsr:, node:, https:, ...) and bare packages are external.
+// ---------------------------------------------------------------------------------------------
+
+export type SpecifierCategory = "relative" | "alias" | "baseUrl" | "bare" | "url";
+
+export interface ResolveOutcome {
+  category: SpecifierCategory;
+  /** Indexed source file the specifier resolves to. */
+  target: string | null;
+  /** Resolved to an existing non-source file (css, json, md?raw, svg ...). */
+  asset: boolean;
+}
+
+interface PathMapping {
+  pattern: string;
+  prefix: string;
+  suffix: string;
+  hasStar: boolean;
+  /** Repo-relative target patterns (may contain one `*`). */
+  targets: string[];
+}
+
+interface TsResolutionConfig {
+  configPath: string;
+  baseUrl: string | null;
+  mappings: PathMapping[];
+  moduleSuffixes: string[];
+}
+
+interface RawCompilerBits {
+  baseUrl?: { value: string; dir: string };
+  paths?: { value: Record<string, unknown>; dir: string };
+  moduleSuffixes?: string[];
+}
+
+const TS_EXTENSIONS = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+const JS_TO_TS: Record<string, string[]> = {
+  ".js": [".ts", ".tsx", ".d.ts"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts", ".d.mts"],
+  ".cjs": [".cts", ".d.cts"]
+};
+
+function readJsonc(absPath: string): Record<string, unknown> | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(absPath, "utf8");
+  } catch {
+    return null;
+  }
+  const parsed = ts.parseConfigFileTextToJson(absPath, text);
+  if (parsed.error || typeof parsed.config !== "object" || parsed.config === null) return null;
+  return parsed.config as Record<string, unknown>;
+}
+
+function resolveExtendsPath(spec: string, fromDir: string): string | null {
+  const isFile = (p: string) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (spec.startsWith(".") || path.isAbsolute(spec)) {
+    const abs = path.resolve(fromDir, spec);
+    for (const c of [abs, `${abs}.json`]) if (isFile(c)) return c;
+    return null;
+  }
+  // package specifier, e.g. "expo/tsconfig.base" or "@tsconfig/node20/tsconfig.json"
+  let dir = fromDir;
+  for (;;) {
+    const base = path.join(dir, "node_modules", spec);
+    for (const c of [base, `${base}.json`, path.join(base, "tsconfig.json")]) if (isFile(c)) return c;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function loadCompilerBits(absConfig: string, seen: Set<string>): RawCompilerBits {
+  if (seen.has(absConfig) || seen.size > 16) return {};
+  seen.add(absConfig);
+  const json = readJsonc(absConfig);
+  if (!json) return {};
+  const dir = path.dirname(absConfig);
+  const result: RawCompilerBits = {};
+  const ext = json.extends;
+  const extList = typeof ext === "string" ? [ext] : Array.isArray(ext) ? ext : [];
+  for (const e of extList) {
+    if (typeof e !== "string") continue;
+    const basePath = resolveExtendsPath(e, dir);
+    if (!basePath) continue; // e.g. a package base that is not installed: ignore, keep own options
+    Object.assign(result, loadCompilerBits(basePath, seen));
+  }
+  const co = json.compilerOptions;
+  if (co && typeof co === "object") {
+    const opts = co as Record<string, unknown>;
+    if (typeof opts.baseUrl === "string") result.baseUrl = { value: opts.baseUrl, dir };
+    if (opts.paths && typeof opts.paths === "object") {
+      result.paths = { value: opts.paths as Record<string, unknown>, dir };
+    }
+    if (Array.isArray(opts.moduleSuffixes)) {
+      result.moduleSuffixes = opts.moduleSuffixes.filter((x): x is string => typeof x === "string");
+    }
+  }
+  return result;
+}
+
+export class ModuleResolver {
+  private readonly configByDir = new Map<string, TsResolutionConfig | null>();
+
+  constructor(
+    private readonly cwd: string,
+    private readonly allFiles: Set<string>,
+    private readonly indexedFiles: Set<string>
+  ) {}
+
+  private toRepoRel(abs: string): string | null {
+    const rel = path.relative(this.cwd, abs);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    return normalizeRepoPath(rel);
+  }
+
+  private loadConfig(absConfig: string): TsResolutionConfig {
+    const bits = loadCompilerBits(absConfig, new Set());
+    const baseUrlAbs = bits.baseUrl ? path.resolve(bits.baseUrl.dir, bits.baseUrl.value) : null;
+    // TS: `paths` are relative to baseUrl when set, else to the config file that declared them.
+    const pathsBase = baseUrlAbs ?? bits.paths?.dir ?? path.dirname(absConfig);
+    const mappings: PathMapping[] = [];
+    for (const [pattern, rawTargets] of Object.entries(bits.paths?.value ?? {})) {
+      if (!Array.isArray(rawTargets)) continue;
+      const starIdx = pattern.indexOf("*");
+      const targets: string[] = [];
+      for (const t of rawTargets) {
+        if (typeof t !== "string") continue;
+        const rel = this.toRepoRel(path.resolve(pathsBase, t));
+        if (rel !== null) targets.push(rel);
+      }
+      mappings.push({
+        pattern,
+        hasStar: starIdx >= 0,
+        prefix: starIdx >= 0 ? pattern.slice(0, starIdx) : pattern,
+        suffix: starIdx >= 0 ? pattern.slice(starIdx + 1) : "",
+        targets
+      });
+    }
+    return {
+      configPath: absConfig,
+      baseUrl: baseUrlAbs ? this.toRepoRel(baseUrlAbs) : null,
+      mappings,
+      moduleSuffixes: bits.moduleSuffixes && bits.moduleSuffixes.length > 0 ? bits.moduleSuffixes : [""]
+    };
+  }
+
+  /** Nearest tsconfig.json / jsconfig.json walking up from the file's directory (repo-bounded). */
+  configFor(relFile: string): TsResolutionConfig | null {
+    let dir = path.posix.dirname(relFile);
+    const visited: string[] = [];
+    let found: TsResolutionConfig | null = null;
+    for (;;) {
+      const cached = this.configByDir.get(dir);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      visited.push(dir);
+      const absDir = dir === "." ? this.cwd : path.join(this.cwd, dir);
+      const candidate = ["tsconfig.json", "jsconfig.json"]
+        .map((n) => path.join(absDir, n))
+        .find((p) => fs.existsSync(p));
+      if (candidate) {
+        found = this.loadConfig(candidate);
+        break;
+      }
+      if (dir === "." || dir === "") break;
+      dir = path.posix.dirname(dir);
+    }
+    for (const d of visited) this.configByDir.set(d, found);
+    return found;
+  }
+
+  private tryBase(base: string, suffixes: string[]): { target: string | null; asset: boolean } | null {
+    const norm = path.posix.normalize(base);
+    if (norm.startsWith("../") || norm === "..") return null;
+    if (this.allFiles.has(norm)) {
+      return this.indexedFiles.has(norm) ? { target: norm, asset: false } : { target: null, asset: true };
+    }
+    const extMatch = /\.(?:js|jsx|mjs|cjs)$/.exec(norm);
+    if (extMatch) {
+      const stem = norm.slice(0, -extMatch[0].length);
+      for (const ext of JS_TO_TS[extMatch[0]] ?? []) {
+        if (this.indexedFiles.has(stem + ext)) return { target: stem + ext, asset: false };
+      }
+    }
+    const stripped = norm.replace(/\/$/, "");
+    for (const prefix of [stripped, `${stripped}/index`]) {
+      for (const suffix of suffixes) {
+        for (const ext of TS_EXTENSIONS) {
+          const c = `${prefix}${suffix}${ext}`;
+          if (this.indexedFiles.has(c)) return { target: c, asset: false };
+        }
+      }
+    }
+    return null;
+  }
+
+  resolve(fromRel: string, rawSpec: string): ResolveOutcome {
+    const spec = rawSpec.trim();
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) {
+      return { category: "url", target: null, asset: false }; // npm:, jsr:, node:, https:, file:, data:
+    }
+    // Vite query suffixes (?raw, ?url, ?worker) do not change the file
+    const clean = spec.replace(/\?.*$/, "");
+    const cfg = this.configFor(fromRel);
+    const suffixes = cfg?.moduleSuffixes ?? [""];
+
+    if (clean.startsWith("./") || clean.startsWith("../") || clean === "." || clean === "..") {
+      const hit = this.tryBase(path.posix.join(path.posix.dirname(fromRel), clean), suffixes);
+      return { category: "relative", target: hit?.target ?? null, asset: hit?.asset ?? false };
+    }
+    if (clean.startsWith("/")) {
+      // Vite/Deno root-relative path
+      const hit = this.tryBase(clean.slice(1), suffixes);
+      return { category: "relative", target: hit?.target ?? null, asset: hit?.asset ?? false };
+    }
+
+    if (cfg) {
+      // exact pattern first, then the matching `*` pattern with the longest prefix (TS rule)
+      let best: PathMapping | null = null;
+      for (const m of cfg.mappings) {
+        if (!m.hasStar) {
+          if (m.pattern === clean) {
+            best = m;
+            break;
+          }
+          continue;
+        }
+        if (
+          clean.length >= m.prefix.length + m.suffix.length &&
+          clean.startsWith(m.prefix) &&
+          clean.endsWith(m.suffix) &&
+          (!best || (best.hasStar && m.prefix.length > best.prefix.length))
+        ) {
+          best = m;
+        }
+      }
+      if (best) {
+        const star = best.hasStar
+          ? clean.slice(best.prefix.length, clean.length - best.suffix.length)
+          : "";
+        for (const t of best.targets) {
+          const hit = this.tryBase(best.hasStar ? t.replace("*", star) : t, suffixes);
+          if (hit) return { category: "alias", target: hit.target, asset: hit.asset };
+        }
+        return { category: "alias", target: null, asset: false };
+      }
+      if (cfg.baseUrl !== null) {
+        const hit = this.tryBase(path.posix.join(cfg.baseUrl, clean), suffixes);
+        if (hit) return { category: "baseUrl", target: hit.target, asset: hit.asset };
+      }
+    }
+    return { category: "bare", target: null, asset: false };
+  }
+}
+
+export interface ImportStats {
+  /** All specifiers seen in analysed files. */
+  total: number;
+  relative: number;
+  alias: number;
+  alias_resolved: number;
+  base_url_resolved: number;
+  resolved_to_source: number;
+  resolved_to_asset: number;
+  /** Relative or alias specifiers that point at no existing file. */
+  unresolved_local: number;
+  external: number;
+  unresolved_samples: string[];
+}
+
+function emptyImportStats(): ImportStats {
+  return {
+    total: 0,
+    relative: 0,
+    alias: 0,
+    alias_resolved: 0,
+    base_url_resolved: 0,
+    resolved_to_source: 0,
+    resolved_to_asset: 0,
+    unresolved_local: 0,
+    external: 0,
+    unresolved_samples: []
+  };
+}
+
+function resolveSpecifiers(
+  resolver: ModuleResolver,
+  relPath: string,
+  specs: string[],
+  stats: ImportStats | null
+): string[] {
+  const targets = new Set<string>();
+  for (const spec of specs) {
+    const r = resolver.resolve(relPath, spec);
+    if (r.target && r.target !== relPath) targets.add(r.target);
+    if (!stats) continue;
+    stats.total++;
+    if (r.category === "relative") stats.relative++;
+    if (r.category === "alias") stats.alias++;
+    if (r.category === "alias" && (r.target || r.asset)) stats.alias_resolved++;
+    if (r.category === "baseUrl") stats.base_url_resolved++;
+    if (r.target) stats.resolved_to_source++;
+    else if (r.asset) stats.resolved_to_asset++;
+    else if (r.category === "relative" || r.category === "alias") {
+      stats.unresolved_local++;
+      if (stats.unresolved_samples.length < 20) stats.unresolved_samples.push(`${relPath} -> ${spec}`);
+    } else stats.external++;
+  }
+  return Array.from(targets).sort();
 }
 
 function analyzeFileContent(
   relPath: string,
   content: string,
-  allFileSet: Set<string>,
+  facts: ModuleFacts | null,
+  importTargets: string[],
   config: AgentBrainConfig | null
 ): {
   exports: string[];
@@ -297,27 +737,15 @@ function analyzeFileContent(
 
   const ext = path.extname(relPath).toLowerCase();
 
-  // 1. Exports (TS/JS)
+  // 1. Exports and 2. imports (TS/JS) come from the TypeScript AST (extractModuleFacts) and the
+  // module resolver; here only the edges are materialised.
+  for (const name of facts?.exports ?? []) exportsSet.add(name);
+  for (const target of importTargets) {
+    if (target !== relPath) addEdge(`file:${target}`, "imports");
+  }
+
   if (ext !== ".sql") {
-    const exportRegex =
-      /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
     let m: RegExpExecArray | null;
-    while ((m = exportRegex.exec(content)) !== null) {
-      if (m[1]) exportsSet.add(m[1]);
-    }
-
-    // 2. Relative imports
-    const importRegex =
-      /(?:import\s+[\s\S]*?\s+from\s+|export\s+[\s\S]*?\s+from\s+|require\s*\()\s*["']([^"']+)["']/g;
-    while ((m = importRegex.exec(content)) !== null) {
-      const spec = m[1];
-      if (!spec) continue;
-      const target = resolveRelativeImport(relPath, spec, allFileSet);
-      if (target && target !== relPath) {
-        addEdge(`file:${target}`, "imports");
-      }
-    }
-
     // 3. Supabase / ORM table references: .from('table'), .rpc('fn')
     const supabaseFromRegex = /\.from\s*\(\s*["'`]([a-zA-Z0-9_.-]+)["'`]\s*\)/g;
     while ((m = supabaseFromRegex.exec(content)) !== null) {
@@ -404,52 +832,99 @@ function analyzeFileContent(
   };
 }
 
+/** One entry of `.agent-brain-local/index-cache.json`. */
+export interface IndexCacheEntry {
+  /** content_hash last sent to (and accepted by) the server. */
+  h: string;
+  /** Hash of the normalised file text. */
+  c: string;
+  /** Raw module specifiers of the file, so resolution can be redone without re-parsing. */
+  s: string[];
+}
+
+export type IndexCache = Record<string, IndexCacheEntry>;
+
+/** Accepts the current format and silently drops legacy `path -> hash` string entries. */
+export function normalizeIndexCache(raw: unknown): IndexCache {
+  const out: IndexCache = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      v &&
+      typeof v === "object" &&
+      typeof (v as IndexCacheEntry).h === "string" &&
+      typeof (v as IndexCacheEntry).c === "string" &&
+      Array.isArray((v as IndexCacheEntry).s)
+    ) {
+      out[k] = v as IndexCacheEntry;
+    }
+  }
+  return out;
+}
+
 export function scanProjectCodeGraph(options: {
   cwd: string;
   config: AgentBrainConfig | null;
   full?: boolean;
   onlyFiles?: string[];
-  previousCache?: Record<string, string>;
+  previousCache?: Record<string, IndexCacheEntry | string>;
 }): CodeGraphScanResult {
-  const { cwd, config, full = false, onlyFiles, previousCache = {} } = options;
+  const { cwd, config, full = false, onlyFiles } = options;
+  const previousCache = normalizeIndexCache(options.previousCache ?? {});
   const listed = listRepoFiles(cwd);
-  const allFiles = listed.files.filter(isIndexable);
-  const allFileSet = new Set(allFiles);
+  const allFileSet = new Set(listed.files);
+  const indexedFiles = listed.files.filter(isIndexable);
+  const indexedSet = new Set(indexedFiles);
+  const resolver = new ModuleResolver(cwd, allFileSet, indexedSet);
 
-  const targetFiles =
-    onlyFiles && onlyFiles.length > 0
-      ? onlyFiles.map(normalizeRepoPath).filter((f) => allFileSet.has(f))
-      : allFiles;
+  const onlyMode = Boolean(onlyFiles && onlyFiles.length > 0);
+  const requested = onlyMode ? Array.from(new Set(onlyFiles!.map(normalizeRepoPath))) : [];
+  const targetFiles = onlyMode ? requested.filter((f) => indexedSet.has(f)) : indexedFiles;
 
   const nodesMap = new Map<string, ScannedNode>();
   const edges: ScannedEdge[] = [];
-  const nextCache: Record<string, string> = { ...previousCache };
-  let changedFiles = 0;
-
+  const nextCache: IndexCache = { ...previousCache };
+  const importStats = emptyImportStats();
   const largeFiles: string[] = [];
   const truncatedFiles: string[] = [];
+  const processed = new Set<string>();
+  let changedFiles = 0;
 
-  for (const relPath of targetFiles) {
-    const absPath = path.join(cwd, relPath);
+  const processFile = (relPath: string): void => {
+    if (processed.has(relPath)) return;
+    processed.add(relPath);
     let read: ReturnType<typeof readSourceForIndex>;
     try {
-      read = readSourceForIndex(absPath);
+      read = readSourceForIndex(path.join(cwd, relPath));
     } catch {
-      continue;
+      return;
     }
     if (read.size > LARGE_FILE_BYTES) largeFiles.push(relPath);
     if (read.truncated) truncatedFiles.push(relPath);
     const content = read.head;
+    const isSql = path.posix.extname(relPath).toLowerCase() === ".sql";
+    const cached = previousCache[relPath];
 
-    const hash = finalNodeHash(read.contentHash);
-    nextCache[relPath] = hash;
-
-    if (!full && previousCache[relPath] === hash) {
-      continue;
+    let facts: ModuleFacts | null = null;
+    let specs: string[];
+    if (isSql) {
+      specs = [];
+    } else if (!full && cached && cached.c === read.contentHash) {
+      specs = cached.s; // unchanged text: re-resolve without re-parsing
+    } else {
+      facts = extractModuleFacts(relPath, content);
+      specs = facts.specifiers;
     }
 
+    const importTargets = resolveSpecifiers(resolver, relPath, specs, importStats);
+    const hash = finalNodeHash(read.contentHash, importTargets);
+    nextCache[relPath] = { h: hash, c: read.contentHash, s: specs };
+
+    if (!full && cached && cached.h === hash) return;
+
+    if (!isSql && !facts) facts = extractModuleFacts(relPath, content);
     changedFiles++;
-    const analyzed = analyzeFileContent(relPath, content, allFileSet, config);
+    const analyzed = analyzeFileContent(relPath, content, facts, importTargets, config);
     if (read.truncated) {
       analyzed.summary = `${analyzed.summary} | büyük dosya: yalnız ilk ${Math.round(
         ANALYZE_HEAD_BYTES / (1024 * 1024)
@@ -464,19 +939,35 @@ export function scanProjectCodeGraph(options: {
       summary: analyzed.summary,
       exports: analyzed.exports
     });
-
     for (const extra of analyzed.extraNodes) {
-      if (!nodesMap.has(extra.node_id)) {
-        nodesMap.set(extra.node_id, extra);
-      }
+      if (!nodesMap.has(extra.node_id)) nodesMap.set(extra.node_id, extra);
     }
     edges.push(...analyzed.edges);
-  }
+  };
+
+  for (const relPath of targetFiles) processFile(relPath);
 
   const deletedPaths: string[] = [];
-  if (!onlyFiles) {
+  if (onlyMode) {
+    // Explicitly listed files that no longer exist are deletions.
+    for (const rel of requested) {
+      if (!allFileSet.has(rel) && isIndexable(rel)) {
+        deletedPaths.push(rel);
+        delete nextCache[rel];
+      }
+    }
+    // Dependents: a cached file whose imports now resolve differently (a target appeared,
+    // disappeared or moved) is re-analysed and re-sent, even though its own text is unchanged.
+    for (const rel of indexedFiles) {
+      if (processed.has(rel)) continue;
+      const cached = previousCache[rel];
+      if (!cached) continue;
+      const targets = resolveSpecifiers(resolver, rel, cached.s, null);
+      if (finalNodeHash(cached.c, targets) !== cached.h) processFile(rel);
+    }
+  } else {
     for (const prevPath of Object.keys(previousCache)) {
-      if (!allFileSet.has(prevPath)) {
+      if (!indexedSet.has(prevPath)) {
         deletedPaths.push(prevPath);
         delete nextCache[prevPath];
       }
@@ -488,10 +979,11 @@ export function scanProjectCodeGraph(options: {
     edges,
     deleted_paths: deletedPaths,
     scanned_files: targetFiles.length,
+    changed_files: changedFiles,
     file_source: listed.source,
     large_files: largeFiles,
     truncated_files: truncatedFiles,
-    changed_files: changedFiles,
+    import_stats: importStats,
     next_cache: nextCache
   };
 }

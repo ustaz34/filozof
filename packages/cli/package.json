@@ -15,10 +15,10 @@
   },
   "dependencies": {
     "@agent-brain/shared": "workspace:*",
-    "zod": "^4.0.0"
+    "zod": "^4.0.0",
+    "typescript": "^5.7.3"
   },
   "devDependencies": {
-    "@types/node": "^22.13.4",
-    "typescript": "^5.7.3"
+    "@types/node": "^22.13.4"
   }
 }

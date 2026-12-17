@@ -13,6 +13,9 @@ importers:
       '@agent-brain/shared':
         specifier: workspace:*
         version: link:../shared
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
       zod:
         specifier: ^4.0.0
         version: 4.6.7
@@ -20,9 +23,6 @@ importers:
       '@types/node':
         specifier: ^22.13.4
         version: 22.20.8
-      typescript:
-        specifier: ^5.7.3
-        version: 5.9.3
 
   packages/dashboard: {}
 
