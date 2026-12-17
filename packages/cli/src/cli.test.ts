@@ -348,7 +348,8 @@ export async function getUser(supabase: any): Promise<User> {
             nudgeOnLocalMemoryWrite: true,
             autoInjectSessionRule: true
           },
-          flows: [{ id: "auth-flow", paths: ["src/auth.ts"] }]
+          flows: [{ id: "auth-flow", paths: ["src/auth.ts"] }],
+          requiredEnv: []
         },
         full: true
       });

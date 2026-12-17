@@ -41,7 +41,7 @@ const BASE_INPUT = {
   projectId: "p",
   defaultBranch: "main",
   workerUrl: "https://brain.test",
-  detectedLanes: [{ id: "core", paths: ["**"], testCommand: "true", mode: "parallel" as const }]
+  detectedLanes: [{ id: "core", paths: ["**"], testCommand: "true", mode: "parallel" as const, invalidatesAllLanes: false }]
 };
 
 describe("flow detection (init)", () => {
