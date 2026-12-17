@@ -307,9 +307,72 @@ export class BrainHandoff extends BrainMemory {
     return { ok: true, heartbeat: now, tail_length: tailLength };
   }
 
+  /**
+   * Reads one piece of a task's stored handoff patch (#18), so a large patch never has to travel
+   * in one MCP result. Offsets are UTF-8 byte offsets into the whole patch; a chunk ends after its
+   * last newline when it has one (whole lines), otherwise on a UTF-8 character boundary, so
+   * concatenating chunks in `next_offset` order reproduces the patch exactly (check `sha256`).
+   */
+  async getHandoffPatchChunk(input: {
+    projectId: string;
+    task_id: string;
+    offset?: number;
+    limit?: number;
+  }): Promise<HandoffPatchChunk | { ok: false; code: "not_found" | "no_patch"; error: string }> {
+    this.ensureProjectId(input.projectId);
+    const task = this.ctx.storage.sql
+      .exec<{ patch_ref: string | null }>("SELECT patch_ref FROM tasks WHERE task_id = ?", input.task_id)
+      .toArray()[0];
+    if (!task) {
+      return { ok: false, code: "not_found", error: `Görev bulunamadı: '${input.task_id}'` };
+    }
+    const patch = await this.loadPatchArtifact(task.patch_ref);
+    if (patch === null) {
+      return { ok: false, code: "no_patch", error: `Görev '${input.task_id}' için kayıtlı yama yok.` };
+    }
+    const bytes = utf8Encoder.encode(patch);
+    const total = bytes.byteLength;
+    const limit = Math.min(
+      Math.max(Math.floor(input.limit ?? PATCH_CHUNK_DEFAULT_BYTES), PATCH_CHUNK_MIN_BYTES),
+      PATCH_CHUNK_MAX_BYTES
+    );
+    let offset = Math.max(0, Math.floor(input.offset ?? 0));
+    if (offset > total) offset = total;
+    // A caller-supplied offset inside a multi-byte character is moved back to its start.
+    while (offset > 0 && offset < total && (bytes[offset]! & 0xc0) === 0x80) offset--;
+
+    let end = Math.min(total, offset + limit);
+    if (end < total) {
+      const lastNl = bytes.lastIndexOf(0x0a, end - 1);
+      if (lastNl >= offset) {
+        end = lastNl + 1;
+      } else {
+        while (end > offset && (bytes[end]! & 0xc0) === 0x80) end--;
+        if (end === offset) end = Math.min(total, offset + limit); // cannot happen for limit >= 4
+      }
+    }
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return {
+      ok: true,
+      task_id: input.task_id,
+      offset,
+      next_offset: end < total ? end : null,
+      total_bytes: total,
+      chunk: new TextDecoder().decode(bytes.subarray(offset, end)),
+      done: end >= total,
+      sha256: Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")
+    };
+  }
+
   /** Throwing variant for RPC/MCP callers; REST uses resumeTaskChecked (409 on ownership conflict). */
-  async resumeTask(input: ResumeTaskInput): Promise<ResumeTaskBundle> {
-    const res = await this.resumeTaskChecked(input);
+  async resumeTask(input: ResumeTaskInput): Promise<ResumeTaskBundle & { patch_info?: ResumePatchInfo }> {
+    // MCP results above 50,000 characters are moved to a file by Claude Code
+    // (https://code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings), so the MCP path
+    // inlines only small patches unless the caller asks for more.
+    const res = await this.resumeTaskChecked({
+      ...input,
+      inline_patch_max_bytes: input.inline_patch_max_bytes ?? RESUME_INLINE_PATCH_MAX_BYTES
+    });
     if (!res.ok) {
       throw new Error(res.error);
     }
@@ -328,7 +391,7 @@ export class BrainHandoff extends BrainMemory {
   async resumeTaskChecked(
     input: ResumeTaskInput
   ): Promise<
-    | { ok: true; bundle: ResumeTaskBundle }
+    | { ok: true; bundle: ResumeTaskBundle & { patch_info?: ResumePatchInfo } }
     | { ok: false; code: "owner_changed" | "owner_active"; error: string; current_owner_session_id: string | null }
   > {
     const projectId = this.ensureProjectId(input.projectId);
@@ -468,7 +531,20 @@ export class BrainHandoff extends BrainMemory {
       )
       .toArray();
 
-    const inlinePatch = await this.loadPatchArtifact(updatedTask.patch_ref);
+    const fullPatch = await this.loadPatchArtifact(updatedTask.patch_ref);
+    let inlinePatch: string | null = fullPatch;
+    let patchInfo: ResumePatchInfo | undefined;
+    if (fullPatch !== null) {
+      const totalBytes = utf8Encoder.encode(fullPatch).byteLength;
+      const inline =
+        input.inline_patch_max_bytes === undefined || totalBytes <= input.inline_patch_max_bytes;
+      if (!inline) inlinePatch = null;
+      patchInfo = {
+        total_bytes: totalBytes,
+        inline,
+        chunk_route: `/api/${projectId}/handoff/${encodeURIComponent(input.task_id)}/patch?offset=0&limit=${PATCH_CHUNK_DEFAULT_BYTES}`
+      };
+    }
 
     if (forcedTakeover) {
       await this.postEvent({
@@ -503,7 +579,7 @@ export class BrainHandoff extends BrainMemory {
       critical_events: criticalEvents,
       inline_patch: inlinePatch
     };
-    return { ok: true, bundle };
+    return { ok: true, bundle: patchInfo ? { ...bundle, patch_info: patchInfo } : bundle };
   }
 
   // ---------------------------------------------------------------------------
@@ -612,4 +688,41 @@ export interface ResumeTaskInput {
   /** Explicit, logged takeover from a live owner. */
   takeover?: boolean;
   takeover_reason?: string;
+  /**
+   * Inline the stored patch only when it is at most this many UTF-8 bytes; otherwise
+   * `inline_patch` is null and `patch_info` says how to page it (#18). Undefined = always inline
+   * (REST/CLI default; the stored patch itself is capped at MAX_R2_PATCH_BYTES).
+   */
+  inline_patch_max_bytes?: number;
+}
+
+/** Default inline cap on the MCP resume path; JSON-escaped it stays far below 50,000 chars. */
+export const RESUME_INLINE_PATCH_MAX_BYTES = 16 * 1024;
+export const PATCH_CHUNK_DEFAULT_BYTES = 16 * 1024;
+export const PATCH_CHUNK_MIN_BYTES = 1024;
+/**
+ * Upper bound per chunk. Far below the 32 MiB DO RPC message limit
+ * (https://developers.cloudflare.com/workers/runtime-apis/rpc/) and the 16 MiB response cap
+ * Claude Code applies to HTTP MCP servers (https://code.claude.com/docs/en/mcp).
+ */
+export const PATCH_CHUNK_MAX_BYTES = 1024 * 1024;
+
+export interface ResumePatchInfo {
+  total_bytes: number;
+  /** true when `inline_patch` carries the whole patch. */
+  inline: boolean;
+  /** REST route for the first chunk; continue with `next_offset`. */
+  chunk_route: string;
+}
+
+export interface HandoffPatchChunk {
+  ok: true;
+  task_id: string;
+  offset: number;
+  next_offset: number | null;
+  total_bytes: number;
+  chunk: string;
+  done: boolean;
+  /** Hex SHA-256 of the whole patch (UTF-8), to verify the reassembled text. */
+  sha256: string;
 }

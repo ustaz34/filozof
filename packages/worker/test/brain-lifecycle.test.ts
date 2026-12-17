@@ -1,0 +1,113 @@
+import { env, exports } from "cloudflare:workers";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import type { ProjectBrainDO } from "../src/brain-do.js";
+
+const API = (projectId: string, path: string) => `http://example.com/api/${projectId}/${path}`;
+const HEADERS = { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" };
+
+async function post(projectId: string, path: string, body: unknown): Promise<{ status: number; json: any }> {
+  const res = await exports.default.fetch(API(projectId, path), {
+    method: "POST",
+    headers: HEADERS,
+    body: JSON.stringify(body)
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+async function get(projectId: string, path: string): Promise<{ status: number; json: any }> {
+  const res = await exports.default.fetch(API(projectId, path), { headers: HEADERS });
+  return { status: res.status, json: await res.json() };
+}
+
+async function sql<T>(stub: DurableObjectStub<ProjectBrainDO>, query: string, ...params: unknown[]): Promise<T[]> {
+  return runInDurableObject(stub, async (_i: ProjectBrainDO, state) => {
+    return state.storage.sql.exec(query, ...params).toArray() as T[];
+  });
+}
+
+function snapshot(taskId: string) {
+  return {
+    task_id: taskId,
+    original_goal: "goal",
+    current_cursor: { phase: "implementation", next_immediate_action: "continue" },
+    dead_ends_do_not_repeat: [],
+    files_touched_and_learned: [],
+    workspace_ref: { base_main_sha: "sha_0" },
+    updated_at: Date.now()
+  };
+}
+
+/** ~100 KB patch with multi-byte characters so chunk edges are exercised. */
+function bigPatch(): string {
+  const lines: string[] = ["diff --git a/src/x.ts b/src/x.ts", "--- a/src/x.ts", "+++ b/src/x.ts"];
+  for (let i = 0; i < 2500; i++) lines.push(`+const satır_${i} = "çğışöü — ${"ğ".repeat(i % 7)}";`);
+  return lines.join("\n") + "\n";
+}
+
+describe("handoff patch is paged, not returned whole (#18)", () => {
+  it("MCP resume inlines only small patches; REST route pages the patch losslessly", async () => {
+    const projectId = "patch-chunk-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    const patch = bigPatch();
+    await stub.saveHandoff({
+      projectId,
+      task_id: "task-big",
+      session_id: "sess-a",
+      status: "paused",
+      snapshot: snapshot("task-big"),
+      patch_text: patch
+    });
+
+    const bundle = await stub.resumeTask({ projectId, task_id: "task-big", new_session_id: "sess-b" });
+    expect(bundle.inline_patch).toBeNull();
+    expect(bundle.patch_info?.inline).toBe(false);
+    expect(bundle.patch_info?.total_bytes).toBe(new TextEncoder().encode(patch).byteLength);
+    expect(bundle.patch_info?.chunk_route).toBe(`/api/${projectId}/handoff/task-big/patch?offset=0&limit=16384`);
+    expect(JSON.stringify(bundle).length).toBeLessThan(50_000);
+
+    let offset: number | null = 0;
+    let assembled = "";
+    let sha = "";
+    let calls = 0;
+    while (offset !== null) {
+      const res = await get(projectId, `handoff/task-big/patch?offset=${offset}&limit=10000`);
+      expect(res.status).toBe(200);
+      expect(new TextEncoder().encode(res.json.chunk).byteLength).toBeLessThanOrEqual(10000);
+      // Every non-final chunk ends on a whole line
+      if (!res.json.done) expect(res.json.chunk.endsWith("\n")).toBe(true);
+      assembled += res.json.chunk;
+      sha = res.json.sha256;
+      offset = res.json.next_offset;
+      calls++;
+    }
+    expect(calls).toBeGreaterThan(5);
+    expect(assembled).toBe(patch);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(patch)));
+    expect(sha).toBe(Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join(""));
+
+    // REST resume (CLI --apply-patch) still gets the whole patch by default
+    await stub.saveHandoff({ projectId, task_id: "task-big", session_id: "sess-b", status: "paused", snapshot: snapshot("task-big") });
+    const rest = await post(projectId, "resume", { task_id: "task-big", new_session_id: "sess-c" });
+    expect(rest.status).toBe(200);
+    expect(rest.json.inline_patch).toBe(patch);
+    expect(rest.json.patch_info.inline).toBe(true);
+
+    const missing = await get(projectId, "handoff/nope/patch");
+    expect(missing.status).toBe(404);
+  });
+
+  it("a chunk with no newline is cut on a UTF-8 character boundary", async () => {
+    const projectId = "patch-chunk-utf8";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    const patch = "ğ".repeat(3000); // 6000 bytes, no newline
+    await stub.saveHandoff({ projectId, task_id: "t", session_id: "s", snapshot: snapshot("t"), patch_text: patch });
+    const a = await stub.getHandoffPatchChunk({ projectId, task_id: "t", offset: 0, limit: 1025 });
+    if (!a.ok) throw new Error("expected chunk");
+    expect(a.next_offset).toBe(1024);
+    const b = await stub.getHandoffPatchChunk({ projectId, task_id: "t", offset: 1025, limit: 999999 });
+    if (!b.ok) throw new Error("expected chunk");
+    expect(b.offset).toBe(1024); // moved back to a character start
+    expect(a.chunk + b.chunk).toBe(patch);
+  });
+});

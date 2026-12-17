@@ -290,6 +290,26 @@ async function handleRestApi(
       return jsonResponse(await stub.saveHandoff({ projectId, ...body }));
     }
 
+    // #18: page a stored handoff patch instead of returning it whole.
+    const patchRoute = /^handoff\/([^/]+)\/patch$/.exec(subPath);
+    if (request.method === "GET" && patchRoute) {
+      const q = z
+        .object({
+          offset: z.coerce.number().int().min(0).optional(),
+          limit: z.coerce.number().int().min(1).optional()
+        })
+        .parse({
+          offset: url.searchParams.get("offset") ?? undefined,
+          limit: url.searchParams.get("limit") ?? undefined
+        });
+      const res = await stub.getHandoffPatchChunk({
+        projectId,
+        task_id: decodeURIComponent(patchRoute[1]!),
+        ...q
+      });
+      return jsonResponse(res, res.ok ? 200 : 404);
+    }
+
     if (request.method === "POST" && subPath === "resume") {
       const body = z
         .object({
@@ -299,7 +319,8 @@ async function handleRestApi(
           machine_label: z.string().optional(),
           expected_owner_session_id: z.string().nullable().optional(),
           takeover: z.boolean().optional(),
-          takeover_reason: z.string().max(500).optional()
+          takeover_reason: z.string().max(500).optional(),
+          inline_patch_max_bytes: z.number().int().min(0).optional()
         })
         .parse(await request.json());
       const res = await stub.resumeTaskChecked({ projectId, ...body });
