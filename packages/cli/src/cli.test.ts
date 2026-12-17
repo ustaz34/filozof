@@ -254,7 +254,7 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
         JSON.parse(fs.readFileSync(path.join(repoDir, ".claude", "settings.json"), "utf8")) as {
           enabledPlugins: Record<string, boolean>;
           permissions: { deny: string[] };
-          hooks: Record<string, Array<{ hooks: Array<{ type: string; url?: string; command?: string }> }>>;
+          hooks: Record<string, Array<{ hooks: Array<{ type: string; url?: string; command?: string; args?: string[]; timeout?: number }> }>>;
         };
       const mcpAfter = JSON.parse(fs.readFileSync(path.join(repoDir, ".mcp.json"), "utf8")) as {
         mcpServers: Record<string, { url: string }>;
@@ -267,15 +267,20 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       assert.equal(settingsAfter.hooks.UserPromptSubmit?.[0]?.hooks[0]?.command, "node wiki-oneri.mjs");
       const sessionStartHooks = settingsAfter.hooks.SessionStart!.flatMap((g) => g.hooks);
       assert.ok(sessionStartHooks.some((h) => h.command === "node mevcut-kanca.mjs"));
-      assert.equal(sessionStartHooks.filter((h) => h.url?.endsWith("/hooks/demo-cli-app/session-start")).length, 1);
+      // SessionStart accepts only command/mcp_tool hooks (https://code.claude.com/docs/en/hooks#sessionstart)
+      const isOurs = (h: { args?: string[] }) => (h.args ?? []).some((a) => a.endsWith(".claude/hooks/agent-brain-hook.mjs"));
+      assert.equal(sessionStartHooks.filter((h) => h.type === "command" && isOurs(h) && h.args?.[1] === "session-start").length, 1);
+      assert.ok(fs.existsSync(path.join(repoDir, ".claude", "hooks", "agent-brain-hook.mjs")));
 
       // init ikinci kez: AgentBrain kancaları çoğalmaz, kullanıcı kancaları kalır
       const initAgain = await runCliAsync(["init", "--yes", "--skip-migrate"], { cwd: repoDir, env });
       assert.equal(initAgain.status, 0, initAgain.stderr || initAgain.stdout);
       const settingsAgain = readSettings();
-      for (const event of ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]) {
-        const ours = settingsAgain.hooks[event]!.flatMap((g) => g.hooks).filter((h) => h.type === "http");
-        assert.equal(ours.length, 1, `${event} kancası çoğaldı`);
+      for (const [event, count] of [["SessionStart", 1], ["PreToolUse", 2], ["PostToolUse", 1], ["Stop", 1], ["SessionEnd", 1]] as const) {
+        const hooksOfEvent = settingsAgain.hooks[event]!.flatMap((g) => g.hooks);
+        assert.equal(hooksOfEvent.filter((h) => isOurs(h)).length, count, `${event} kancası çoğaldı`);
+        assert.equal(hooksOfEvent.filter((h) => h.type === "http").length, 0, `${event}: eski HTTP kancası kaldı`);
+        assert.ok(hooksOfEvent.filter((h) => isOurs(h)).every((h) => typeof h.timeout === "number"));
       }
       assert.ok(settingsAgain.hooks.SessionStart!.flatMap((g) => g.hooks).some((h) => h.command === "node mevcut-kanca.mjs"));
 
