@@ -547,6 +547,16 @@ async function handleRestApi(
       return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));
     }
 
+    if (request.method === "PUT" && subPath === "graph/head") {
+      const body = z
+        .object({
+          sha: z.string().regex(/^[0-9a-f]{7,64}$/i, "sha bir git commit kimliği olmalı"),
+          branch: z.string().max(255).optional()
+        })
+        .parse(await readJson(request));
+      return jsonResponse(await stub.setCodeMapHead({ projectId, sha: body.sha.toLowerCase(), branch: body.branch }));
+    }
+
     if (request.method === "GET" && subPath === "graph/impact") {
       const file = url.searchParams.get("file") ?? "";
       const depth = Number(url.searchParams.get("depth") ?? "2");

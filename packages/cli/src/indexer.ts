@@ -158,7 +158,7 @@ export function listRepoFiles(cwd: string): RepoFileList {
   return { files, source: "git" };
 }
 
-function isIndexable(rel: string): boolean {
+export function isIndexable(rel: string): boolean {
   return INDEXABLE_EXTS.has(path.posix.extname(rel).toLowerCase());
 }
 

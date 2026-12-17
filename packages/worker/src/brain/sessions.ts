@@ -131,6 +131,7 @@ export class BrainSessions extends BrainBase {
       recent_events: recentEvents,
       landing_queue: landingQueue,
       open_tasks: this.listOpenTasks(activeSessions),
+      code_map_sha: this.getMeta("code_map_sha"),
       generated_at: now
     };
   }

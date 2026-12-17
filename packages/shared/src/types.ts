@@ -193,6 +193,11 @@ export interface RadarSummary {
    * An agent continues one with resume_task. Newest first, at most 20.
    */
   open_tasks: OpenTaskSummary[];
+  /**
+   * Commit of the default branch the code map was last fully brought up to (set by
+   * `agent-brain index` when the checkout is exactly that branch tip). null: never recorded.
+   */
+  code_map_sha: string | null;
   generated_at: number;
 }
 

@@ -44,6 +44,15 @@ export type ImpactRadiusResultBounded = ImpactRadiusResult & {
 };
 
 export class BrainCodeGraph extends BrainWake {
+  /** Records the default-branch commit the code map now matches (see RadarSummary.code_map_sha). */
+  async setCodeMapHead(input: { projectId: string; sha: string; branch?: string }): Promise<{ ok: true; code_map_sha: string }> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    this.setMeta("code_map_sha", input.sha, now);
+    if (input.branch) this.setMeta("code_map_branch", input.branch, now);
+    return { ok: true, code_map_sha: input.sha };
+  }
+
   async syncCodeGraph(input: {
     projectId: string;
     nodes: Array<{

@@ -38,7 +38,7 @@ export const AGENT_BRAIN_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
 // AgentBrain Claude Code hook. Written by 'agent-brain init'; re-run init to update it.
 // Usage (from .claude/settings.json): node .claude/hooks/agent-brain-hook.mjs <event>
 // Always exits 0: when the brain is unreachable the step goes ahead with a visible warning.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -80,8 +80,19 @@ function print(obj) {
   process.stdout.write(JSON.stringify(obj));
 }
 
-// Session-start environment note (missing env vars / MCP commands); added to every output.
+// Session-start notes (missing env vars / MCP commands, code map refresh); added to every output.
 let envNote = null;
+function addNote(note) {
+  if (!note) return;
+  if (!envNote) {
+    envNote = note;
+    return;
+  }
+  envNote = {
+    context: envNote.context + "\n\n" + note.context,
+    short: [envNote.short, note.short].filter(Boolean).join("\n")
+  };
+}
 
 function warn(reason) {
   const text =
@@ -90,7 +101,7 @@ function warn(reason) {
   const name = EVENT_NAMES[EVENT];
   if (name) {
     print({
-      systemMessage: envNote ? text + "\n" + envNote.short : text,
+      systemMessage: envNote && envNote.short ? text + "\n" + envNote.short : text,
       hookSpecificOutput: { hookEventName: name, additionalContext: envNote ? text + "\n\n" + envNote.context : text }
     });
   } else {
@@ -129,7 +140,8 @@ function loadConfig(startDirs) {
               projectId: String(cfg.projectId),
               workerUrl: String(process.env.AGENT_BRAIN_URL || cfg.workerUrl),
               dir,
-              requiredEnv: Array.isArray(cfg.requiredEnv) ? cfg.requiredEnv : []
+              requiredEnv: Array.isArray(cfg.requiredEnv) ? cfg.requiredEnv : [],
+              defaultBranch: typeof cfg.defaultBranch === "string" && cfg.defaultBranch ? cfg.defaultBranch : "main"
             };
           }
         } catch {
@@ -288,6 +300,76 @@ function environmentNote(rootDir, requiredEnv) {
   return { context, short: "[AgentBrain] Eksik ortam ayarı: " + parts.join(" | ") };
 }
 
+// --- Code map freshness without CI (session start) ---------------------------------------
+// The brain reports code_map_sha: the default-branch commit the code map matches. When this
+// checkout is exactly the default-branch tip and the map is behind, 'agent-brain index
+// --since-brain' runs detached in the background (only the files git says changed). Without
+// the CLI the agent is told so it can tell the user. AGENT_BRAIN_AUTO_INDEX=0 turns this off.
+const AUTO_INDEX_LOCK_MS = 15 * 60 * 1000;
+
+function findCli(rootDir) {
+  if (process.env.AGENT_BRAIN_CLI) return process.env.AGENT_BRAIN_CLI;
+  const bin = path.join(rootDir, "node_modules", ".bin", process.platform === "win32" ? "agent-brain.cmd" : "agent-brain");
+  if (fs.existsSync(bin)) return bin;
+  return commandOnPath("agent-brain") ? "agent-brain" : "";
+}
+
+function codeMapNote(cfg, radar, cwd) {
+  if (!radar || typeof radar !== "object" || !("code_map_sha" in radar)) return null; // older worker
+  if (process.env.AGENT_BRAIN_AUTO_INDEX === "0") return null;
+  const root = git(["rev-parse", "--show-toplevel"], cwd);
+  const head = git(["rev-parse", "HEAD"], cwd);
+  if (!root || !head) return null;
+  const branch = cfg.defaultBranch || "main";
+  const tip =
+    git(["rev-parse", "--verify", "--quiet", "origin/" + branch + "^{commit}"], cwd) ||
+    git(["rev-parse", "--verify", "--quiet", branch + "^{commit}"], cwd);
+  if (!tip || tip !== head) return null; // only on the exact default-branch tip
+  const since = typeof radar.code_map_sha === "string" ? radar.code_map_sha : "";
+  if (since === head) return null;
+  const range = (since ? since.slice(0, 8) : "hiç dizinlenmemiş") + " → " + head.slice(0, 8);
+  const cli = findCli(root);
+  if (!cli) {
+    return {
+      context:
+        "[AgentBrain KOD HARİTASI] Kod haritası " + branch + " dalının gerisinde (" + range + ") ve bu oturumda agent-brain CLI yok. " +
+        "Etki ve kod arama sonuçları eksik olabilir. Kullanıcıya kısaca söyle: CLI'nin kurulu olduğu bir makinede 'agent-brain index --since-brain' çalıştırılmalı " +
+        "ya da bulut ortamının kurulum betiğine CLI eklenip AGENT_BRAIN_CLI ayarlanmalı.",
+      short: ""
+    };
+  }
+  const localDir = path.join(root, ".agent-brain-local");
+  const lock = path.join(localDir, "auto-index.lock");
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs < AUTO_INDEX_LOCK_MS) {
+      return { context: "[AgentBrain KOD HARİTASI] Kod haritası (" + range + ") arka planda güncelleniyor.", short: "" };
+    }
+  } catch {}
+  try {
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.writeFileSync(lock, String(process.pid));
+    const log = fs.openSync(path.join(localDir, "auto-index.log"), "a");
+    const isJs = /\.[cm]?js$/.test(cli);
+    const child = spawn(isJs ? process.execPath : cli, isJs ? [cli, "index", "--since-brain"] : ["index", "--since-brain"], {
+      cwd: root,
+      detached: true,
+      stdio: ["ignore", log, log],
+      windowsHide: true,
+      shell: !isJs && process.platform === "win32"
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    return null;
+  }
+  return {
+    context:
+      "[AgentBrain KOD HARİTASI] Kod haritası " + branch + " dalının gerisindeydi (" + range + "); arka planda 'agent-brain index --since-brain' başlatıldı " +
+      "(kayıt: .agent-brain-local/auto-index.log). Birkaç dakika etki ve kod arama sonuçları eksik olabilir.",
+    short: ""
+  };
+}
+
 async function main() {
   const raw = await readStdin();
   let input = {};
@@ -315,10 +397,8 @@ async function main() {
   const cfg = loadConfig([projectDir, cwd]);
   if (EVENT === "session-start") {
     try {
-      envNote = environmentNote(cfg ? cfg.dir : projectDir || git(["rev-parse", "--show-toplevel"], cwd), cfg ? cfg.requiredEnv : []);
-    } catch {
-      envNote = null;
-    }
+      addNote(environmentNote(cfg ? cfg.dir : projectDir || git(["rev-parse", "--show-toplevel"], cwd), cfg ? cfg.requiredEnv : []));
+    } catch {}
   }
   if (!cfg) return warn(".agent-brain.json bulunamadı");
   const apiKey = process.env.BRAIN_API_KEY || "";
@@ -389,6 +469,11 @@ async function main() {
   } catch {
     return warn("geçersiz yanıt");
   }
+  if (EVENT === "session-start") {
+    try {
+      addNote(codeMapNote(cfg, json && json.radar, cwd));
+    } catch {}
+  }
   const name = EVENT_NAMES[EVENT];
   const hso = json && json.hookSpecificOutput;
   // Only fields from the Claude Code hook output schema are printed.
@@ -396,7 +481,7 @@ async function main() {
   if (envNote && name) {
     const base = ok && typeof hso.additionalContext === "string" ? hso.additionalContext : "";
     print({
-      systemMessage: envNote.short,
+      ...(envNote.short ? { systemMessage: envNote.short } : {}),
       hookSpecificOutput: {
         ...(ok ? hso : {}),
         hookEventName: name,

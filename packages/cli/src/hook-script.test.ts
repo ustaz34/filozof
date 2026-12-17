@@ -241,6 +241,91 @@ describe("hook script: missing environment check (session start)", () => {
   });
 });
 
+describe("hook script: code map refresh at session start", () => {
+  function commitOnMain(repo: string): string {
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], { cwd: repo });
+    execFileSync("git", ["branch", "-f", "main"], { cwd: repo });
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  }
+  function fakeCli(dir: string): { cli: string; marker: string } {
+    const marker = path.join(dir, "cli-ran.json");
+    const cli = path.join(dir, "fake-cli.mjs");
+    fs.writeFileSync(
+      cli,
+      "import fs from 'node:fs';\n" +
+        "fs.writeFileSync(" + JSON.stringify(marker) + ", JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), key: Boolean(process.env.BRAIN_API_KEY) }));\n"
+    );
+    return { cli, marker };
+  }
+  async function waitFor(file: string): Promise<boolean> {
+    for (let i = 0; i < 50; i++) {
+      if (fs.existsSync(file)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  }
+
+  it("starts 'index --since-brain' in the background when the map is behind the default-branch tip", async () => {
+    let sha = "";
+    await withServer(
+      () => ({ radar: { code_map_sha: "0000000000000000000000000000000000000000" }, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ok" } }),
+      async (url) => {
+        const repo = setupRepo(url);
+        sha = commitOnMain(repo);
+        const tools = fs.mkdtempSync(path.join(os.tmpdir(), "ab-cli-"));
+        const { cli, marker } = fakeCli(tools);
+        const r = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { AGENT_BRAIN_CLI: cli });
+        const out = JSON.parse(r.stdout) as { systemMessage?: string; hookSpecificOutput: Record<string, string> };
+        assert.match(out.hookSpecificOutput.additionalContext!, /^ok\n\n\[AgentBrain KOD HARİTASI\].*00000000 → /);
+        assert.match(out.hookSpecificOutput.additionalContext!, new RegExp(sha.slice(0, 8)));
+        assert.equal(out.systemMessage, undefined);
+        assert.ok(await waitFor(marker), "fake CLI should have run");
+        const ran = JSON.parse(fs.readFileSync(marker, "utf8")) as { args: string[]; cwd: string; key: boolean };
+        assert.deepEqual(ran.args, ["index", "--since-brain"]);
+        assert.equal(fs.realpathSync(ran.cwd), fs.realpathSync(repo));
+        assert.equal(ran.key, true);
+        // a second session within the lock window does not start another run
+        fs.rmSync(marker);
+        const again = await runHook(repo, "session-start", { session_id: "s2", cwd: repo }, { AGENT_BRAIN_CLI: cli });
+        assert.match(JSON.parse(again.stdout).hookSpecificOutput.additionalContext, /arka planda güncelleniyor/);
+        await new Promise((r) => setTimeout(r, 300));
+        assert.equal(fs.existsSync(marker), false);
+      }
+    );
+  });
+
+  it("says nothing when the map is current, on a feature branch, or with an older worker; tells the agent when no CLI exists", async () => {
+    let reply: Record<string, unknown> = {};
+    await withServer(
+      () => ({ ...reply, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ok" } }),
+      async (url) => {
+        const repo = setupRepo(url);
+        const sha = commitOnMain(repo);
+        const plain = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "ok" } };
+
+        reply = { radar: { code_map_sha: sha } };
+        assert.deepEqual(JSON.parse((await runHook(repo, "session-start", { session_id: "s1", cwd: repo })).stdout), plain);
+
+        reply = { radar: {} }; // older worker: no code_map_sha field
+        assert.deepEqual(JSON.parse((await runHook(repo, "session-start", { session_id: "s1", cwd: repo })).stdout), plain);
+
+        reply = { radar: { code_map_sha: null } };
+        const noCli = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { AGENT_BRAIN_CLI: "" });
+        assert.match(JSON.parse(noCli.stdout).hookSpecificOutput.additionalContext, /hiç dizinlenmemiş .*agent-brain CLI yok/);
+
+        reply = { radar: { code_map_sha: null } };
+        const off = await runHook(repo, "session-start", { session_id: "s1", cwd: repo }, { AGENT_BRAIN_AUTO_INDEX: "0" });
+        assert.deepEqual(JSON.parse(off.stdout), plain);
+
+        fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const a = 3;\n");
+        execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "feature"], { cwd: repo });
+        assert.deepEqual(JSON.parse((await runHook(repo, "session-start", { session_id: "s1", cwd: repo })).stdout), plain);
+      }
+    );
+  });
+});
+
 describe("hook template (.claude/settings.json)", () => {
   it("uses command hooks with timeouts for every event, including SessionEnd and subagents (#23 #36 #38)", () => {
     const hooks = agentBrainHooksConfig() as Record<string, Array<{ matcher?: string; hooks: Array<Record<string, unknown>> }>>;

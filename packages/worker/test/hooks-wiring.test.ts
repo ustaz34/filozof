@@ -444,3 +444,27 @@ describe("open tasks from another system (Ortak Beyin migration)", () => {
     expect(after.open_tasks.map((t) => t.task_id)).toEqual(["beyin-gorev-1"]);
   });
 });
+
+describe("code map commit marker (index --since-brain)", () => {
+  it("PUT graph/head stores the commit and radar reports it; bad input is refused", async () => {
+    const projectId = "code-map-head";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    expect((await stub.getRadar({ projectId })).code_map_sha).toBeNull();
+    const put = (body: unknown) =>
+      exports.default.fetch(`http://example.com/api/${projectId}/graph/head`, {
+        method: "PUT",
+        headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+    const ok = await put({ sha: "ABCDEF1234567890ABCDEF1234567890ABCDEF12", branch: "main" });
+    expect(ok.status).toBe(200);
+    expect((await stub.getRadar({ projectId })).code_map_sha).toBe("abcdef1234567890abcdef1234567890abcdef12");
+    const bad = await put({ sha: "main; rm -rf" });
+    expect(bad.status).toBe(400);
+    const noAuth = await exports.default.fetch(`http://example.com/api/${projectId}/graph/head`, {
+      method: "PUT",
+      body: JSON.stringify({ sha: "abcdef1" })
+    });
+    expect(noAuth.status).toBe(401);
+  });
+});

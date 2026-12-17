@@ -158,6 +158,11 @@ export class BrainClient {
     return this.request("POST", "landing/acquire", input);
   }
 
+  /** Marks the default-branch commit the code map matches (PUT /graph/head). */
+  setCodeMapHead(input: { sha: string; branch?: string }): Promise<{ ok: true; code_map_sha: string }> {
+    return this.request("PUT", "graph/head", input);
+  }
+
   /** One POST /graph/sync. Large scans go through sendGraphSyncChunks (indexer.ts) in chunks. */
   syncCodeGraph(input: {
     nodes: Array<{

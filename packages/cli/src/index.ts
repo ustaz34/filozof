@@ -29,6 +29,7 @@ import {
   type GraphSyncTotals,
   type IndexCacheEntry,
   initialProgressCache,
+  isIndexable,
   scanProjectCodeGraph,
   sendGraphSyncChunks
 } from "./indexer.js";
@@ -1226,6 +1227,45 @@ async function cmdMigrateTasks(flags: Record<string, string | boolean>): Promise
   );
 }
 
+function hasFilesFlag(flags: Record<string, string | boolean>): boolean {
+  return typeof flags.files === "string";
+}
+
+/** The default branch tip, when HEAD is exactly that commit (else null). origin/<branch> first. */
+function defaultBranchTip(defaultBranch: string, cwd: string): { sha: string; branch: string } | null {
+  const head = tryRunGit(["rev-parse", "HEAD"], cwd);
+  if (!head) return null;
+  for (const ref of [`origin/${defaultBranch}`, defaultBranch]) {
+    const sha = tryRunGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd);
+    if (sha) return sha === head ? { sha, branch: defaultBranch } : null;
+  }
+  return null;
+}
+
+/**
+ * Tells the brain the code map now matches `tip` (see RadarSummary.code_map_sha). Only when the
+ * checkout is exactly the default-branch tip (captured before the scan) and no tracked file has
+ * uncommitted changes: a feature branch or a dirty tree must not become "main".
+ */
+async function recordCodeMapHead(
+  client: ReturnType<typeof createClientFromEnv>,
+  defaultBranch: string,
+  cwd: string,
+  tip: { sha: string; branch: string } | null
+): Promise<void> {
+  if (!tip) return;
+  const now = defaultBranchTip(defaultBranch, cwd);
+  if (!now || now.sha !== tip.sha) return;
+  const dirty = tryRunGit(["status", "--porcelain", "--untracked-files=no"], cwd);
+  if (dirty === null || dirty !== "") return;
+  try {
+    await client.setCodeMapHead({ sha: tip.sha, branch: tip.branch });
+  } catch (err) {
+    // Older workers lack the route; the map itself is synced, only the marker is missing.
+    console.warn(`[agent-brain] Dizin commit'i kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> {
   const cwd = process.cwd();
   const config = loadProjectConfig(cwd);
@@ -1243,13 +1283,47 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
     }
   }
 
-  const onlyFiles =
+  let onlyFiles =
     typeof flags.files === "string"
       ? flags.files
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
+
+  // Code map freshness without CI: the brain remembers which default-branch commit the map
+  // matches (code_map_sha); --since-brain indexes only the files git says changed since then.
+  const tip = defaultBranchTip(config.defaultBranch, cwd);
+  if (flags["since-brain"] && !full && !onlyFiles) {
+    const radar = await client.getRadar();
+    const since = radar.code_map_sha ?? null;
+    const head = tryRunGit(["rev-parse", "HEAD"], cwd);
+    if (since && head && since === head) {
+      console.log(`[agent-brain] Kod haritası güncel (${head.slice(0, 8)}).`);
+      return;
+    }
+    const known = since ? tryRunGit(["merge-base", "--is-ancestor", since, "HEAD"], cwd) !== null : false;
+    if (since && known) {
+      const changed = (tryRunGit(["-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", since, "HEAD"], cwd) ?? "")
+        .split(/\r?\n/)
+        .map((f) => f.trim())
+        .filter((f) => f && isIndexable(f));
+      console.log(
+        `[agent-brain] Kod haritası ${since.slice(0, 8)} → ${head?.slice(0, 8)}: ${changed.length} dizinlenebilir dosya değişmiş.`
+      );
+      if (changed.length === 0) {
+        await recordCodeMapHead(client, config.defaultBranch, cwd, tip);
+        return;
+      }
+      onlyFiles = changed;
+    } else {
+      console.log(
+        since
+          ? `[agent-brain] Son dizin commit'i (${since.slice(0, 8)}) bu klonda yok; değişmiş dosyalar içerik özetiyle bulunuyor.`
+          : "[agent-brain] Beyinde kayıtlı dizin commit'i yok; değişmiş dosyalar içerik özetiyle bulunuyor."
+      );
+    }
+  }
 
   const scanned = scanProjectCodeGraph({
     cwd,
@@ -1270,6 +1344,7 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
     console.log(
       `[agent-brain] Değişen dosya yok (${scanned.scanned_files} dosya tarandı). Tam tarama için --full kullanın.`
     );
+    if (!onlyFiles || flags["since-brain"]) await recordCodeMapHead(client, config.defaultBranch, cwd, tip);
     return;
   }
 
@@ -1333,6 +1408,7 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
       "[agent-brain] Uyarı: worker 'implements' kenar türünü tanımıyor (eski sürüm); bu kenarlar gönderilmedi. Worker güncellenince 'agent-brain index' bu dosyaları yeniden gönderir."
     );
   }
+  if (!hasFilesFlag(flags) || flags["since-brain"]) await recordCodeMapHead(client, config.defaultBranch, cwd, tip);
   console.log(
     `[agent-brain] Kod grafı senkronize edildi (${res.chunks_sent} parça${res.retries ? `, ${res.retries} yeniden deneme` : ""}): ${res.upserted_nodes} düğüm, ${res.skipped_unchanged} değişmemiş, ${res.upserted_edges} kenar, ${res.deleted_nodes} silinen, ${res.stale_memories_marked} bayat hafıza, ${res.vector_indexed} code_map vektörü.`
   );
@@ -1846,7 +1922,7 @@ Kullanım:
   agent-brain handoff <task-id> [--goal <metin>] [--next <adım>] [--profile <dir>]
   agent-brain resume <task-id> [--apply-patch]
   agent-brain land [--session <id>] [--task <id>] [--override-reason <metin>] [--dry-run] [--chunk-files 25]
-  agent-brain index [--full] [--files a.ts,b.ts] [--chunk-files 25]
+  agent-brain index [--full] [--since-brain] [--files a.ts,b.ts] [--chunk-files 25]
   agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]
   agent-brain daemon [--task <id>]
   agent-brain channel [--task <id>]
