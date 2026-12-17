@@ -10,6 +10,7 @@ import {
   type VerbatimTurn,
   HandoffSnapshotSchema,
   INLINE_PATCH_MAX_BYTES,
+  capHandoffSnapshot,
   MAX_R2_PATCH_BYTES,
   MAX_RAW_PATCH_BYTES,
   MAX_VERBATIM_TURNS,
@@ -130,11 +131,14 @@ export class BrainHandoff extends BrainMemory {
   }): Promise<{ task: TaskRecord; patch_ref: string | null }> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
-    const validated = HandoffSnapshotSchema.parse({
-      ...input.snapshot,
-      task_id: input.task_id,
-      updated_at: input.snapshot.updated_at || now
-    });
+    // #18: cap every free-text field before storing (HANDOFF_LIMITS, ~50 KB worst case).
+    const validated = capHandoffSnapshot(
+      HandoffSnapshotSchema.parse({
+        ...input.snapshot,
+        task_id: input.task_id,
+        updated_at: input.snapshot.updated_at || now
+      })
+    );
 
     const existing = this.ctx.storage.sql
       .exec<TaskRecord>("SELECT * FROM tasks WHERE task_id = ?", input.task_id)
