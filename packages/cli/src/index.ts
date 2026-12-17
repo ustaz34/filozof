@@ -184,7 +184,12 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
     for (const args of [
       ["wrangler", "vectorize", "create", "agent-brain-memory", "--dimensions=1024", "--metric=cosine"],
       ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=projectId", "--type=string"],
-      ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=status", "--type=string"]
+      ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=status", "--type=string"],
+      // Memory and code-map vectors share one index; every query filters on `kind`. Vectors
+      // upserted before this metadata index existed are not filterable until re-upserted
+      // (https://developers.cloudflare.com/vectorize/reference/metadata-filtering/), so on an
+      // existing index run it, then POST /api/<projectId>/memory/reindex-vectors.
+      ["wrangler", "vectorize", "create-metadata-index", "agent-brain-memory", "--property-name=kind", "--type=string"]
     ]) {
       spawnSync("npx", args, { cwd: workerDir, stdio: "inherit", shell: true });
     }

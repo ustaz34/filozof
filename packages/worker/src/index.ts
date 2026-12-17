@@ -67,6 +67,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/**
+ * Per-request bounds for POST graph/sync (#17). Embedding is deferred to the DO alarm queue, so a
+ * request only does SQLite writes; these caps keep one request's CPU bounded. A 500-file chunk
+ * (~1,500 edges on Loop: 47k edges / 15k files) is far below them.
+ */
+const GRAPH_SYNC_MAX_NODES = 2000;
+const GRAPH_SYNC_MAX_EDGES = 20000;
+
 function validateProjectId(raw: string | undefined): string | null {
   if (!raw) return null;
   const decoded = decodeURIComponent(raw).trim();
@@ -119,7 +127,13 @@ async function handleRestApi(
 
   try {
     if (request.method === "GET" && subPath === "snapshot") {
-      return jsonResponse(await stub.getDashboardSnapshot(projectId));
+      // Unreviewed protocol/playbook bodies only for DASHBOARD_TOKEN, not BRAIN_API_KEY (#32)
+      const human = await verifyDashboardTokenValue(
+        extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token"),
+        env.DASHBOARD_TOKEN,
+        undefined
+      );
+      return jsonResponse(await stub.getDashboardSnapshot(projectId, { include_unreviewed: human }));
     }
 
     if (request.method === "GET" && subPath === "radar") {
@@ -241,13 +255,20 @@ async function handleRestApi(
       const q = url.searchParams.get("q") ?? "";
       const limit = Number(url.searchParams.get("limit") ?? "10");
       const scope = url.searchParams.get("scope") ?? undefined;
-      const items = await stub.memorySearch({
+      const res = await stub.memorySearchWithMode({
         projectId,
         query: q,
         limit: Number.isFinite(limit) ? limit : 10,
         scope
       });
-      return jsonResponse({ items });
+      return jsonResponse(res);
+    }
+
+    if (request.method === "POST" && subPath === "memory/reindex-vectors") {
+      const body = z
+        .object({ include_skipped: z.boolean().optional() })
+        .parse(await request.json().catch(() => ({})));
+      return jsonResponse(await stub.reindexVectors({ projectId, ...body }));
     }
 
     if (request.method === "POST" && subPath === "memory") {
@@ -261,7 +282,8 @@ async function handleRestApi(
           created_by: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.memorySave({ projectId, ...body }));
+      const saved = await stub.memorySave({ projectId, ...body });
+      return jsonResponse(saved, saved.ok ? 200 : saved.code === "sensitive_content" ? 422 : 409);
     }
 
     if (request.method === "PATCH" && subPath.startsWith("memory/")) {
@@ -282,7 +304,26 @@ async function handleRestApi(
       if (!updated) {
         return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
       }
+      if ("rejected" in updated) {
+        return jsonResponse({ ok: false, code: "sensitive_content", error: updated.error }, 422);
+      }
       return jsonResponse({ ok: true, item: updated });
+    }
+
+    if (request.method === "POST" && /^memory\/[^/]+\/review$/.test(subPath)) {
+      const memoryId = decodeURIComponent(subPath.slice("memory/".length, -"/review".length));
+      const body = z
+        .object({
+          still_valid: z.boolean(),
+          note: z.string().max(2000).optional(),
+          reviewed_by: z.string().optional()
+        })
+        .parse(await request.json());
+      const reviewed = await stub.reviewMemoryItem({ projectId, id: memoryId, ...body });
+      if (!reviewed) {
+        return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
+      }
+      return jsonResponse({ ok: true, item: reviewed });
     }
 
     if (request.method === "GET" && subPath === "contracts") {
@@ -305,10 +346,13 @@ async function handleRestApi(
           owner_task_id: z.string().min(1),
           spec_json: z.string().min(1),
           status: ContractStatusSchema.optional(),
-          session_id: z.string().optional()
+          session_id: z.string().optional(),
+          expected_version: z.number().int().nonnegative().optional(),
+          takeover_reason: z.string().max(2000).optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.publishContract({ projectId, ...body }));
+      const published = await stub.publishContract({ projectId, ...body });
+      return jsonResponse(published, published.ok ? 200 : 409);
     }
 
     if (request.method === "POST" && subPath === "contracts/subscribe") {
@@ -414,7 +458,7 @@ async function handleRestApi(
               summary: z.string().nullable().optional(),
               exports: z.array(z.string()).optional()
             })
-          ),
+          ).max(GRAPH_SYNC_MAX_NODES, `Tek istekte en fazla ${GRAPH_SYNC_MAX_NODES} düğüm gönderilebilir; CLI kod grafını parçalara bölmeli.`),
           edges: z.array(
             z.object({
               from_node: z.string().min(1),
@@ -422,8 +466,11 @@ async function handleRestApi(
               edge_type: CodeEdgeTypeSchema,
               metadata_json: z.string().nullable().optional()
             })
-          ),
-          deleted_paths: z.array(z.string()).optional()
+          ).max(GRAPH_SYNC_MAX_EDGES, `Tek istekte en fazla ${GRAPH_SYNC_MAX_EDGES} kenar gönderilebilir; CLI kod grafını parçalara bölmeli.`),
+          deleted_paths: z.array(z.string()).optional(),
+          changed_at: z.number().int().positive().optional(),
+          session_id: z.string().optional(),
+          task_id: z.string().optional()
         })
         .parse(await request.json());
       return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));
@@ -432,11 +479,19 @@ async function handleRestApi(
     if (request.method === "GET" && subPath === "graph/impact") {
       const file = url.searchParams.get("file") ?? "";
       const depth = Number(url.searchParams.get("depth") ?? "2");
+      const optNum = (name: string): number | undefined => {
+        const raw = url.searchParams.get(name);
+        const n = raw === null ? NaN : Number(raw);
+        return Number.isFinite(n) ? n : undefined;
+      };
       return jsonResponse(
         await stub.getImpactRadius({
           projectId,
           file_path: file,
-          depth: Number.isFinite(depth) ? depth : 2
+          depth: Number.isFinite(depth) ? depth : 2,
+          hub_degree_threshold: optNum("hub_threshold"),
+          max_nodes: optNum("max_nodes"),
+          max_edges: optNum("max_edges")
         })
       );
     }
@@ -444,12 +499,12 @@ async function handleRestApi(
     if (request.method === "GET" && subPath === "graph/search") {
       const q = url.searchParams.get("q") ?? "";
       const limit = Number(url.searchParams.get("limit") ?? "8");
-      const items = await stub.searchCodeMap({
+      const res = await stub.searchCodeMapWithMode({
         projectId,
         query: q,
         limit: Number.isFinite(limit) ? limit : 8
       });
-      return jsonResponse({ items });
+      return jsonResponse(res);
     }
 
     if (request.method === "POST" && subPath === "wake/targets") {
@@ -498,6 +553,18 @@ async function handleRestApi(
       return jsonResponse(await stub.reportDeadEnd({ projectId, ...body }));
     }
 
+    if (request.method === "POST" && /^dead-ends\/[^/]+\/resolve$/.test(subPath)) {
+      const deadEndId = decodeURIComponent(subPath.slice("dead-ends/".length, -"/resolve".length));
+      const body = z
+        .object({ resolution: z.string().trim().min(1).max(2000), resolved_by: z.string().optional() })
+        .parse(await request.json());
+      const resolved = await stub.resolveDeadEnd({ projectId, id: deadEndId, ...body });
+      if (!resolved) {
+        return jsonResponse({ ok: false, error: "Dead end not found" }, 404);
+      }
+      return jsonResponse({ ok: true, item: resolved });
+    }
+
     if (request.method === "GET" && subPath === "dead-ends") {
       const status = url.searchParams.get("status") ?? undefined;
       const filePath = url.searchParams.get("file") ?? undefined;
@@ -543,7 +610,8 @@ async function handleRestApi(
           created_by_task: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.registerExtension({ projectId, ...body }));
+      const ext = await stub.registerExtension({ projectId, ...body });
+      return jsonResponse(ext, ext.ok ? 200 : 409);
     }
 
     if (request.method === "GET" && subPath === "extensions") {

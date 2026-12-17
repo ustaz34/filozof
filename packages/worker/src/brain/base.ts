@@ -76,9 +76,47 @@ export class BrainBase extends DurableObject<Env> {
          CREATE INDEX IF NOT EXISTS idx_patch_blobs_created ON patch_blobs(created_at);
          CREATE INDEX IF NOT EXISTS idx_tasks_patch_ref ON tasks(patch_ref)`
       );
+      // Vector index bookkeeping (#16): 0 = pending, 1 = indexed, 2 = skipped by the code-map
+      // vector policy/budget (#17), 3 = not applicable (non-file node / superseded memory whose
+      // vector is gone). Old rows default to 0, so the alarm re-upserts them once with the
+      // `kind` metadata (#3 backward compatibility: legacy vectors had no indexed `kind`).
+      for (const table of ["memory_items", "code_nodes"]) {
+        ensureCol(table, "vector_indexed", "INTEGER NOT NULL DEFAULT 0");
+        ensureCol(table, "vector_attempts", "INTEGER NOT NULL DEFAULT 0");
+        ensureCol(table, "vector_next_retry_at", "INTEGER NOT NULL DEFAULT 0");
+        ensureCol(table, "vector_error", "TEXT");
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE code_nodes SET vector_indexed = 3 WHERE node_type != 'file' AND vector_indexed = 0"
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_memory_vector_pending ON memory_items(vector_indexed, vector_next_retry_at)"
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_code_nodes_vector_pending ON code_nodes(vector_indexed, vector_next_retry_at)"
+      );
+      // #48: memory_items(status) for search/staleness scans (here, after related_files_json exists)
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items(status)");
+      // Memory review / staleness bookkeeping (#39)
+      ensureCol("memory_items", "reviewed_at", "INTEGER");
+      ensureCol("memory_items", "review_note", "TEXT");
+      ensureCol("memory_items", "created_by_task", "TEXT");
+      // Contract ownership takeovers (#40)
+      ensureCol("contracts", "takeover_log_json", "TEXT");
+      // Dead-end resolution (#41)
+      ensureCol("dead_ends", "resolution", "TEXT");
+      ensureCol("dead_ends", "resolved_at", "INTEGER");
+      ensureCol("dead_ends", "resolved_by", "TEXT");
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"
+      );
+      // Last human-approved body of a protocol/playbook (#32): served to agents while a newer
+      // revision waits for review. Backfill: rows approved before this column existed.
+      ensureCol("dynamic_extensions", "approved_body", "TEXT");
+      ensureCol("dynamic_extensions", "approved_at", "INTEGER");
+      this.ctx.storage.sql.exec(
+        "UPDATE dynamic_extensions SET approved_body = schema_or_body, approved_at = updated_at WHERE review_status = 'approved' AND approved_body IS NULL"
       );
     });
   }
