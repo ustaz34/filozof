@@ -12,14 +12,26 @@ export const LaneConfigSchema = z.object({
   paths: z.array(z.string().min(1)).min(1),
   testCommand: z.string().min(1),
   mode: LaneModeSchema.default("parallel"),
-  invalidatesAllLanes: z.boolean().optional().default(false)
+  invalidatesAllLanes: z.boolean().optional().default(false),
+  /** Glob patterns removed from `paths` (Ortak Beyin `disla`). `!pattern` entries in `paths` work too. */
+  exclude: z.array(z.string().min(1)).optional(),
+  /**
+   * parallel-per-subdir only: helper sub-directories every sibling imports (default ["_shared"]).
+   * A change there locks the whole lane (or everything, see `sharedSubdirLock`). Entries without
+   * `/` are sub-directory names; entries with `/` or wildcards are globs on the file path.
+   */
+  sharedSubdirs: z.array(z.string().min(1)).optional(),
+  /** Lock used for a change in a shared sub-directory: "lane" (default) or "global". */
+  sharedSubdirLock: z.enum(["lane", "global"]).optional()
 });
 export type LaneConfig = z.infer<typeof LaneConfigSchema>;
 
 export const FlowConfigSchema = z.object({
   id: z.string().min(1).max(64),
   description: z.string().optional(),
-  paths: z.array(z.string().min(1)).min(1)
+  paths: z.array(z.string().min(1)).min(1),
+  /** Glob patterns removed from `paths`. `!pattern` entries in `paths` work too. */
+  exclude: z.array(z.string().min(1)).optional()
 });
 export type FlowConfig = z.infer<typeof FlowConfigSchema>;
 
@@ -57,53 +69,178 @@ export const AgentBrainConfigSchema = z.object({
 
 export type AgentBrainConfig = z.infer<typeof AgentBrainConfigSchema>;
 
+/**
+ * Normalizes an already repo-relative path: `\` -> `/`, leading `./` removed, trimmed.
+ *
+ * Behaviour change (#1): absolute inputs are NOT turned into fake relative paths any more.
+ * Before, `/home/user/repo/src/a.ts` became `home/user/repo/src/a.ts`, which silently never
+ * matched anything. Now POSIX absolute paths keep their leading `/` (and Windows paths keep
+ * their drive / UNC prefix), so they can never collide with a repo-relative key. Callers that
+ * receive paths from Claude Code (hooks, MCP arguments) must convert them with
+ * `toRepoRelativePath` (paths.ts) first.
+ */
 export function normalizeRepoPath(filePath: string): string {
-  return filePath.replace(/\\/g, "/").replace(/^\.?\//, "").trim();
+  let out = filePath.trim().replace(/\\/g, "/");
+  while (out.startsWith("./")) {
+    out = out.slice(2);
+  }
+  return out;
+}
+
+/** Glob patterns are always repo-anchored: a leading `/` or `./` is dropped. */
+function normalizeGlobPattern(pattern: string): string {
+  let out = normalizeRepoPath(pattern);
+  while (out.startsWith("/")) {
+    out = out.slice(1);
+  }
+  return out;
+}
+
+const GLOB_CACHE_LIMIT = 4096;
+const globCache = new Map<string, RegExp | "ANY">();
+
+function escapeRegexChar(ch: string): string {
+  return "+.^$|()[]{}\\*?".includes(ch) ? "\\" + ch : ch;
 }
 
 /**
- * Lightweight, linear-safe glob matcher designed for <1ms Worker CPU budget.
- * Supports `**`, `*`, `?`, and exact file/folder paths.
+ * Finds matching `{`/`}` pairs (nested allowed). Unbalanced braces are left out and
+ * treated as literal characters.
  */
-export function matchGlob(pattern: string, rawPath: string): boolean {
-  const normPattern = normalizeRepoPath(pattern);
-  const normPath = normalizeRepoPath(rawPath);
-
-  if (normPattern === "**" || normPattern === "**/*") {
-    return normPath.length > 0;
-  }
-  if (!normPattern.includes("*") && !normPattern.includes("?")) {
-    return normPath === normPattern;
-  }
-
-  let regexStr = "^";
-  for (let i = 0; i < normPattern.length; i++) {
-    const ch = normPattern[i]!;
-    if (ch === "*") {
-      const next = normPattern[i + 1];
-      const afterNext = normPattern[i + 2];
-      if (next === "*") {
-        if (afterNext === "/") {
-          regexStr += "(?:.*/)?";
-          i += 2;
-        } else {
-          regexStr += ".*";
-          i += 1;
-        }
-      } else {
-        regexStr += "[^/]*";
-      }
-    } else if (ch === "?") {
-      regexStr += "[^/]";
-    } else if ("+.^$|()[]{}\\".includes(ch)) {
-      regexStr += "\\" + ch;
-    } else {
-      regexStr += ch;
+function findBracePairs(pattern: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "{") {
+      stack.push(i);
+    } else if (ch === "}" && stack.length > 0) {
+      const open = stack.pop()!;
+      pairs.set(open, i);
     }
   }
-  regexStr += "$";
+  return pairs;
+}
 
-  return new RegExp(regexStr).test(normPath);
+function compileGlob(rawPattern: string): RegExp | "ANY" {
+  const cached = globCache.get(rawPattern);
+  if (cached) return cached;
+
+  let pattern = normalizeGlobPattern(rawPattern);
+  // "dir/" and "dir/**/" mean "everything below dir"
+  let dirOnly = false;
+  if (pattern.length > 1 && pattern.endsWith("/")) {
+    pattern = pattern.replace(/\/+$/, "");
+    dirOnly = !pattern.endsWith("**");
+  }
+
+  let compiled: RegExp | "ANY";
+  if (pattern === "**" || pattern === "**/*") {
+    compiled = "ANY";
+  } else {
+    const pairs = findBracePairs(pattern);
+    const closers = new Set(pairs.values());
+    const openStack: number[] = [];
+    let re = "^";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!;
+      if (ch === "*") {
+        if (pattern[i + 1] === "*") {
+          if (pattern[i + 2] === "/") {
+            re += "(?:.*/)?";
+            i += 2;
+          } else {
+            re += ".*";
+            i += 1;
+          }
+        } else {
+          re += "[^/]*";
+        }
+      } else if (ch === "?") {
+        re += "[^/]";
+      } else if (ch === "{" && pairs.has(i)) {
+        openStack.push(i);
+        re += "(?:";
+      } else if (ch === "}" && closers.has(i) && openStack.length > 0) {
+        openStack.pop();
+        re += ")";
+      } else if (ch === "," && openStack.length > 0) {
+        re += "|";
+      } else {
+        re += escapeRegexChar(ch);
+      }
+    }
+    if (dirOnly) {
+      re += "/.*";
+    } else if (!/[*?]/.test(pattern)) {
+      // Wildcard-free pattern (braces allowed): exact file, or a directory and everything below it.
+      re += "(?:/.*)?";
+    }
+    re += "$";
+    compiled = new RegExp(re);
+  }
+
+  if (globCache.size >= GLOB_CACHE_LIMIT) globCache.clear();
+  globCache.set(rawPattern, compiled);
+  return compiled;
+}
+
+/**
+ * Lightweight glob matcher designed for <1ms Worker CPU budget (compiled patterns are cached).
+ * Repo-relative, `/`-separated, case-sensitive. Supports:
+ * - `**` (any number of directories), `*` (anything but `/`), `?` (one char but `/`)
+ * - `{a,b}` brace alternation, nested allowed (`{src/{a,b},lib}/**`); unbalanced braces are literal
+ * - a leading `!` negates this single pattern (use `matchPathRules` for include/exclude lists)
+ * - a wildcard-free pattern matches that exact file AND, when it names a directory,
+ *   everything below it (`src` == `src` + `src/**`); a trailing `/` means "only below it"
+ */
+export function matchGlob(pattern: string, rawPath: string): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.startsWith("!")) {
+    return !matchGlob(trimmed.slice(1), rawPath);
+  }
+  const normPath = normalizeRepoPath(rawPath);
+  if (!normPath) return false;
+  const compiled = compileGlob(trimmed);
+  if (compiled === "ANY") return true;
+  return compiled.test(normPath);
+}
+
+/**
+ * Include/exclude list semantics (Ortak Beyin `kaliplar` + `disla`): the path matches when at
+ * least one positive pattern matches and no exclusion matches. Exclusions are the `!pattern`
+ * entries of `patterns` plus every entry of `exclude` (with or without a leading `!`).
+ */
+export function matchPathRules(
+  patterns: ReadonlyArray<string>,
+  exclude: ReadonlyArray<string> | null | undefined,
+  rawPath: string
+): boolean {
+  const negatives: string[] = [];
+  let included = false;
+  for (const p of patterns) {
+    const t = p.trim();
+    if (t.startsWith("!")) {
+      negatives.push(t.slice(1));
+    } else if (!included && matchGlob(t, rawPath)) {
+      included = true;
+    }
+  }
+  if (!included) return false;
+  for (const p of exclude ?? []) {
+    negatives.push(p.trim().replace(/^!/, ""));
+  }
+  return !negatives.some((n) => n && matchGlob(n, rawPath));
+}
+
+/** True when `file` belongs to the lane (`paths` minus `exclude` / `!` patterns). */
+export function laneMatchesFile(lane: Pick<LaneConfig, "paths" | "exclude">, file: string): boolean {
+  return matchPathRules(lane.paths, lane.exclude, file);
+}
+
+/** True when `file` belongs to the flow (`paths` minus `exclude` / `!` patterns). */
+export function flowMatchesFile(flow: Pick<FlowConfig, "paths" | "exclude">, file: string): boolean {
+  return matchPathRules(flow.paths, flow.exclude, file);
 }
 
 export interface LaneClassification {
@@ -116,31 +253,95 @@ export interface LaneClassification {
   invalidatesAllLanes: boolean;
 }
 
-function extractSubdirLockKey(lane: LaneConfig, matchedFiles: string[]): string {
+/** Lock key that serializes against every other landing. */
+export const GLOBAL_SERIAL_LOCK_KEY = "__GLOBAL_SERIAL__";
+/** Helper directories shared by every sibling sub-directory (Supabase edge functions `_shared`). */
+export const DEFAULT_SHARED_SUBDIRS: readonly string[] = ["_shared"];
+
+/** Directory part of a lane pattern before its first wildcard (`supabase/functions/iyzico-*` -> `supabase/functions`). */
+function patternBaseDir(pattern: string): string {
+  const norm = normalizeGlobPattern(pattern).replace(/\/+$/, "");
+  const wildcardIdx = norm.search(/[*?{]/);
+  if (wildcardIdx < 0) return norm;
+  const beforeWildcard = norm.slice(0, wildcardIdx);
+  const lastSlash = beforeWildcard.lastIndexOf("/");
+  return lastSlash >= 0 ? beforeWildcard.slice(0, lastSlash) : "";
+}
+
+function isSharedSubdir(lane: LaneConfig, file: string, subdirName: string): boolean {
+  const entries = lane.sharedSubdirs ?? DEFAULT_SHARED_SUBDIRS;
+  return entries.some((entry) => {
+    const e = entry.trim();
+    if (!e) return false;
+    // "name" matches the sub-directory name; "a/b/_shared" or a glob matches the file path.
+    return e.includes("/") || /[*?{]/.test(e) ? matchGlob(e, file) : e === subdirName;
+  });
+}
+
+interface SubdirLock {
+  key: string;
+  global: boolean;
+}
+
+function extractSubdirLockKey(lane: LaneConfig, matchedFiles: string[]): SubdirLock {
+  const bases = Array.from(
+    new Set(lane.paths.filter((p) => !p.trim().startsWith("!")).map(patternBaseDir).filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
+
   const subdirs = new Set<string>();
+  let laneWide = false;
   for (const file of matchedFiles) {
     const norm = normalizeRepoPath(file);
     let subdir = norm.split("/")[0] ?? "root";
-    for (const pat of lane.paths) {
-      const normPat = normalizeRepoPath(pat);
-      const wildcardIdx = normPat.indexOf("*");
-      const basePrefix =
-        wildcardIdx >= 0 ? normPat.slice(0, wildcardIdx).replace(/\/$/, "") : normPat;
-      if (basePrefix && norm.startsWith(basePrefix + "/")) {
-        const rest = norm.slice(basePrefix.length + 1);
-        const firstSeg = rest.split("/")[0];
-        if (firstSeg) {
-          subdir = `${basePrefix}/${firstSeg}`;
-          break;
+    for (const base of bases) {
+      if (norm.startsWith(base + "/")) {
+        const rest = norm.slice(base.length + 1);
+        const slash = rest.indexOf("/");
+        if (slash < 0) {
+          // A file directly in the lane's base dir (deno.json, import_map.json) affects every sub-directory.
+          laneWide = true;
+        } else {
+          const firstSeg = rest.slice(0, slash);
+          subdir = `${base}/${firstSeg}`;
+          if (isSharedSubdir(lane, norm, firstSeg)) laneWide = true;
         }
+        break;
       }
     }
+    if (!laneWide && isSharedSubdir(lane, norm, "")) laneWide = true;
     subdirs.add(subdir);
   }
-  if (subdirs.size === 1) {
-    return `${lane.id}:${Array.from(subdirs)[0]}`;
+  if (laneWide) {
+    return lane.sharedSubdirLock === "global"
+      ? { key: GLOBAL_SERIAL_LOCK_KEY, global: true }
+      : { key: `${lane.id}:*`, global: false };
   }
-  return `${lane.id}:*`;
+  if (subdirs.size === 1) {
+    return { key: `${lane.id}:${Array.from(subdirs)[0]}`, global: false };
+  }
+  return { key: `${lane.id}:*`, global: false };
+}
+
+function parseLockKey(key: string): { global: boolean; lanes: string[]; sub: string | null } {
+  if (key === GLOBAL_SERIAL_LOCK_KEY) return { global: true, lanes: [], sub: null };
+  const idx = key.indexOf(":");
+  if (idx >= 0) return { global: false, lanes: [key.slice(0, idx)], sub: key.slice(idx + 1) };
+  return { global: false, lanes: key.split("+").filter(Boolean), sub: null };
+}
+
+/**
+ * Whether two landing lock keys (as produced by `classifyChangedFiles`) cover overlapping code:
+ * `__GLOBAL_SERIAL__` conflicts with everything; `lane` / `lane:*` / multi-lane `a+b` cover the
+ * whole lane; `lane:sub/dir` conflicts only with the same sub-directory or a whole-lane key.
+ */
+export function lockKeysConflict(a: string, b: string): boolean {
+  if (a === b) return true;
+  const pa = parseLockKey(a);
+  const pb = parseLockKey(b);
+  if (pa.global || pb.global) return true;
+  if (!pa.lanes.some((l) => pb.lanes.includes(l))) return false;
+  if (pa.sub === null || pb.sub === null || pa.sub === "*" || pb.sub === "*") return true;
+  return pa.sub === pb.sub;
 }
 
 export function classifyChangedFiles(
@@ -154,7 +355,7 @@ export function classifyChangedFiles(
   for (const file of normalizedFiles) {
     let matchedAny = false;
     for (const lane of config.lanes) {
-      if (lane.paths.some((p) => matchGlob(p, file))) {
+      if (laneMatchesFile(lane, file)) {
         matchedAny = true;
         const existing = laneHits.get(lane.id);
         if (existing) {
@@ -170,7 +371,7 @@ export function classifyChangedFiles(
   }
 
   const hotAppendOnlyMatches = normalizedFiles.filter((file) =>
-    (config.hotAppendOnlyFiles ?? []).some((pat) => matchGlob(pat, file))
+    matchPathRules(config.hotAppendOnlyFiles ?? [], [], file)
   );
 
   // Fallback lane if files didn't match explicit lanes: prefer a core/serial lane, else last lane
@@ -202,6 +403,7 @@ export function classifyChangedFiles(
   const primaryLane = invalidatingLane ?? serialLane ?? matchedLanes[0]!;
 
   let effectiveLockKey = primaryLane.id;
+  let sharedSubdirGlobal = false;
   if (primaryLane.invalidatesAllLanes || primaryLane.mode === "serial") {
     effectiveLockKey = "__GLOBAL_SERIAL__";
   } else if (matchedLanes.length > 1) {
@@ -211,7 +413,9 @@ export function classifyChangedFiles(
       .join("+");
   } else if (primaryLane.mode === "parallel-per-subdir") {
     const filesForLane = laneHits.get(primaryLane.id)?.files ?? normalizedFiles;
-    effectiveLockKey = extractSubdirLockKey(primaryLane, filesForLane);
+    const subdirLock = extractSubdirLockKey(primaryLane, filesForLane);
+    effectiveLockKey = subdirLock.key;
+    sharedSubdirGlobal = subdirLock.global;
   }
 
   const testCommands = Array.from(new Set(matchedLanes.map((l) => l.testCommand)));
@@ -223,6 +427,7 @@ export function classifyChangedFiles(
     testCommands,
     hotAppendOnlyMatches,
     unmatchedFiles,
-    invalidatesAllLanes: matchedLanes.some((l) => Boolean(l.invalidatesAllLanes))
+    invalidatesAllLanes:
+      sharedSubdirGlobal || matchedLanes.some((l) => Boolean(l.invalidatesAllLanes))
   };
 }

@@ -2,6 +2,7 @@ import {
   type AgentBrainConfig,
   type MissingDependency,
   classifyChangedFiles,
+  lockKeysConflict,
   normalizeRepoPath
 } from "@agent-brain/shared";
 
@@ -156,7 +157,8 @@ export function evaluateReverifyRequirement(params: {
       };
     }
 
-    if (laneMode === "parallel-per-subdir" && commit.lock_key === effectiveLockKey) {
+    // lane:* (shared helper dir / several sub-dirs) overlaps every lane:<subdir> key (#26)
+    if (laneMode === "parallel-per-subdir" && lockKeysConflict(commit.lock_key, effectiveLockKey)) {
       return {
         reverifyRequired: true,
         reason: `Aynı alt dizin şeridine ('${effectiveLockKey}') yeni bir commit (${commit.sha.slice(0, 8)}) indi.`,

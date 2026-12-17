@@ -1,4 +1,5 @@
 import { normalizeRepoPath } from "./config-schema.js";
+import { detectSensitiveContent } from "./sensitive-content.js";
 import type { MemoryCategory } from "./types.js";
 
 export const AGENT_BRAIN_RULE_START = "<!-- agent-brain:start -->";
@@ -61,28 +62,13 @@ export function isLocalMemoryOrRuleFile(filePath: string): boolean {
   return false;
 }
 
-const SENSITIVE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  { label: "API anahtarı (sk-)", regex: /\bsk-[A-Za-z0-9_-]{8,}\b/ },
-  { label: "GitHub token (ghp_/gho_/github_pat_)", regex: /\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{8,}\b/ },
-  { label: "AgentBrain anahtarı (abk_/abd_)", regex: /\b(?:abk|abd)_[A-Za-z0-9_-]{8,}\b/ },
-  { label: "Bearer token", regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i },
-  { label: "JWT token (eyJ...)", regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/ },
-  { label: "Özel anahtar (PRIVATE KEY)", regex: /PRIVATE KEY/i },
-  { label: "Yerel Windows kullanıcı yolu", regex: /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+/i },
-  { label: "Yerel macOS/Linux kullanıcı yolu", regex: /(?:^|[\s"'`(])\/(?:Users|home)\/[A-Za-z0-9._-]+\// }
-];
-
 /**
  * Returns a human-readable rejection reason if the text contains secrets, tokens,
- * or machine-specific local user home paths; otherwise returns null.
+ * credentials, personal data (TCKN, phone numbers) or machine-specific local user home
+ * paths; otherwise returns null. Rule set: see sensitive-content.ts (#31).
  */
 export function detectSensitiveMemoryContent(text: string): string | null {
-  for (const rule of SENSITIVE_PATTERNS) {
-    if (rule.regex.test(text)) {
-      return rule.label;
-    }
-  }
-  return null;
+  return detectSensitiveContent(text);
 }
 
 export interface MemoryMigrationCandidate {
