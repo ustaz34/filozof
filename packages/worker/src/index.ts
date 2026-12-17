@@ -215,7 +215,8 @@ async function handleRestApi(
           created_by: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.memorySave({ projectId, ...body }));
+      const saved = await stub.memorySave({ projectId, ...body });
+      return jsonResponse(saved, saved.ok ? 200 : 409);
     }
 
     if (request.method === "PATCH" && subPath.startsWith("memory/")) {
@@ -237,6 +238,22 @@ async function handleRestApi(
         return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
       }
       return jsonResponse({ ok: true, item: updated });
+    }
+
+    if (request.method === "POST" && /^memory\/[^/]+\/review$/.test(subPath)) {
+      const memoryId = decodeURIComponent(subPath.slice("memory/".length, -"/review".length));
+      const body = z
+        .object({
+          still_valid: z.boolean(),
+          note: z.string().max(2000).optional(),
+          reviewed_by: z.string().optional()
+        })
+        .parse(await request.json());
+      const reviewed = await stub.reviewMemoryItem({ projectId, id: memoryId, ...body });
+      if (!reviewed) {
+        return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
+      }
+      return jsonResponse({ ok: true, item: reviewed });
     }
 
     if (request.method === "GET" && subPath === "contracts") {
@@ -351,7 +368,10 @@ async function handleRestApi(
               metadata_json: z.string().nullable().optional()
             })
           ).max(GRAPH_SYNC_MAX_EDGES, `Tek istekte en fazla ${GRAPH_SYNC_MAX_EDGES} kenar gönderilebilir; CLI kod grafını parçalara bölmeli.`),
-          deleted_paths: z.array(z.string()).optional()
+          deleted_paths: z.array(z.string()).optional(),
+          changed_at: z.number().int().positive().optional(),
+          session_id: z.string().optional(),
+          task_id: z.string().optional()
         })
         .parse(await request.json());
       return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));

@@ -57,6 +57,11 @@ export class BrainCodeGraph extends BrainWake {
       metadata_json?: string | null;
     }>;
     deleted_paths?: string[];
+    /** When the indexed changes happened (ms). Memories created after it stay fresh (#39). */
+    changed_at?: number;
+    /** Session/task that made the changes; their own memories stay fresh (#39). */
+    session_id?: string;
+    task_id?: string;
   }): Promise<{
     upserted_nodes: number;
     skipped_unchanged: number;
@@ -176,7 +181,8 @@ export class BrainCodeGraph extends BrainWake {
 
     const staleMarked = this.markStaleMemoriesForFiles(
       [...changedFilePaths, ...deletedPaths],
-      "Kod grafı güncellendi; ilişkili dosya değişti veya silindi."
+      "Kod grafı güncellendi; ilişkili dosya değişti veya silindi.",
+      { changed_at: input.changed_at, actor_ids: [input.session_id, input.task_id] }
     );
 
     if (deletedNodeIds.length > 0) {

@@ -1,9 +1,21 @@
 import { BrainSessions } from "./sessions.js";
+import { pathInScope } from "./path-scope.js";
 import {
   type MemoryCategory,
   type MemoryItem,
   normalizeRepoPath
 } from "@agent-brain/shared";
+
+/** Options for markStaleMemoriesForFiles (#39). */
+export interface StaleMarkOptions {
+  /**
+   * When the change happened (e.g. the landed commit's time, or when the landing started).
+   * Memories created at or after this moment already describe the new state and stay fresh.
+   */
+  changed_at?: number;
+  /** Session/task ids behind the change (the landing's session_id, task_id): their own memories stay fresh. */
+  actor_ids?: Array<string | null | undefined>;
+}
 import {
   type SearchMode,
   makeVectorId,
@@ -17,6 +29,15 @@ import {
   nextVectorDueAt,
   processVectorQueue
 } from "../memory/vector-queue.js";
+
+export type MemorySaveResult =
+  | { ok: true; item: MemoryItem; vector_indexed: boolean }
+  | {
+      ok: false;
+      error: string;
+      /** Id of the memory that already superseded the requested one, if any. */
+      conflict_with: string | null;
+    };
 
 export interface MemorySearchOutcome {
   items: Array<MemoryItem & { score: number }>;
@@ -38,7 +59,7 @@ export class BrainMemory extends BrainSessions {
     supersedes_id?: string;
     created_by?: string;
     related_files?: string[];
-  }): Promise<{ item: MemoryItem; vector_indexed: boolean }> {
+  }): Promise<MemorySaveResult> {
     this.ensureProjectId(input.projectId);
     const now = Date.now();
     const id = `mem_${crypto.randomUUID().slice(0, 12)}`;
@@ -50,15 +71,39 @@ export class BrainMemory extends BrainSessions {
           )
         : null;
 
+    // Two agents superseding the same rule concurrently would leave two contradicting active
+    // rules (#39): the second writer must read the current rule first.
+    if (input.supersedes_id) {
+      const target = this.ctx.storage.sql
+        .exec<MemoryItem>("SELECT * FROM memory_items WHERE id = ?", input.supersedes_id)
+        .toArray()[0];
+      if (!target) {
+        return { ok: false, error: `Değiştirilecek hafıza bulunamadı: '${input.supersedes_id}'.`, conflict_with: null };
+      }
+      if (target.status !== "active") {
+        return {
+          ok: false,
+          error: `Hafıza '${input.supersedes_id}' zaten ${target.superseded_by ? `'${target.superseded_by}' ile ` : ""}değiştirilmiş; önce güncel kuralı memory_search ile okuyup onu supersedes_id olarak verin.`,
+          conflict_with: target.superseded_by
+        };
+      }
+    }
+    const createdByTask = input.created_by
+      ? (this.ctx.storage.sql
+          .exec<{ task_id: string | null }>("SELECT task_id FROM sessions WHERE session_id = ?", input.created_by)
+          .toArray()[0]?.task_id ?? null)
+      : null;
+
     // Synchronous, atomic SQLite writes (no await between related SQL mutations!)
     this.ctx.storage.sql.exec(
-      `INSERT INTO memory_items (id, category, scope, content, status, superseded_by, created_by, related_files_json, staleness_status, stale_reason, created_at)
-       VALUES (?, ?, ?, ?, 'active', NULL, ?, ?, 'fresh', NULL, ?)`,
+      `INSERT INTO memory_items (id, category, scope, content, status, superseded_by, created_by, created_by_task, related_files_json, staleness_status, stale_reason, created_at)
+       VALUES (?, ?, ?, ?, 'active', NULL, ?, ?, ?, 'fresh', NULL, ?)`,
       id,
       input.category,
       scope,
       input.content,
       input.created_by ?? null,
+      createdByTask,
       relatedFilesJson,
       now
     );
@@ -89,7 +134,7 @@ export class BrainMemory extends BrainSessions {
       timestamp: now
     });
 
-    return { item, vector_indexed: vectorIndexed };
+    return { ok: true, item, vector_indexed: vectorIndexed };
   }
 
   /**
@@ -202,7 +247,8 @@ export class BrainMemory extends BrainSessions {
        SET content = ?, category = ?, scope = ?, status = ?,
            vector_indexed = CASE WHEN ? THEN 0 ELSE vector_indexed END,
            vector_attempts = CASE WHEN ? THEN 0 ELSE vector_attempts END,
-           vector_next_retry_at = CASE WHEN ? THEN 0 ELSE vector_next_retry_at END
+           vector_next_retry_at = CASE WHEN ? THEN 0 ELSE vector_next_retry_at END,
+           staleness_status = 'fresh', stale_reason = NULL, reviewed_at = ?
        WHERE id = ?`,
       nextContent,
       nextCategory,
@@ -211,6 +257,7 @@ export class BrainMemory extends BrainSessions {
       textChanged ? 1 : 0,
       textChanged ? 1 : 0,
       textChanged ? 1 : 0,
+      Date.now(),
       input.id
     );
 
@@ -298,26 +345,88 @@ export class BrainMemory extends BrainSessions {
     return { memory_requeued: mem, code_nodes_requeued: nodes };
   }
 
-  protected markStaleMemoriesForFiles(changedFiles: string[], reason: string): number {
+  /**
+   * Human/agent review of a stale memory (#39). still_valid=true clears the stale flag;
+   * still_valid=false retires the memory (status superseded, vector removed by the queue).
+   */
+  async reviewMemoryItem(input: {
+    projectId: string;
+    id: string;
+    still_valid: boolean;
+    note?: string;
+    reviewed_by?: string;
+  }): Promise<MemoryItem | null> {
+    this.ensureProjectId(input.projectId);
+    const existing = this.ctx.storage.sql
+      .exec<MemoryItem>("SELECT * FROM memory_items WHERE id = ?", input.id)
+      .toArray()[0];
+    if (!existing) return null;
+    const now = Date.now();
+    const note = input.note?.trim() || null;
+    if (input.still_valid) {
+      this.ctx.storage.sql.exec(
+        `UPDATE memory_items
+         SET staleness_status = 'fresh', stale_reason = NULL, reviewed_at = ?, review_note = ?
+         WHERE id = ?`,
+        now,
+        note,
+        input.id
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `UPDATE memory_items
+         SET status = 'superseded', staleness_status = 'fresh', stale_reason = NULL, reviewed_at = ?, review_note = ?
+         WHERE id = ?`,
+        now,
+        note ?? `Gözden geçirildi: artık geçerli değil${input.reviewed_by ? ` (${input.reviewed_by})` : ""}`,
+        input.id
+      );
+      await this.runVectorQueue({ maxItems: 0 });
+      await this.scheduleVectorWork();
+    }
+    this.broadcastWs({ type: "STATE_CHANGED", reason: "memory_reviewed", timestamp: now });
+    return this.ctx.storage.sql
+      .exec<MemoryItem>("SELECT * FROM memory_items WHERE id = ?", input.id)
+      .one();
+  }
+
+  /**
+   * Flags active memories whose related_files cover any changed file (exact path, directory
+   * prefix or glob, #39). Memories created at/after `opts.changed_at`, or by one of
+   * `opts.actor_ids` (the session/task whose landing caused the change), are left fresh.
+   */
+  protected markStaleMemoriesForFiles(
+    changedFiles: string[],
+    reason: string,
+    opts: StaleMarkOptions = {}
+  ): number {
     if (changedFiles.length === 0) return 0;
-    const changedSet = new Set(changedFiles.map(normalizeRepoPath).filter(Boolean));
-    if (changedSet.size === 0) return 0;
+    const changed = Array.from(new Set(changedFiles.map(normalizeRepoPath).filter(Boolean)));
+    if (changed.length === 0) return 0;
+    const actors = new Set((opts.actor_ids ?? []).filter((a): a is string => typeof a === "string" && a.length > 0));
 
     const activeMemories = this.ctx.storage.sql
-      .exec<MemoryItem>(
+      .exec<MemoryItem & { created_by_task: string | null }>(
         "SELECT * FROM memory_items WHERE status = 'active' AND related_files_json IS NOT NULL"
       )
       .toArray();
 
     let marked = 0;
     for (const mem of activeMemories) {
+      if (opts.changed_at !== undefined && mem.created_at >= opts.changed_at) continue;
+      if (
+        (mem.created_by && actors.has(mem.created_by)) ||
+        (mem.created_by_task && actors.has(mem.created_by_task))
+      ) {
+        continue;
+      }
       let rels: string[] = [];
       try {
         rels = JSON.parse(mem.related_files_json ?? "[]") as string[];
       } catch {
         continue;
       }
-      const hit = rels.map(normalizeRepoPath).filter((f) => changedSet.has(f));
+      const hit = changed.filter((f) => rels.some((r) => pathInScope(r, f)));
       if (hit.length > 0) {
         this.ctx.storage.sql.exec(
           `UPDATE memory_items

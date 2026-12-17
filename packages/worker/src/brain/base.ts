@@ -54,6 +54,10 @@ export class BrainBase extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_code_nodes_vector_pending ON code_nodes(vector_indexed, vector_next_retry_at)"
       );
+      // Memory review / staleness bookkeeping (#39)
+      ensureCol("memory_items", "reviewed_at", "INTEGER");
+      ensureCol("memory_items", "review_note", "TEXT");
+      ensureCol("memory_items", "created_by_task", "TEXT");
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

@@ -1,5 +1,5 @@
 import { AgentBrainConfigSchema } from "@agent-brain/shared";
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { foldForSearch, rankMemoriesLexically } from "../src/memory/vector.js";
@@ -128,7 +128,7 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     await injectVectorBindings(stub, ai, index);
 
     ai.failAll = true;
-    const saved = await stub.memorySave({ projectId: "retry-proj", category: "decision", content: "Kargo eklentisi Yurtiçi API kullanır" });
+    const saved = await stub.memorySave({ projectId: "retry-proj", category: "convention", content: "Kargo eklentisi Yurtiçi API kullanır" });
     expect(saved.vector_indexed).toBe(false);
     const node = { node_id: "file:src/cargo.ts", node_type: "file" as const, path_or_name: "src/cargo.ts", content_hash: "c1", summary: "cargo" };
     const s1 = await stub.syncCodeGraph({ projectId: "retry-proj", nodes: [node], edges: [] });
@@ -165,7 +165,7 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     expect(index.vectors.size).toBe(2);
 
     // Superseding removes the old vector (queued delete) and indexes the new one
-    const v2 = await stub.memorySave({ projectId: "retry-proj", category: "decision", content: "Kargo eklentisi Aras API kullanır", supersedes_id: saved.item.id });
+    const v2 = await stub.memorySave({ projectId: "retry-proj", category: "convention", content: "Kargo eklentisi Aras API kullanır", supersedes_id: saved.item.id });
     expect(v2.vector_indexed).toBe(true);
     expect(index.deleted.some((id) => id.endsWith(saved.item.id))).toBe(true);
   });
@@ -269,5 +269,78 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     const planText = JSON.stringify(plans);
     expect(planText).not.toMatch(/SCAN code_edges/);
     expect(planText).toMatch(/USING INDEX/);
+  });
+
+  it("#39 memory staleness: directory/glob matching, review, update reset, creator/older-change exclusion, supersede conflict", async () => {
+    const pid = "stale-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    await stub.registerSession({ projectId: pid, session_id: "sess-x", environment: "local", task_id: "task-x" });
+
+    const dirMem = await stub.memorySave({
+      projectId: pid, category: "architecture", content: "_shared altındaki yardımcılar Deno import haritası kullanır",
+      related_files: ["supabase/functions/_shared/"]
+    });
+    const globMem = await stub.memorySave({
+      projectId: pid, category: "pitfall", content: "Göçler idempotent yazılmalı", related_files: ["supabase/migrations/**/*.sql"]
+    });
+    const ownMem = await stub.memorySave({
+      projectId: pid, category: "convention", content: "cors.ts başlıkları tek yerde", related_files: ["supabase/functions/_shared/cors.ts"],
+      created_by: "sess-x"
+    });
+
+    // A change made by task-x itself (e.g. its own landing) does not stale task-x's memory
+    const sync = await stub.syncCodeGraph({
+      projectId: pid,
+      nodes: [
+        { node_id: "file:supabase/functions/_shared/cors.ts", node_type: "file", path_or_name: "supabase/functions/_shared/cors.ts", content_hash: "1" },
+        { node_id: "file:supabase/migrations/2026/001_init.sql", node_type: "file", path_or_name: "supabase/migrations/2026/001_init.sql", content_hash: "1" }
+      ],
+      edges: [],
+      task_id: "task-x"
+    });
+    expect(sync.stale_memories_marked).toBe(2);
+    const rows = await readRows<{ id: string; staleness_status: string }>(stub, "SELECT id, staleness_status FROM memory_items ORDER BY created_at");
+    const st = Object.fromEntries(rows.map((r) => [r.id, r.staleness_status]));
+    expect(st[dirMem.item.id]).toBe("stale_review_needed");
+    expect(st[globMem.item.id]).toBe("stale_review_needed");
+    expect(st[ownMem.item.id]).toBe("fresh");
+
+    // A change that happened before the memory was written does not stale it
+    const late = await stub.memorySave({ projectId: pid, category: "architecture", content: "auth akışı", related_files: ["src/auth"] });
+    const old = await stub.syncCodeGraph({
+      projectId: pid,
+      nodes: [{ node_id: "file:src/auth/login.ts", node_type: "file", path_or_name: "src/auth/login.ts", content_hash: "1" }],
+      edges: [],
+      changed_at: late.item.created_at - 60_000
+    });
+    expect(old.stale_memories_marked).toBe(0);
+
+    // Review clears it (REST route), update resets it
+    const res = await exports.default.fetch(`http://example.com/api/${pid}/memory/${dirMem.item.id}/review`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ still_valid: true, note: "Hâlâ geçerli" })
+    });
+    expect(res.status).toBe(200);
+    const reviewed = await res.json<{ item: { staleness_status: string; review_note: string; reviewed_at: number } }>();
+    expect(reviewed.item.staleness_status).toBe("fresh");
+    expect(reviewed.item.review_note).toBe("Hâlâ geçerli");
+    const upd = await stub.updateMemoryItem({ projectId: pid, id: globMem.item.id, content: "Göçler IF NOT EXISTS ile idempotent yazılmalı" });
+    expect(upd?.staleness_status).toBe("fresh");
+    const retired = await stub.reviewMemoryItem({ projectId: pid, id: late.item.id, still_valid: false, note: "auth akışı değişti" });
+    expect(retired?.status).toBe("superseded");
+
+    // Two agents superseding the same rule: the second one must re-read
+    const a = await stub.memorySave({ projectId: pid, category: "convention", content: "v2 kuralı", supersedes_id: ownMem.item.id });
+    expect(a.item.status).toBe("active");
+    const conflict = await exports.default.fetch(`http://example.com/api/${pid}/memory`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ category: "convention", content: "çelişen v2 kuralı", supersedes_id: ownMem.item.id })
+    });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json<{ error: string }>()).error).toMatch(/zaten .*değiştirilmiş/);
+    const actives = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM memory_items WHERE content LIKE '%v2 kuralı%' AND status = 'active'");
+    expect(actives[0]?.cnt).toBe(1);
   });
 });
