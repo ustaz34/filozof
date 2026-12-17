@@ -2,7 +2,8 @@ import { AgentBrainConfigSchema } from "@agent-brain/shared";
 import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { foldForSearch, rankMemoriesLexically } from "../src/memory/vector.js";
+import { foldForSearch } from "@agent-brain/shared";
+import { rankMemoriesLexically } from "../src/memory/vector.js";
 import { FakeAi, FakeVectorize, injectVectorBindings, readRows } from "./helpers/fake-vector.js";
 
 function testConfig(projectId: string) {

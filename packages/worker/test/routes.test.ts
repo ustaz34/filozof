@@ -283,3 +283,79 @@ describe("#49 request robustness", () => {
     expect(overloaded.status).toBe(503);
   });
 });
+
+describe("#42 worker word search uses the shared fold/tokenizer", () => {
+  it("rankMemoriesLexically / rankCodeNodesLexically match shared foldForSearch semantics", async () => {
+    const { rankMemoriesLexically, rankCodeNodesLexically } = await import("../src/memory/vector.js");
+    const mod = (await import("../src/memory/vector.js")) as Record<string, unknown>;
+    expect(mod.foldForSearch).toBeUndefined(); // no worker-local duplicate left
+
+    const item = {
+      id: "m1",
+      category: "architecture",
+      scope: "global",
+      content: "Straße adresi ödeme_akışı içinde normalize edilir",
+      status: "active",
+      created_at: 1
+    } as unknown as Parameters<typeof rankMemoriesLexically>[0][number];
+    // shared fold maps ß -> ss; the old worker copy did not
+    expect(rankMemoriesLexically([item], "STRASSE", 5)).toHaveLength(1);
+    expect(rankMemoriesLexically([item], "ODEME_AKISI", 5)).toHaveLength(1);
+
+    const node = {
+      node_id: "n1",
+      node_type: "file",
+      path_or_name: "src/pages/İadeTalebi.tsx",
+      summary: null,
+      exports_json: null,
+      updated_at: 1
+    } as unknown as Parameters<typeof rankCodeNodesLexically>[0][number];
+    expect(rankCodeNodesLexically([node], "iadetalebi", 5)).toHaveLength(1);
+  });
+});
+
+describe("#39 landing staleness spares the lander's own and newer memories", () => {
+  it("completeLanding passes changed_at=entry.created_at and actor_ids=[session, task]", async () => {
+    const { runInDurableObject } = await import("cloudflare:test");
+    const projectId = "stale-landing-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec("INSERT INTO project_meta (key, value, updated_at) VALUES ('latest_main_sha', 'base0', 1)");
+    });
+    const save = async (content: string, created_by: string) => {
+      const r = await stub.memorySave({ projectId, category: "architecture", content, created_by, related_files: ["src/a.ts"] });
+      if (!r.ok) throw new Error(r.error);
+      return r.item.id;
+    };
+    const other = await save("Diğer ajanın eski notu a.ts hakkında", "other-session");
+    const mine = await save("İnen oturumun kendi notu a.ts hakkında", "lander");
+    const myTask = await save("Görevin notu a.ts hakkında", "task-L");
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec("UPDATE memory_items SET created_at = 1000");
+    });
+
+    const acq = await stub.acquireLandingToken({
+      projectId, session_id: "lander", task_id: "task-L", lane_id: "web", base_sha: "base0", changed_files: ["src/a.ts"]
+    });
+    expect(acq.status).toBe("token_granted");
+    const after = await save("Başka ajanın iniş sırasında yazdığı yeni not", "other-session-2");
+
+    const done = await stub.completeLanding({
+      projectId, queue_id: acq.queue_id, status: "landed", landed_sha: "new1sha", session_id: "lander"
+    });
+    expect(done.ok ?? true).toBeTruthy();
+
+    const status = await runInDurableObject(stub, async (_i, state) =>
+      Object.fromEntries(
+        state.storage.sql
+          .exec<{ id: string; staleness_status: string }>("SELECT id, staleness_status FROM memory_items")
+          .toArray()
+          .map((r) => [r.id, r.staleness_status])
+      )
+    );
+    expect(status[other]).toBe("stale_review_needed");
+    expect(status[mine]).toBe("fresh");
+    expect(status[myTask]).toBe("fresh");
+    expect(status[after]).toBe("fresh");
+  });
+});
