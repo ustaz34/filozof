@@ -224,7 +224,10 @@ export const CodeEdgeTypeSchema = z.enum([
   "touches_table",
   "calls_endpoint",
   "emits_event",
-  "in_flow"
+  "in_flow",
+  // file -> endpoint it defines: supabase/functions/<name>/index.ts -> endpoint:functions/<name>,
+  // CREATE FUNCTION in a .sql file -> endpoint:rpc/<name>
+  "implements"
 ]);
 export type CodeEdgeType = z.infer<typeof CodeEdgeTypeSchema>;
 
