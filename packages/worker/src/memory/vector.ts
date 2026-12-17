@@ -242,6 +242,27 @@ export async function searchCodeMapVectors(
 }
 
 /**
+ * Turkish-aware folding for lexical matching (#42). Local copy until the shared
+ * `foldForSearch` lands in @agent-brain/shared; keep the same name and semantics so the
+ * merge can switch imports without behaviour change.
+ * - NFKC first (compatibility forms such as full-width letters),
+ * - toLocaleLowerCase("tr") so `İ` -> `i` and `I` -> `ı` (plain toLowerCase turns `İ` into `i̇`),
+ * - strip combining marks (ç ğ ö ş ü â î û -> c g o s u a i u, `i̇` -> `i`),
+ * - fold dotless `ı` to `i` so "ISSUE", "issue", "ıssue" and "İşlem"/"islem" all meet.
+ */
+export function foldForSearch(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLocaleLowerCase("tr")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\u0131/g, "i")
+    .normalize("NFC");
+}
+
+const LEXICAL_TOKEN_SPLIT = /[\s,.;:!?()[\]{}"'`/\\+-]+/;
+
+/**
  * Fast lexical fallback & zero-latency consistency merger for newly written items
  * before Vectorize's async mutation queue settles (or in offline local tests).
  */
@@ -250,17 +271,15 @@ export function rankMemoriesLexically(
   query: string,
   limit: number
 ): Array<MemoryItem & { score: number }> {
-  const normalizedQuery = query.toLowerCase().trim();
+  const normalizedQuery = foldForSearch(query).trim();
   if (!normalizedQuery) {
     return items.slice(0, limit).map((item) => ({ ...item, score: 1 }));
   }
-  const tokens = normalizedQuery
-    .split(/[\s,.;:!?()[\]{}"'`/\\+-]+/)
-    .filter((t) => t.length >= 2);
+  const tokens = normalizedQuery.split(LEXICAL_TOKEN_SPLIT).filter((t) => t.length >= 2);
 
   const scored = items
     .map((item) => {
-      const hay = `${item.category} ${item.scope} ${item.content}`.toLowerCase();
+      const hay = foldForSearch(`${item.category} ${item.scope} ${item.content}`);
       let hits = 0;
       if (hay.includes(normalizedQuery)) {
         hits += 3;
@@ -284,17 +303,17 @@ export function rankCodeNodesLexically(
   query: string,
   limit: number
 ): Array<{ node: CodeNodeRecord; score: number }> {
-  const normalizedQuery = query.toLowerCase().trim();
+  const normalizedQuery = foldForSearch(query).trim();
   if (!normalizedQuery) {
     return nodes.slice(0, limit).map((node) => ({ node, score: 1 }));
   }
-  const tokens = normalizedQuery
-    .split(/[\s,.;:!?()[\]{}"'`/\\+-]+/)
-    .filter((t) => t.length >= 2);
+  const tokens = normalizedQuery.split(LEXICAL_TOKEN_SPLIT).filter((t) => t.length >= 2);
 
   const scored = nodes
     .map((node) => {
-      const hay = `${node.node_type} ${node.path_or_name} ${node.summary ?? ""} ${node.exports_json ?? ""}`.toLowerCase();
+      const hay = foldForSearch(
+        `${node.node_type} ${node.path_or_name} ${node.summary ?? ""} ${node.exports_json ?? ""}`
+      );
       let hits = 0;
       if (hay.includes(normalizedQuery)) hits += 3;
       for (const tok of tokens) {
