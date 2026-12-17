@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -447,22 +447,81 @@ export function fetchRebaseAndPushMain(
   return { landedSha };
 }
 
-export function runShellCommand(command: string, cwd: string = process.cwd()): {
+/** How much of a command's output is kept in memory for error reports (the rest is only streamed). */
+export const SHELL_OUTPUT_TAIL_BYTES = 64 * 1024;
+
+export interface ShellCommandResult {
   ok: boolean;
   exitCode: number;
+  signal: NodeJS.Signals | null;
+  /** Last SHELL_OUTPUT_TAIL_BYTES of interleaved stdout+stderr. */
   output: string;
-} {
-  const result = spawnSync(command, {
-    cwd,
-    shell: true,
-    encoding: "utf8",
-    stdio: "pipe"
-  });
+  /** True when earlier output was dropped from `output` (it was still streamed). */
+  truncated: boolean;
+}
 
-  const combined = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-  return {
-    ok: result.status === 0,
-    exitCode: result.status ?? 1,
-    output: combined
-  };
+/**
+ * Runs a shell command (lane test, typecheck, deploy). Output is streamed to this terminal as it
+ * arrives (echo, default on) and only a bounded tail is kept, so there is no maxBuffer kill:
+ * spawnSync's 1 MiB default killed passing test runs
+ * (https://nodejs.org/api/child_process.html#child_processspawnsynccommand-args-options).
+ * The exit code is the process's own; a signal death counts as failure.
+ */
+export function runShellCommand(
+  command: string,
+  cwd: string = process.cwd(),
+  options: { echo?: boolean; tailBytes?: number; env?: NodeJS.ProcessEnv } = {}
+): Promise<ShellCommandResult> {
+  const echo = options.echo ?? true;
+  const tailBytes = options.tailBytes ?? SHELL_OUTPUT_TAIL_BYTES;
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let kept = 0;
+    let truncated = false;
+    const keep = (chunk: Buffer) => {
+      chunks.push(chunk);
+      kept += chunk.length;
+      while (kept > tailBytes && chunks.length > 0) {
+        const first = chunks[0]!;
+        const excess = kept - tailBytes;
+        if (first.length <= excess) {
+          chunks.shift();
+          kept -= first.length;
+        } else {
+          chunks[0] = first.subarray(excess);
+          kept -= excess;
+        }
+        truncated = true;
+      }
+    };
+    const child = spawn(command, {
+      cwd,
+      shell: true,
+      env: options.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (echo) process.stdout.write(chunk);
+      keep(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (echo) process.stderr.write(chunk);
+      keep(chunk);
+    });
+    let spawnError: Error | null = null;
+    child.on("error", (err) => {
+      spawnError = err;
+    });
+    child.on("close", (code, signal) => {
+      if (spawnError) keep(Buffer.from(`\n${spawnError.message}\n`));
+      const exitCode = code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1);
+      resolve({
+        ok: code === 0 && !spawnError,
+        exitCode,
+        signal: signal ?? null,
+        output: Buffer.concat(chunks).toString("utf8"),
+        truncated
+      });
+    });
+  });
 }

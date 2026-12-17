@@ -167,12 +167,11 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
     const deployCmd = fs.existsSync(path.join(cwd, "packages", "worker", "wrangler.jsonc"))
       ? "pnpm run deploy"
       : "npx wrangler deploy";
-    const deployRes = runShellCommand(deployCmd, cwd);
+    // Output is streamed live; only the tail is kept (enough to find the workers.dev URL).
+    const deployRes = await runShellCommand(deployCmd, cwd);
     if (!deployRes.ok) {
-      console.error(deployRes.output);
       throw new Error(`Cloudflare deploy başarısız oldu (exit=${deployRes.exitCode}).`);
     }
-    console.log(deployRes.output);
 
     const urlMatch = /https:\/\/[a-zA-Z0-9._-]+\.workers\.dev/.exec(deployRes.output);
     if (urlMatch && !workerUrl) {
@@ -778,10 +777,11 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
     // 1. Run lane test command(s) in parallel without holding the Landing Token
     for (const cmd of classification.testCommands) {
       console.log(`[agent-brain] Şerit testi çalıştırılıyor: ${cmd}`);
-      const res = runShellCommand(cmd, cwd);
+      const res = await runShellCommand(cmd, cwd);
       if (!res.ok) {
-        console.error(res.output);
-        throw new Error(`Şerit testi başarısız oldu (exit=${res.exitCode}): ${cmd}`);
+        throw new Error(
+          `Şerit testi başarısız oldu (exit=${res.exitCode}${res.signal ? `, sinyal=${res.signal}` : ""}): ${cmd}`
+        );
       }
       console.log(`[agent-brain] Şerit testi geçti: ${cmd}`);
     }
@@ -1135,9 +1135,8 @@ async function cmdPublishSkeleton(
         : "npx tsc --noEmit";
   if (!flags["skip-typecheck"]) {
     console.log(`[agent-brain] İskelet tip kontrolü çalıştırılıyor: ${typecheckCmd}`);
-    const tc = runShellCommand(typecheckCmd, cwd);
+    const tc = await runShellCommand(typecheckCmd, cwd);
     if (!tc.ok) {
-      console.error(tc.output);
       throw new Error(`İskelet tip kontrolü başarısız oldu (exit=${tc.exitCode}).`);
     }
   }
