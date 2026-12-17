@@ -19,6 +19,8 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): string {
 export interface WsAttachment {
   authenticated: boolean;
   projectId?: string;
+  /** Authenticated with DASHBOARD_TOKEN (human reviewer), not BRAIN_API_KEY (#32). */
+  human?: boolean;
 }
 
 export async function gzipCompress(text: string): Promise<Uint8Array> {

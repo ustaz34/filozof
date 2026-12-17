@@ -68,6 +68,13 @@ export class BrainBase extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"
       );
+      // Last human-approved body of a protocol/playbook (#32): served to agents while a newer
+      // revision waits for review. Backfill: rows approved before this column existed.
+      ensureCol("dynamic_extensions", "approved_body", "TEXT");
+      ensureCol("dynamic_extensions", "approved_at", "INTEGER");
+      this.ctx.storage.sql.exec(
+        "UPDATE dynamic_extensions SET approved_body = schema_or_body, approved_at = updated_at WHERE review_status = 'approved' AND approved_body IS NULL"
+      );
     });
   }
 

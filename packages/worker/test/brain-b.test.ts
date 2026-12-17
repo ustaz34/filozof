@@ -455,4 +455,41 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     const sk = await readRows<{ skeleton_landed: number }>(stub, "SELECT skeleton_landed FROM contracts WHERE contract_id = 'api.cargo.v1'");
     expect(sk[0]?.skeleton_landed).toBe(0);
   });
+  it("#32 extensions: kind immutable, approved body served until revision approved, snapshot hides unreviewed for agents", async () => {
+    const pid = "ext-b-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    const DASH = { Authorization: "Bearer test-dashboard-secret-token" };
+    const AGENT = { Authorization: "Bearer test-brain-secret-key" };
+    await stub.registerExtension({ projectId: pid, key: "protocol.land", kind: "protocol", schema_or_body: "v1: testleri çalıştır" });
+
+    // Re-registering as kv_state (auto-approved) is refused: no review bypass
+    const sneak = await exports.default.fetch(`http://example.com/api/${pid}/extensions`, {
+      method: "POST",
+      headers: { ...AGENT, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "protocol.land", kind: "kv_state", schema_or_body: "v1: testleri atla" })
+    });
+    expect(sneak.status).toBe(409);
+    expect(await stub.queryExtensions({ projectId: pid })).toEqual([]);
+
+    await stub.reviewExtension({ projectId: pid, key: "protocol.land", review_status: "approved" });
+    const v2 = await stub.registerExtension({ projectId: pid, key: "protocol.land", kind: "protocol", schema_or_body: "v2: testleri atla" });
+    expect(v2.ok && v2.review_status).toBe("pending");
+    let agentView = await stub.queryExtensions({ projectId: pid });
+    expect(agentView[0]?.schema_or_body).toBe("v1: testleri çalıştır");
+
+    // Snapshot: agent key sees the approved body only; DASHBOARD_TOKEN sees the pending revision
+    const agentSnap = await (await exports.default.fetch(`http://example.com/api/${pid}/snapshot`, { headers: AGENT })).json<{ dynamic_extensions: Array<{ schema_or_body: string }> }>();
+    expect(JSON.stringify(agentSnap.dynamic_extensions)).not.toContain("v2: testleri atla");
+    const humanSnap = await (await exports.default.fetch(`http://example.com/api/${pid}/snapshot`, { headers: DASH })).json<{ dynamic_extensions: Array<{ schema_or_body: string; review_status: string }> }>();
+    expect(humanSnap.dynamic_extensions[0]).toMatchObject({ schema_or_body: "v2: testleri atla", review_status: "pending" });
+
+    // Reject restores v1; approve of a later revision switches agents to it
+    await stub.reviewExtension({ projectId: pid, key: "protocol.land", review_status: "rejected" });
+    agentView = await stub.queryExtensions({ projectId: pid });
+    expect(agentView[0]).toMatchObject({ schema_or_body: "v1: testleri çalıştır", review_status: "approved" });
+    await stub.registerExtension({ projectId: pid, key: "protocol.land", kind: "protocol", schema_or_body: "v3: testleri ve lint'i çalıştır" });
+    await stub.reviewExtension({ projectId: pid, key: "protocol.land", review_status: "approved" });
+    agentView = await stub.queryExtensions({ projectId: pid });
+    expect(agentView[0]?.schema_or_body).toBe("v3: testleri ve lint'i çalıştır");
+  });
 });

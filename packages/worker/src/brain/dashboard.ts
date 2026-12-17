@@ -164,7 +164,15 @@ export class ProjectBrainDO extends BrainLanding {
   // 8. Dashboard Snapshot & WebSocket Hibernation API
   // ---------------------------------------------------------------------------
 
-  async getDashboardSnapshot(projectId?: string): Promise<DashboardSnapshot> {
+  /**
+   * `include_unreviewed` (#32): only a caller proven to hold DASHBOARD_TOKEN (the human reviewer)
+   * sees pending/rejected protocol and playbook bodies; everyone else (BRAIN_API_KEY = agents)
+   * gets the agent view: approved bodies and kv_state only.
+   */
+  async getDashboardSnapshot(
+    projectId?: string,
+    opts: { include_unreviewed?: boolean } = {}
+  ): Promise<DashboardSnapshot> {
     const pid = this.ensureProjectId(projectId);
     const now = Date.now();
 
@@ -224,9 +232,7 @@ export class ProjectBrainDO extends BrainLanding {
       upgrade_proposals: this.ctx.storage.sql
         .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals ORDER BY created_at DESC LIMIT 30")
         .toArray(),
-      dynamic_extensions: this.ctx.storage.sql
-        .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC LIMIT 50")
-        .toArray(),
+      dynamic_extensions: (await this.queryExtensions({ include_unreviewed: opts.include_unreviewed === true })).slice(0, 50),
       wake_targets: this.ctx.storage.sql
         .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 ORDER BY created_at DESC LIMIT 30")
         .toArray(),
@@ -246,9 +252,12 @@ export class ProjectBrainDO extends BrainLanding {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server, ["dashboard"]);
+      // Header-authenticated upgrades can't tell DASHBOARD_TOKEN from BRAIN_API_KEY here, so they
+      // get the agent view; the dashboard authenticates with an AUTH frame (human below).
       server.serializeAttachment({
         authenticated: preAuthed,
-        projectId
+        projectId,
+        human: false
       } satisfies WsAttachment);
 
       if (preAuthed) {
@@ -279,11 +288,13 @@ export class ProjectBrainDO extends BrainLanding {
             this.env.BRAIN_API_KEY
           );
           if (ok) {
+            const human = await verifyDashboardTokenValue(parsed.token, this.env.DASHBOARD_TOKEN, undefined);
             ws.serializeAttachment({
               authenticated: true,
-              projectId: att.projectId
+              projectId: att.projectId,
+              human
             } satisfies WsAttachment);
-            const snap = await this.getDashboardSnapshot(att.projectId);
+            const snap = await this.getDashboardSnapshot(att.projectId, { include_unreviewed: human });
             ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
             return;
           }
@@ -295,7 +306,7 @@ export class ProjectBrainDO extends BrainLanding {
       if (parsed.type === "PING") {
         ws.send(JSON.stringify({ type: "PONG", timestamp: Date.now() } satisfies WsMessage));
       } else if (parsed.type === "REQUEST_SNAPSHOT") {
-        const snap = await this.getDashboardSnapshot(att.projectId);
+        const snap = await this.getDashboardSnapshot(att.projectId, { include_unreviewed: att.human === true });
         ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
       }
     } catch {

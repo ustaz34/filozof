@@ -126,7 +126,13 @@ async function handleRestApi(
 
   try {
     if (request.method === "GET" && subPath === "snapshot") {
-      return jsonResponse(await stub.getDashboardSnapshot(projectId));
+      // Unreviewed protocol/playbook bodies only for DASHBOARD_TOKEN, not BRAIN_API_KEY (#32)
+      const human = await verifyDashboardTokenValue(
+        extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token"),
+        env.DASHBOARD_TOKEN,
+        undefined
+      );
+      return jsonResponse(await stub.getDashboardSnapshot(projectId, { include_unreviewed: human }));
     }
 
     if (request.method === "GET" && subPath === "radar") {
@@ -514,7 +520,8 @@ async function handleRestApi(
           created_by_task: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.registerExtension({ projectId, ...body }));
+      const ext = await stub.registerExtension({ projectId, ...body });
+      return jsonResponse(ext, ext.ok ? 200 : 409);
     }
 
     if (request.method === "GET" && subPath === "extensions") {
