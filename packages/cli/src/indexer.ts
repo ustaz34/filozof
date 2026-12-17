@@ -1231,3 +1231,293 @@ export function scanProjectCodeGraph(options: {
     next_cache: nextCache
   };
 }
+
+// ---------------------------------------------------------------------------------------------
+// #17 Chunked graph sync. A full scan of a large repo (Loop: ~17k files, ~61k edges, ~15 MB of
+// JSON) used to go out as one POST /graph/sync, which the worker parses (128 MB isolate memory),
+// re-serialises to the Durable Object over RPC (32 MiB serialized limit) and then embeds file by
+// file. Limits (checked 2026-12-17):
+//   https://developers.cloudflare.com/workers/platform/limits/  request body 100 MB (Free/Pro),
+//     128 MB memory per isolate, subrequests 50/invocation (Free) or 10,000 (Paid)
+//   https://developers.cloudflare.com/workers/runtime-apis/rpc/  "maximum serialized RPC limit is
+//     32 MiB"
+//   https://developers.cloudflare.com/durable-objects/platform/limits/  30 s CPU per incoming
+//     request (reset per request), no wall-clock limit while the caller stays connected
+// Chunks are capped at 1 MiB of JSON (1% of the body limit, 3% of the RPC limit, a few MB of
+// parsed objects) and 25 changed files: the worker makes two binding calls per changed file
+// (Workers AI embedding + Vectorize upsert); the limits page does not say whether binding calls
+// count as subrequests, so 25 x 2 = 50 stays inside the Free plan's 50 even if they do.
+// `--chunk-files` raises the file cap on Paid plans.
+//
+// Worker semantics this relies on (packages/worker/src/brain/code-graph.ts syncCodeGraph): nodes
+// whose content_hash is unchanged are skipped; outgoing edges are replaced only for nodes changed
+// in that request; every edge in the request is upserted; deleted_paths removes file nodes and
+// their edges. So each chunk carries whole files (file node + every outgoing edge + the
+// table/endpoint/flow nodes those edges point to), deleted_paths goes once (first chunk), and a
+// chunk that is re-sent after a timeout or a crash is idempotent.
+// ---------------------------------------------------------------------------------------------
+
+export const GRAPH_SYNC_MAX_FILES = 25;
+export const GRAPH_SYNC_MAX_BYTES = 1024 * 1024;
+export const GRAPH_SYNC_TIMEOUT_MS = 120_000;
+
+export interface GraphSyncChunk {
+  nodes: ScannedNode[];
+  edges: ScannedEdge[];
+  deleted_paths: string[];
+  /** Repo paths of the file nodes in this chunk. */
+  files: string[];
+}
+
+export function buildGraphSyncChunks(
+  scan: Pick<CodeGraphScanResult, "nodes" | "edges" | "deleted_paths">,
+  options: { maxFiles?: number; maxBytes?: number } = {}
+): GraphSyncChunk[] {
+  const maxFiles = Math.max(1, Math.floor(options.maxFiles ?? GRAPH_SYNC_MAX_FILES));
+  const maxBytes = Math.max(1024, Math.floor(options.maxBytes ?? GRAPH_SYNC_MAX_BYTES));
+  const nodeById = new Map(scan.nodes.map((n) => [n.node_id, n]));
+  const edgesFrom = new Map<string, ScannedEdge[]>();
+  for (const e of scan.edges) {
+    const list = edgesFrom.get(e.from_node);
+    if (list) list.push(e);
+    else edgesFrom.set(e.from_node, [e]);
+  }
+
+  const chunks: GraphSyncChunk[] = [];
+  const placedNodes = new Set<string>();
+  const placedEdgeSources = new Set<string>();
+  let cur: GraphSyncChunk | null = null;
+  let curBytes = 0;
+  let curNodeIds = new Set<string>();
+  const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8") + 1;
+  const startChunk = () => {
+    cur = { nodes: [], edges: [], deleted_paths: [], files: [] };
+    curBytes = 64;
+    curNodeIds = new Set();
+    chunks.push(cur);
+    return cur;
+  };
+
+  for (const fileNode of scan.nodes) {
+    if (fileNode.node_type !== "file") continue;
+    const outgoing = edgesFrom.get(fileNode.node_id) ?? [];
+    const referenced: ScannedNode[] = [];
+    const seen = new Set<string>();
+    for (const e of outgoing) {
+      const target = nodeById.get(e.to_node);
+      if (target && target.node_type !== "file" && !seen.has(target.node_id)) {
+        seen.add(target.node_id);
+        referenced.push(target);
+      }
+    }
+    const fixedBytes = jsonBytes(fileNode) + outgoing.reduce((s, e) => s + jsonBytes(e), 0);
+    const extraBytes = (c: Set<string>) =>
+      referenced.reduce((s, n) => s + (c.has(n.node_id) ? 0 : jsonBytes(n)), 0);
+
+    let chunk: GraphSyncChunk = cur ?? startChunk();
+    if (
+      chunk.files.length > 0 &&
+      (chunk.files.length >= maxFiles || curBytes + fixedBytes + extraBytes(curNodeIds) > maxBytes)
+    ) {
+      chunk = startChunk();
+    }
+    curBytes += fixedBytes + extraBytes(curNodeIds);
+    chunk.nodes.push(fileNode);
+    for (const n of referenced) {
+      if (curNodeIds.has(n.node_id)) continue;
+      curNodeIds.add(n.node_id);
+      chunk.nodes.push(n);
+      placedNodes.add(n.node_id);
+    }
+    chunk.edges.push(...outgoing);
+    chunk.files.push(fileNode.path_or_name);
+    placedNodes.add(fileNode.node_id);
+    placedEdgeSources.add(fileNode.node_id);
+  }
+
+  // Leftovers (not produced by the scanner today): unreferenced non-file nodes, edges whose
+  // source is not a file node of this scan. They ride along with the first chunk.
+  const leftoverNodes = scan.nodes.filter((n) => !placedNodes.has(n.node_id));
+  const leftoverEdges = scan.edges.filter((e) => !placedEdgeSources.has(e.from_node));
+  if (chunks.length === 0 && (leftoverNodes.length > 0 || leftoverEdges.length > 0 || scan.deleted_paths.length > 0)) {
+    startChunk();
+  }
+  if (chunks.length > 0) {
+    const first = chunks[0]!;
+    first.nodes.push(...leftoverNodes);
+    first.edges.push(...leftoverEdges);
+    first.deleted_paths = [...scan.deleted_paths];
+  }
+  return chunks;
+}
+
+export interface GraphSyncResponse {
+  upserted_nodes: number;
+  skipped_unchanged: number;
+  upserted_edges: number;
+  deleted_nodes: number;
+  stale_memories_marked: number;
+  vector_indexed: number;
+}
+
+export interface GraphSyncTotals extends GraphSyncResponse {
+  chunks_sent: number;
+  chunks_total: number;
+  retries: number;
+  /** True when the worker rejected the "implements" edge type (deployed before #6) and those edges were left out. */
+  implements_dropped: boolean;
+}
+
+/** Thrown by sendGraphSyncChunks; `totals` holds what the chunks before the failing one achieved. */
+export class GraphSyncError extends Error {
+  constructor(
+    message: string,
+    readonly totals: GraphSyncTotals,
+    readonly cause?: unknown
+  ) {
+    super(message);
+    this.name = "GraphSyncError";
+  }
+}
+
+function errorStatus(err: unknown): number | null {
+  const s = (err as { status?: unknown } | null)?.status;
+  return typeof s === "number" ? s : null;
+}
+
+function isSchemaRejection(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /"code":\s*"invalid_/.test(msg) || /"code":\s*"too_/.test(msg);
+}
+
+/** Old worker (before #6): its CodeEdgeTypeSchema has no "implements". */
+function isImplementsRejection(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return isSchemaRejection(err) && msg.includes('"edge_type"') && !msg.includes('"implements"');
+}
+
+/** Network errors, timeouts, 408/429/5xx and worker-side failures (the worker answers 400 for
+ *  any thrown error, e.g. a Workers AI hiccup) are retried; auth/not-found/schema errors are not. */
+export function isRetryableSyncError(err: unknown): boolean {
+  const status = errorStatus(err);
+  if (status === 401 || status === 403 || status === 404 || status === 413) return false;
+  if (isSchemaRejection(err)) return false;
+  return true;
+}
+
+export async function sendGraphSyncChunks(
+  chunks: GraphSyncChunk[],
+  send: (body: { nodes: ScannedNode[]; edges: ScannedEdge[]; deleted_paths: string[] }) => Promise<GraphSyncResponse>,
+  options: {
+    /** Attempts per chunk (first try included). */
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    onChunkDone?: (chunk: GraphSyncChunk, index: number, info: { implementsDropped: boolean }) => void;
+    onRetry?: (index: number, attempt: number, delayMs: number, err: unknown) => void;
+  } = {}
+): Promise<GraphSyncTotals> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 6);
+  const baseDelay = options.baseDelayMs ?? 1000;
+  const maxDelay = options.maxDelayMs ?? 30_000;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const totals: GraphSyncTotals = {
+    upserted_nodes: 0,
+    skipped_unchanged: 0,
+    upserted_edges: 0,
+    deleted_nodes: 0,
+    stale_memories_marked: 0,
+    vector_indexed: 0,
+    chunks_sent: 0,
+    chunks_total: chunks.length,
+    retries: 0,
+    implements_dropped: false
+  };
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    let attempt = 0;
+    for (;;) {
+      attempt++;
+      const dropImplements = totals.implements_dropped && chunk.edges.some((e) => e.edge_type === "implements");
+      const edges = dropImplements ? chunk.edges.filter((e) => e.edge_type !== "implements") : chunk.edges;
+      try {
+        const res = await send({ nodes: chunk.nodes, edges, deleted_paths: chunk.deleted_paths });
+        totals.upserted_nodes += res.upserted_nodes ?? 0;
+        totals.skipped_unchanged += res.skipped_unchanged ?? 0;
+        totals.upserted_edges += res.upserted_edges ?? 0;
+        totals.deleted_nodes += res.deleted_nodes ?? 0;
+        totals.stale_memories_marked += res.stale_memories_marked ?? 0;
+        totals.vector_indexed += res.vector_indexed ?? 0;
+        totals.chunks_sent++;
+        options.onChunkDone?.(chunk, i, { implementsDropped: dropImplements });
+        break;
+      } catch (err) {
+        if (!totals.implements_dropped && !dropImplements && isImplementsRejection(err) &&
+            chunk.edges.some((e) => e.edge_type === "implements")) {
+          totals.implements_dropped = true;
+          attempt--; // not a transient failure; resend at once without those edges
+          continue;
+        }
+        if (attempt >= maxAttempts || !isRetryableSyncError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new GraphSyncError(
+            `Kod grafı parçası ${i + 1}/${chunks.length} ${attempt} denemede gönderilemedi: ${msg}`,
+            totals,
+            err
+          );
+        }
+        const delay = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1)) * (0.75 + Math.random() * 0.5);
+        totals.retries++;
+        options.onRetry?.(i, attempt, Math.round(delay), err);
+        await sleep(delay);
+      }
+    }
+  }
+  return totals;
+}
+
+/**
+ * Cache to persist while chunks are still in flight: unchanged files keep their new entry, files
+ * waiting to be sent keep their previous entry (or none), deleted files stay until the chunk that
+ * deletes them succeeds. A run that stops half way therefore re-sends exactly the unsent files.
+ */
+export function initialProgressCache(
+  previous: Record<string, IndexCacheEntry | string>,
+  scan: Pick<CodeGraphScanResult, "nodes" | "deleted_paths" | "next_cache">
+): IndexCache {
+  const prev = normalizeIndexCache(previous);
+  const progress: IndexCache = { ...scan.next_cache };
+  for (const n of scan.nodes) {
+    if (n.node_type !== "file") continue;
+    if (prev[n.path_or_name]) progress[n.path_or_name] = prev[n.path_or_name]!;
+    else delete progress[n.path_or_name];
+  }
+  for (const d of scan.deleted_paths) {
+    if (prev[d]) progress[d] = prev[d]!;
+  }
+  return progress;
+}
+
+/** Marks a successfully sent chunk in the progress cache. Files whose "implements" edges had to be
+ *  left out (old worker) are not marked, so they are sent again once the worker is updated. */
+export function applySentChunk(
+  progress: IndexCache,
+  chunk: GraphSyncChunk,
+  nextCache: IndexCache,
+  info: { implementsDropped: boolean } = { implementsDropped: false }
+): void {
+  const skip = new Set<string>();
+  if (info.implementsDropped) {
+    for (const e of chunk.edges) {
+      if (e.edge_type === "implements") skip.add(e.from_node.replace(/^file:/, ""));
+    }
+  }
+  for (const f of chunk.files) {
+    if (skip.has(f)) continue;
+    const entry = nextCache[f];
+    if (entry) progress[f] = entry;
+  }
+  for (const d of chunk.deleted_paths) delete progress[d];
+}

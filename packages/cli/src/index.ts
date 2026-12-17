@@ -19,7 +19,17 @@ import {
 import { runClaudeChannelBridge } from "./channel.js";
 import { BrainClient } from "./client.js";
 import { detectProjectLanes, inferProjectSlug } from "./detect.js";
-import { scanProjectCodeGraph } from "./indexer.js";
+import {
+  applySentChunk,
+  buildGraphSyncChunks,
+  GRAPH_SYNC_TIMEOUT_MS,
+  GraphSyncError,
+  type GraphSyncTotals,
+  type IndexCacheEntry,
+  initialProgressCache,
+  scanProjectCodeGraph,
+  sendGraphSyncChunks
+} from "./indexer.js";
 import { mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
 import {
   applyPatchText,
@@ -1059,10 +1069,10 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
 
   const cacheDir = path.join(cwd, ".agent-brain-local");
   const cachePath = path.join(cacheDir, "index-cache.json");
-  let prevCache: Record<string, string> = {};
+  let prevCache: Record<string, IndexCacheEntry | string> = {};
   if (!full && fs.existsSync(cachePath)) {
     try {
-      prevCache = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Record<string, string>;
+      prevCache = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Record<string, IndexCacheEntry | string>;
     } catch {
       prevCache = {};
     }
@@ -1098,17 +1108,68 @@ async function cmdIndex(flags: Record<string, string | boolean>): Promise<void> 
     return;
   }
 
-  const res = await client.syncCodeGraph({
-    nodes: scanned.nodes,
-    edges: scanned.edges,
-    deleted_paths: scanned.deleted_paths
-  });
+  // #17: whole files per chunk, retries with backoff, per-request timeout; the cache records
+  // only chunks the worker accepted, so an interrupted run resumes with the unsent files.
+  const chunkFiles = typeof flags["chunk-files"] === "string" ? Number(flags["chunk-files"]) : undefined;
+  if (chunkFiles !== undefined && (!Number.isFinite(chunkFiles) || chunkFiles < 1)) {
+    throw new Error("--chunk-files pozitif bir sayı olmalı.");
+  }
+  const chunks = buildGraphSyncChunks(scanned, { maxFiles: chunkFiles });
+  const progress = initialProgressCache(prevCache, scanned);
+  let lastWrite = 0;
+  const writeCache = (force: boolean) => {
+    if (!force && Date.now() - lastWrite < 5000) return;
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const tmp = `${cachePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(progress) + "\n", "utf8");
+    fs.renameSync(tmp, cachePath);
+    lastWrite = Date.now();
+  };
+  if (chunks.length > 1) {
+    console.log(
+      `[agent-brain] ${scanned.changed_files} değişen dosya ${chunks.length} parçada gönderilecek.`
+    );
+  }
 
-  fs.mkdirSync(cacheDir, { recursive: true });
-  fs.writeFileSync(cachePath, JSON.stringify(scanned.next_cache, null, 2) + "\n", "utf8");
+  let res: GraphSyncTotals;
+  try {
+    res = await sendGraphSyncChunks(
+      chunks,
+      (body) => client.syncCodeGraph(body, { timeoutMs: GRAPH_SYNC_TIMEOUT_MS }),
+      {
+        onChunkDone: (chunk, index, info) => {
+          applySentChunk(progress, chunk, scanned.next_cache, info);
+          writeCache(index === chunks.length - 1);
+          if (chunks.length > 1 && ((index + 1) % 20 === 0 || index === chunks.length - 1)) {
+            console.log(`[agent-brain] Parça ${index + 1}/${chunks.length} gönderildi.`);
+          }
+        },
+        onRetry: (index, attempt, delayMs, err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[agent-brain] Parça ${index + 1}/${chunks.length} başarısız (${attempt}. deneme), ${Math.round(delayMs / 1000)} sn sonra yeniden denenecek: ${msg}`
+          );
+        }
+      }
+    );
+  } catch (err) {
+    writeCache(true);
+    if (err instanceof GraphSyncError) {
+      throw new Error(
+        `${err.message}\n[agent-brain] ${err.totals.chunks_sent}/${err.totals.chunks_total} parça kaydedildi; 'agent-brain index' yeniden çalıştırılınca kalan dosyalardan devam eder.`
+      );
+    }
+    throw err;
+  }
+  writeCache(true);
 
+  if (res.implements_dropped) {
+    console.warn(
+      "[agent-brain] Uyarı: worker 'implements' kenar türünü tanımıyor (eski sürüm); bu kenarlar gönderilmedi. Worker güncellenince 'agent-brain index' bu dosyaları yeniden gönderir."
+    );
+  }
   console.log(
-    `[agent-brain] Kod grafı senkronize edildi: ${res.upserted_nodes} düğüm, ${res.upserted_edges} kenar, ${res.deleted_nodes} silinen, ${res.stale_memories_marked} bayat hafıza, ${res.vector_indexed} code_map vektörü.`
+    `[agent-brain] Kod grafı senkronize edildi (${res.chunks_sent} parça${res.retries ? `, ${res.retries} yeniden deneme` : ""}): ${res.upserted_nodes} düğüm, ${res.skipped_unchanged} değişmemiş, ${res.upserted_edges} kenar, ${res.deleted_nodes} silinen, ${res.stale_memories_marked} bayat hafıza, ${res.vector_indexed} code_map vektörü.`
   );
 }
 
@@ -1506,7 +1567,7 @@ Kullanım:
   agent-brain handoff <task-id> [--goal <metin>] [--next <adım>] [--profile <dir>]
   agent-brain resume <task-id> [--apply-patch]
   agent-brain land [--session <id>] [--task <id>] [--override-reason <metin>] [--dry-run]
-  agent-brain index [--full] [--files a.ts,b.ts]
+  agent-brain index [--full] [--files a.ts,b.ts] [--chunk-files 25]
   agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]
   agent-brain daemon [--task <id>]
   agent-brain channel [--task <id>]

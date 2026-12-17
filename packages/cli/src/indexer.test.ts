@@ -4,7 +4,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { listRepoFiles, scanProjectCodeGraph } from "./indexer.js";
+import http from "node:http";
+import { AgentBrainApiError, BrainClient } from "./client.js";
+import {
+  applySentChunk,
+  buildGraphSyncChunks,
+  type GraphSyncChunk,
+  GraphSyncError,
+  type GraphSyncResponse,
+  initialProgressCache,
+  isRetryableSyncError,
+  listRepoFiles,
+  type ScannedEdge,
+  type ScannedNode,
+  scanProjectCodeGraph,
+  sendGraphSyncChunks
+} from "./indexer.js";
 
 function makeTmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -486,6 +501,274 @@ describe("indexer — #6 SQL tabloları ve uygulayıcı uç noktalar", () => {
       assert.ok(edges.has("file:supabase/migrations/001_init.sql -> table:orders [touches_table]"));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/** In-memory model of the worker's syncCodeGraph (packages/worker/src/brain/code-graph.ts). */
+class FakeGraphWorker {
+  nodes = new Map<string, ScannedNode>();
+  edges = new Map<string, ScannedEdge>();
+  requests = 0;
+  sync(body: { nodes: ScannedNode[]; edges: ScannedEdge[]; deleted_paths: string[] }): GraphSyncResponse {
+    this.requests++;
+    const changed = new Set<string>();
+    let skipped = 0;
+    for (const n of body.nodes) {
+      const ex = this.nodes.get(n.node_id);
+      if (ex && n.content_hash && ex.content_hash === n.content_hash) {
+        skipped++;
+        continue;
+      }
+      this.nodes.set(n.node_id, n);
+      changed.add(n.node_id);
+    }
+    for (const [k, e] of this.edges) if (changed.has(e.from_node)) this.edges.delete(k);
+    for (const e of body.edges) this.edges.set(`${e.from_node}|${e.to_node}|${e.edge_type}`, e);
+    for (const d of body.deleted_paths) {
+      const id = `file:${d}`;
+      this.nodes.delete(id);
+      for (const [k, e] of this.edges) if (e.from_node === id || e.to_node === id) this.edges.delete(k);
+    }
+    return {
+      upserted_nodes: changed.size,
+      skipped_unchanged: skipped,
+      upserted_edges: body.edges.length,
+      deleted_nodes: body.deleted_paths.length,
+      stale_memories_marked: 0,
+      vector_indexed: 0
+    };
+  }
+  snapshot(): { nodes: string[]; edges: string[] } {
+    return {
+      nodes: [...this.nodes.keys()].sort(),
+      edges: [...this.edges.keys()].sort()
+    };
+  }
+}
+
+function makeGraphRepo(dir: string, files: number): void {
+  for (let i = 0; i < files; i++) {
+    write(
+      dir,
+      `src/m${i}.ts`,
+      [
+        i > 0 ? `import { v${i - 1} } from "./m${i - 1}";` : "",
+        `export const v${i} = 1;`,
+        `const q = supabase.from("tablo${i % 3}").select("*");`,
+        `const r = supabase.rpc("fn${i % 2}");`
+      ].join("\n")
+    );
+  }
+}
+
+const noSleep = async () => {};
+
+describe("indexer — #17 kod grafı parça parça gönderilir", () => {
+  it("chunks whole files with their outgoing edges and referenced nodes; deleted_paths once", () => {
+    const dir = makeTmpDir("ab-idx-chunk-");
+    try {
+      makeGraphRepo(dir, 23);
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const withDeletes = { ...scan, deleted_paths: ["src/gone.ts"] };
+      const chunks = buildGraphSyncChunks(withDeletes, { maxFiles: 5 });
+      assert.equal(chunks.length, 5);
+      assert.deepEqual(chunks.map((c) => c.files.length), [5, 5, 5, 5, 3]);
+      assert.deepEqual(chunks[0]!.deleted_paths, ["src/gone.ts"]);
+      assert.ok(chunks.slice(1).every((c) => c.deleted_paths.length === 0));
+      // every edge exactly once, in the chunk that carries its source file node
+      assert.equal(chunks.reduce((s, c) => s + c.edges.length, 0), scan.edges.length);
+      for (const c of chunks) {
+        const ids = new Set(c.nodes.map((n) => n.node_id));
+        for (const e of c.edges) {
+          assert.ok(ids.has(e.from_node), `source ${e.from_node} in same chunk`);
+          if (!e.to_node.startsWith("file:")) assert.ok(ids.has(e.to_node), `target ${e.to_node} in same chunk`);
+        }
+      }
+      // byte cap: each chunk's JSON stays under the cap unless it holds a single file
+      const small = buildGraphSyncChunks(scan, { maxFiles: 1000, maxBytes: 2048 });
+      assert.ok(small.length > 1);
+      for (const c of small) {
+        const bytes = Buffer.byteLength(JSON.stringify({ nodes: c.nodes, edges: c.edges, deleted_paths: c.deleted_paths }));
+        assert.ok(bytes <= 2048 || c.files.length === 1, `chunk ${bytes} bytes`);
+      }
+      // only deletions -> one chunk
+      const onlyDel = buildGraphSyncChunks({ nodes: [], edges: [], deleted_paths: ["a.ts"] });
+      assert.deepEqual(onlyDel.map((c) => c.deleted_paths), [["a.ts"]]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("chunked sync gives the same worker graph as one request, also when a chunk is re-sent", async () => {
+    const dir = makeTmpDir("ab-idx-chunk-eq-");
+    try {
+      makeGraphRepo(dir, 17);
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const single = new FakeGraphWorker();
+      single.sync({ nodes: scan.nodes, edges: scan.edges, deleted_paths: [] });
+
+      const chunked = new FakeGraphWorker();
+      const chunks = buildGraphSyncChunks(scan, { maxFiles: 4 });
+      let failOnce = true;
+      const totals = await sendGraphSyncChunks(
+        chunks,
+        async (body) => {
+          const res = chunked.sync(body);
+          // the worker applied chunk 2 but the response was lost (timeout): it is sent again
+          if (chunked.requests === 2 && failOnce) {
+            failOnce = false;
+            throw new AgentBrainApiError("zaman aşımı", null);
+          }
+          return res;
+        },
+        { sleep: noSleep }
+      );
+      assert.equal(totals.chunks_sent, chunks.length);
+      assert.equal(totals.retries, 1);
+      assert.deepEqual(chunked.snapshot(), single.snapshot());
+
+      // later edit of one file: its outgoing edges are replaced, the rest untouched
+      write(dir, "src/m5.ts", 'export const v5 = 2;\nconst q = supabase.from("yeni").select("*");\n');
+      const next = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: scan.next_cache });
+      assert.deepEqual(next.nodes.filter((n) => n.node_type === "file").map((n) => n.path_or_name), ["src/m5.ts"]);
+      await sendGraphSyncChunks(buildGraphSyncChunks(next, { maxFiles: 4 }), async (b) => chunked.sync(b), {
+        sleep: noSleep
+      });
+      const snap = chunked.snapshot();
+      assert.ok(snap.edges.includes("file:src/m5.ts|table:yeni|touches_table"));
+      assert.ok(!snap.edges.some((e) => e.startsWith("file:src/m5.ts|file:src/m4.ts")));
+      assert.ok(snap.edges.includes("file:src/m6.ts|file:src/m5.ts|imports"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient errors with exponential backoff, stops on permanent ones, resumes from the cache", async () => {
+    const dir = makeTmpDir("ab-idx-chunk-resume-");
+    try {
+      makeGraphRepo(dir, 12);
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const chunks = buildGraphSyncChunks(scan, { maxFiles: 3 });
+      assert.equal(chunks.length, 4);
+
+      // transient: 503 twice then OK; delays grow exponentially
+      const delays: number[] = [];
+      let calls = 0;
+      await sendGraphSyncChunks(
+        chunks.slice(0, 1),
+        async (b) => {
+          calls++;
+          if (calls <= 2) throw new AgentBrainApiError("HTTP 503", 503);
+          return new FakeGraphWorker().sync(b);
+        },
+        { sleep: async (ms) => void delays.push(ms), baseDelayMs: 1000 }
+      );
+      assert.equal(delays.length, 2);
+      assert.ok(delays[0]! >= 750 && delays[0]! <= 1250, String(delays[0]));
+      assert.ok(delays[1]! >= 1500 && delays[1]! <= 2500, String(delays[1]));
+
+      assert.equal(isRetryableSyncError(new AgentBrainApiError("Unauthorized", 401)), false);
+      assert.equal(isRetryableSyncError(new AgentBrainApiError('[{"code": "invalid_type"}]', 400)), false);
+      assert.equal(isRetryableSyncError(new AgentBrainApiError("Workers AI hatası", 400)), true);
+      assert.equal(isRetryableSyncError(new TypeError("fetch failed")), true);
+
+      // permanent failure on chunk 3: chunks 1-2 are recorded, the rest is re-sent next run
+      const worker = new FakeGraphWorker();
+      const progress = initialProgressCache({}, scan);
+      assert.equal(Object.keys(progress).length, 0);
+      let n = 0;
+      await assert.rejects(
+        sendGraphSyncChunks(
+          chunks,
+          async (b) => {
+            if (++n === 3) throw new AgentBrainApiError("Unauthorized", 401);
+            return worker.sync(b);
+          },
+          { sleep: noSleep, onChunkDone: (c, _i, info) => applySentChunk(progress, c, scan.next_cache, info) }
+        ),
+        (err: unknown) => err instanceof GraphSyncError && err.totals.chunks_sent === 2
+      );
+      assert.equal(n, 3, "401 is not retried");
+      assert.deepEqual(Object.keys(progress).sort(), [...chunks[0]!.files, ...chunks[1]!.files].sort());
+
+      const resumed = scanProjectCodeGraph({ cwd: dir, config: null, previousCache: progress });
+      assert.deepEqual(
+        resumed.nodes.filter((x) => x.node_type === "file").map((x) => x.path_or_name).sort(),
+        [...chunks[2]!.files, ...chunks[3]!.files].sort()
+      );
+      await sendGraphSyncChunks(buildGraphSyncChunks(resumed, { maxFiles: 3 }), async (b) => worker.sync(b), {
+        sleep: noSleep
+      });
+      const full = new FakeGraphWorker();
+      full.sync({ nodes: scan.nodes, edges: scan.edges, deleted_paths: [] });
+      assert.deepEqual(worker.snapshot(), full.snapshot());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves out 'implements' edges for an old worker and keeps those files unsent in the cache", async () => {
+    const chunk: GraphSyncChunk = {
+      nodes: [
+        { node_id: "file:supabase/functions/a/index.ts", node_type: "file", path_or_name: "supabase/functions/a/index.ts", content_hash: "h1" },
+        { node_id: "endpoint:functions/a", node_type: "endpoint", path_or_name: "functions/a" },
+        { node_id: "file:src/b.ts", node_type: "file", path_or_name: "src/b.ts", content_hash: "h2" }
+      ],
+      edges: [
+        { from_node: "file:supabase/functions/a/index.ts", to_node: "endpoint:functions/a", edge_type: "implements" },
+        { from_node: "file:src/b.ts", to_node: "endpoint:functions/a", edge_type: "calls_endpoint" }
+      ],
+      deleted_paths: [],
+      files: ["supabase/functions/a/index.ts", "src/b.ts"]
+    };
+    const oldWorkerError = new AgentBrainApiError(
+      'AgentBrain API hatası (POST graph/sync): [{"code": "invalid_value", "values": ["imports","touches_table","calls_endpoint","emits_event","in_flow"], "path": ["edges", 0, "edge_type"]}]',
+      400
+    );
+    const sent: string[][] = [];
+    const progress = {};
+    const nextCache = {
+      "supabase/functions/a/index.ts": { h: "h1", c: "c1", s: [] },
+      "src/b.ts": { h: "h2", c: "c2", s: [] }
+    };
+    const totals = await sendGraphSyncChunks(
+      [chunk],
+      async (b) => {
+        sent.push(b.edges.map((e) => e.edge_type));
+        if (b.edges.some((e) => e.edge_type === "implements")) throw oldWorkerError;
+        return new FakeGraphWorker().sync(b);
+      },
+      { sleep: noSleep, onChunkDone: (c, _i, info) => applySentChunk(progress, c, nextCache, info) }
+    );
+    assert.equal(totals.implements_dropped, true);
+    assert.equal(totals.retries, 0);
+    assert.deepEqual(sent, [["implements", "calls_endpoint"], ["calls_endpoint"]]);
+    assert.deepEqual(Object.keys(progress), ["src/b.ts"]);
+  });
+
+  it("client: request timeout and HTTP status reach the retry logic", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url?.includes("slow")) return; // never answers
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "geçici" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const busy = new BrainClient({ baseUrl: `http://127.0.0.1:${port}`, projectId: "p", apiKey: "k" });
+      await assert.rejects(busy.syncCodeGraph({ nodes: [], edges: [] }, { timeoutMs: 2000 }), (err: unknown) => {
+        return err instanceof AgentBrainApiError && err.status === 503 && isRetryableSyncError(err);
+      });
+      const slow = new BrainClient({ baseUrl: `http://127.0.0.1:${port}/slow`, projectId: "p", apiKey: "k" });
+      const t0 = Date.now();
+      await assert.rejects(slow.syncCodeGraph({ nodes: [], edges: [] }, { timeoutMs: 300 }), (err: unknown) => {
+        return err instanceof AgentBrainApiError && err.status === null && /zaman aşımı/.test(err.message);
+      });
+      assert.ok(Date.now() - t0 < 5000);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

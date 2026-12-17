@@ -24,6 +24,17 @@ export interface BrainClientOptions {
   apiKey: string;
 }
 
+/** API error with the HTTP status, so callers can tell retryable failures from permanent ones. */
+export class AgentBrainApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | null
+  ) {
+    super(message);
+    this.name = "AgentBrainApiError";
+  }
+}
+
 export class BrainClient {
   private readonly baseUrl: string;
   private readonly projectId: string;
@@ -35,18 +46,35 @@ export class BrainClient {
     this.apiKey = options.apiKey;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { timeoutMs?: number } = {}
+  ): Promise<T> {
     const url = `${this.baseUrl}/api/${encodeURIComponent(this.projectId)}/${path.replace(/^\/+/, "")}`;
-    const res = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {})
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    });
-
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {})
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {})
+      });
+      text = await res.text();
+    } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        throw new AgentBrainApiError(
+          `AgentBrain API hatası (${method} ${path}): ${options.timeoutMs} ms içinde yanıt gelmedi (zaman aşımı).`,
+          null
+        );
+      }
+      throw err;
+    }
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : {};
@@ -59,7 +87,7 @@ export class BrainClient {
         typeof parsed === "object" && parsed !== null && "error" in parsed
           ? String((parsed as { error: unknown }).error)
           : `HTTP ${res.status}: ${text.slice(0, 300)}`;
-      throw new Error(`AgentBrain API hatası (${method} ${path}): ${errMsg}`);
+      throw new AgentBrainApiError(`AgentBrain API hatası (${method} ${path}): ${errMsg}`, res.status);
     }
 
     return parsed as T;
@@ -121,6 +149,7 @@ export class BrainClient {
     return this.request("POST", "landing/acquire", input);
   }
 
+  /** One POST /graph/sync. Large scans go through sendGraphSyncChunks (indexer.ts) in chunks. */
   syncCodeGraph(input: {
     nodes: Array<{
       node_id: string;
@@ -137,7 +166,7 @@ export class BrainClient {
       metadata_json?: string | null;
     }>;
     deleted_paths?: string[];
-  }): Promise<{
+  }, options: { timeoutMs?: number } = {}): Promise<{
     upserted_nodes: number;
     skipped_unchanged: number;
     upserted_edges: number;
@@ -145,7 +174,7 @@ export class BrainClient {
     stale_memories_marked: number;
     vector_indexed: number;
   }> {
-    return this.request("POST", "graph/sync", input);
+    return this.request("POST", "graph/sync", input, { timeoutMs: options.timeoutMs });
   }
 
   getImpactRadius(filePath: string, depth = 2): Promise<ImpactRadiusResult> {
