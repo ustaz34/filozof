@@ -360,11 +360,19 @@ async function handleRestApi(
     if (request.method === "GET" && subPath === "graph/impact") {
       const file = url.searchParams.get("file") ?? "";
       const depth = Number(url.searchParams.get("depth") ?? "2");
+      const optNum = (name: string): number | undefined => {
+        const raw = url.searchParams.get(name);
+        const n = raw === null ? NaN : Number(raw);
+        return Number.isFinite(n) ? n : undefined;
+      };
       return jsonResponse(
         await stub.getImpactRadius({
           projectId,
           file_path: file,
-          depth: Number.isFinite(depth) ? depth : 2
+          depth: Number.isFinite(depth) ? depth : 2,
+          hub_degree_threshold: optNum("hub_threshold"),
+          max_nodes: optNum("max_nodes"),
+          max_edges: optNum("max_edges")
         })
       );
     }

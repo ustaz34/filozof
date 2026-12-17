@@ -222,4 +222,52 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     expect(lex.items[0]?.path_or_name).toBe("src/misc/f499.ts");
     expect(lex.vector_coverage).toEqual({ indexed: 100, pending: 0, skipped: 400 });
   });
+
+  it("#28 impact radius uses indexed BFS, does not expand through hubs and caps results", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("hub-proj");
+    const nodes = [
+      { node_id: "file:src/auth.ts", node_type: "file" as const, path_or_name: "src/auth.ts", content_hash: "a" },
+      { node_id: "file:src/lib/token.ts", node_type: "file" as const, path_or_name: "src/lib/token.ts", content_hash: "t" },
+      { node_id: "file:src/lib/clock.ts", node_type: "file" as const, path_or_name: "src/lib/clock.ts", content_hash: "c" },
+      { node_id: "table:users", node_type: "table" as const, path_or_name: "users" },
+      ...Array.from({ length: 300 }, (_, i) => ({
+        node_id: `file:src/pages/p${i}.tsx`, node_type: "file" as const, path_or_name: `src/pages/p${i}.tsx`, content_hash: `p${i}`
+      }))
+    ];
+    const edges = [
+      { from_node: "file:src/auth.ts", to_node: "table:users", edge_type: "touches_table" as const },
+      { from_node: "file:src/auth.ts", to_node: "file:src/lib/token.ts", edge_type: "imports" as const },
+      { from_node: "file:src/lib/token.ts", to_node: "file:src/lib/clock.ts", edge_type: "imports" as const },
+      ...Array.from({ length: 300 }, (_, i) => ({
+        from_node: `file:src/pages/p${i}.tsx`, to_node: "table:users", edge_type: "touches_table" as const
+      }))
+    ];
+    await stub.syncCodeGraph({ projectId: "hub-proj", nodes, edges });
+
+    const impact = await stub.getImpactRadius({ projectId: "hub-proj", file_path: "src/auth.ts", depth: 2 });
+    expect(impact.shared_tables).toEqual(["users"]);
+    expect(impact.direct_neighbors).toEqual(["src/lib/token.ts"]);
+    expect(impact.transitive_neighbors).toEqual(["src/lib/clock.ts"]); // not the 300 pages behind `users`
+    expect(impact.hubs_not_expanded).toEqual(["users"]);
+    expect(impact.truncated).toBe(false);
+
+    // Hub expansion allowed: results are capped and the edge list is bounded
+    const wide = await stub.getImpactRadius({
+      projectId: "hub-proj", file_path: "src/auth.ts", depth: 2, hub_degree_threshold: 10_000, max_nodes: 100, max_edges: 20
+    });
+    expect(wide.truncated).toBe(true);
+    expect(wide.transitive_neighbors.length).toBeLessThanOrEqual(100);
+    expect(wide.edges).toHaveLength(20);
+    expect(wide.edge_count).toBe(100);
+    expect(wide.edges_truncated).toBe(true);
+
+    // BFS statements hit indexes, never a full scan of code_edges
+    const plans = await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => ({
+      from: state.storage.sql.exec("EXPLAIN QUERY PLAN SELECT * FROM code_edges WHERE from_node IN (?, ?) LIMIT 10", "a", "b").toArray(),
+      to: state.storage.sql.exec("EXPLAIN QUERY PLAN SELECT * FROM code_edges WHERE to_node IN (?, ?) LIMIT 10", "a", "b").toArray()
+    }));
+    const planText = JSON.stringify(plans);
+    expect(planText).not.toMatch(/SCAN code_edges/);
+    expect(planText).toMatch(/USING INDEX/);
+  });
 });

@@ -23,6 +23,22 @@ import {
   readCodeMapVectorPolicy
 } from "../memory/vector-queue.js";
 
+/** Defaults for getImpactRadius (#28); callers may override per call. */
+export const IMPACT_HUB_DEGREE_THRESHOLD = 30;
+export const IMPACT_MAX_NODES = 200;
+export const IMPACT_MAX_EDGES = 50;
+const IMPACT_SQL_IN_CHUNK = 90; // DO SQLite: at most 100 bound parameters per statement
+
+export type ImpactRadiusResultBounded = ImpactRadiusResult & {
+  /** Edges actually traversed; `edges` holds at most max_edges of them. */
+  edge_count: number;
+  edges_truncated: boolean;
+  /** True when max_nodes stopped the walk early. */
+  truncated: boolean;
+  /** High-degree nodes that were reported but not expanded through. */
+  hubs_not_expanded: string[];
+};
+
 export class BrainCodeGraph extends BrainWake {
   async syncCodeGraph(input: {
     projectId: string;
@@ -204,63 +220,124 @@ export class BrainCodeGraph extends BrainWake {
     };
   }
 
+  /**
+   * Impact radius by an indexed SQL BFS (#28): each hop reads only the edges of the current
+   * frontier through idx_code_edges_from / idx_code_edges_to, never the whole graph.
+   * - Hub nodes (degree > hub_degree_threshold, e.g. a `users` table or a utils file imported
+   *   everywhere) are reported but not expanded, so hop 2 doesn't explode.
+   * - At most max_nodes neighbours are collected; only max_edges edges are returned
+   *   (edge_count gives the real number).
+   */
   async getImpactRadius(input: {
     projectId: string;
     file_path: string;
     depth?: number;
-  }): Promise<ImpactRadiusResult> {
+    hub_degree_threshold?: number;
+    max_nodes?: number;
+    max_edges?: number;
+  }): Promise<ImpactRadiusResultBounded> {
     this.ensureProjectId(input.projectId);
+    const sql = this.ctx.storage.sql;
     const normFile = normalizeRepoPath(input.file_path);
     const maxDepth = Math.min(Math.max(input.depth ?? 2, 1), 2);
+    const hubThreshold = Math.max(input.hub_degree_threshold ?? IMPACT_HUB_DEGREE_THRESHOLD, 1);
+    const maxNodes = Math.min(Math.max(input.max_nodes ?? IMPACT_MAX_NODES, 1), 1000);
+    const maxEdges = Math.min(Math.max(input.max_edges ?? IMPACT_MAX_EDGES, 0), 500);
     const startNodeId = `file:${normFile}`;
 
-    const allEdges = this.ctx.storage.sql
-      .exec<CodeEdgeRecord>("SELECT * FROM code_edges")
-      .toArray();
-    const allNodes = this.ctx.storage.sql
-      .exec<CodeNodeRecord>("SELECT * FROM code_nodes")
-      .toArray();
-    const nodeMap = new Map(allNodes.map((n) => [n.node_id, n]));
-
     const visited = new Set<string>([startNodeId]);
-    let frontier = new Set<string>([startNodeId]);
+    let frontier: string[] = [startNodeId];
+    const hopOf = new Map<string, number>();
+    const collectedEdges: CodeEdgeRecord[] = [];
+    let edgeCount = 0;
+    let truncated = false;
+    const hubsNotExpanded: string[] = [];
+    const perQueryLimit = maxNodes * 4;
+
+    const degreeAbove = (nodeId: string): boolean => {
+      const row = sql
+        .exec<{ deg: number }>(
+          `SELECT
+             (SELECT COUNT(*) FROM (SELECT 1 FROM code_edges WHERE from_node = ? LIMIT ?)) +
+             (SELECT COUNT(*) FROM (SELECT 1 FROM code_edges WHERE to_node = ? LIMIT ?)) AS deg`,
+          nodeId,
+          hubThreshold + 1,
+          nodeId,
+          hubThreshold + 1
+        )
+        .one();
+      return row.deg > hubThreshold;
+    };
+
+    for (let hop = 1; hop <= maxDepth && frontier.length > 0 && !truncated; hop++) {
+      const nextFrontier: string[] = [];
+      for (let i = 0; i < frontier.length && !truncated; i += IMPACT_SQL_IN_CHUNK) {
+        const part = frontier.slice(i, i + IMPACT_SQL_IN_CHUNK);
+        const marks = part.map(() => "?").join(", ");
+        const edges = [
+          ...sql
+            .exec<CodeEdgeRecord>(`SELECT * FROM code_edges WHERE from_node IN (${marks}) LIMIT ?`, ...part, perQueryLimit)
+            .toArray(),
+          ...sql
+            .exec<CodeEdgeRecord>(`SELECT * FROM code_edges WHERE to_node IN (${marks}) LIMIT ?`, ...part, perQueryLimit)
+            .toArray()
+        ];
+        const frontierSet = new Set(part);
+        for (const edge of edges) {
+          let neighbor: string | null = null;
+          if (frontierSet.has(edge.from_node) && !visited.has(edge.to_node)) neighbor = edge.to_node;
+          else if (frontierSet.has(edge.to_node) && !visited.has(edge.from_node)) neighbor = edge.from_node;
+          if (!neighbor) continue;
+          if (visited.size - 1 >= maxNodes) {
+            truncated = true;
+            break;
+          }
+          edgeCount++;
+          if (collectedEdges.length < maxEdges) collectedEdges.push(edge);
+          visited.add(neighbor);
+          hopOf.set(neighbor, hop);
+          if (hop < maxDepth) {
+            if (degreeAbove(neighbor)) hubsNotExpanded.push(neighbor);
+            else nextFrontier.push(neighbor);
+          }
+        }
+      }
+      frontier = nextFrontier;
+    }
+
+    // Labels for the (bounded) set of discovered nodes only.
+    const discovered = Array.from(hopOf.keys());
+    const nodeMap = new Map<string, { node_type: string; path_or_name: string }>();
+    for (let i = 0; i < discovered.length; i += IMPACT_SQL_IN_CHUNK) {
+      const part = discovered.slice(i, i + IMPACT_SQL_IN_CHUNK);
+      for (const n of sql
+        .exec<{ node_id: string; node_type: string; path_or_name: string }>(
+          `SELECT node_id, node_type, path_or_name FROM code_nodes WHERE node_id IN (${part.map(() => "?").join(", ")})`,
+          ...part
+        )
+        .toArray()) {
+        nodeMap.set(n.node_id, n);
+      }
+    }
+
     const directNeighbors = new Set<string>();
     const transitiveNeighbors = new Set<string>();
     const sharedTables = new Set<string>();
     const sharedEndpoints = new Set<string>();
     const flows = new Set<string>();
-    const collectedEdges: CodeEdgeRecord[] = [];
-
-    for (let hop = 1; hop <= maxDepth; hop++) {
-      const nextFrontier = new Set<string>();
-      for (const edge of allEdges) {
-        let neighbor: string | null = null;
-        if (frontier.has(edge.from_node) && !visited.has(edge.to_node)) {
-          neighbor = edge.to_node;
-        } else if (frontier.has(edge.to_node) && !visited.has(edge.from_node)) {
-          neighbor = edge.from_node;
-        }
-        if (!neighbor) continue;
-
-        collectedEdges.push(edge);
-        visited.add(neighbor);
-        nextFrontier.add(neighbor);
-
-        const nodeRec = nodeMap.get(neighbor);
-        const label = nodeRec?.path_or_name ?? neighbor.replace(/^[a-z]+:/, "");
-        if (neighbor.startsWith("table:") || nodeRec?.node_type === "table") {
-          sharedTables.add(label);
-        } else if (neighbor.startsWith("endpoint:") || nodeRec?.node_type === "endpoint") {
-          sharedEndpoints.add(label);
-        } else if (neighbor.startsWith("flow:") || nodeRec?.node_type === "flow") {
-          flows.add(label);
-        } else if (neighbor.startsWith("file:") || nodeRec?.node_type === "file") {
-          if (hop === 1) directNeighbors.add(label);
-          else transitiveNeighbors.add(label);
-        }
+    for (const [neighbor, hop] of hopOf) {
+      const nodeRec = nodeMap.get(neighbor);
+      const label = nodeRec?.path_or_name ?? neighbor.replace(/^[a-z]+:/, "");
+      if (neighbor.startsWith("table:") || nodeRec?.node_type === "table") {
+        sharedTables.add(label);
+      } else if (neighbor.startsWith("endpoint:") || nodeRec?.node_type === "endpoint") {
+        sharedEndpoints.add(label);
+      } else if (neighbor.startsWith("flow:") || nodeRec?.node_type === "flow") {
+        flows.add(label);
+      } else if (neighbor.startsWith("file:") || nodeRec?.node_type === "file") {
+        if (hop === 1) directNeighbors.add(label);
+        else transitiveNeighbors.add(label);
       }
-      frontier = nextFrontier;
-      if (frontier.size === 0) break;
     }
 
     // Also include matching `.agent-brain.json` configured flows
@@ -279,7 +356,11 @@ export class BrainCodeGraph extends BrainWake {
       shared_tables: Array.from(sharedTables).sort(),
       shared_endpoints: Array.from(sharedEndpoints).sort(),
       flows: Array.from(flows).sort(),
-      edges: collectedEdges
+      edges: collectedEdges,
+      edge_count: edgeCount,
+      edges_truncated: edgeCount > collectedEdges.length,
+      truncated,
+      hubs_not_expanded: hubsNotExpanded.map((id) => nodeMap.get(id)?.path_or_name ?? id).sort()
     };
   }
 
