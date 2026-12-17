@@ -492,4 +492,34 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     agentView = await stub.queryExtensions({ projectId: pid });
     expect(agentView[0]?.schema_or_body).toBe("v3: testleri ve lint'i çalıştır");
   });
+  it("#31 memory_save / memory update reject secrets server-side (REST + the DO method MCP memory_save calls)", async () => {
+    const pid = "secret-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    // Built at runtime so no literal in the repo looks like a real token
+    const fakeToken = "gh" + "p_" + "A1b2C3d4".repeat(4);
+    const res = await exports.default.fetch(`http://example.com/api/${pid}/memory`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ category: "convention", content: `CI için token: ${fakeToken}` })
+    });
+    expect(res.status).toBe(422);
+    const body = await res.json<{ ok: boolean; code: string; error: string }>();
+    expect(body.code).toBe("sensitive_content");
+    expect(body.error).toMatch(/gizli bilgi/);
+    const direct = await stub.memorySave({ projectId: pid, category: "convention", content: `token ${fakeToken}` });
+    expect(direct.ok).toBe(false);
+    const count = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM memory_items");
+    expect(count[0]?.cnt).toBe(0);
+
+    const clean = await stub.memorySave({ projectId: pid, category: "convention", content: "Token'lar Supabase secrets ile verilir" });
+    expect(clean.ok).toBe(true);
+    const patch = await exports.default.fetch(`http://example.com/api/${pid}/memory/${clean.ok ? clean.item.id : ""}`, {
+      method: "PATCH",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ content: `Token: ${fakeToken}` })
+    });
+    expect(patch.status).toBe(422);
+    const row = await readRows<{ content: string }>(stub, "SELECT content FROM memory_items");
+    expect(row[0]?.content).toBe("Token'lar Supabase secrets ile verilir");
+  });
 });

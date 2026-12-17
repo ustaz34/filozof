@@ -222,7 +222,7 @@ async function handleRestApi(
         })
         .parse(await request.json());
       const saved = await stub.memorySave({ projectId, ...body });
-      return jsonResponse(saved, saved.ok ? 200 : 409);
+      return jsonResponse(saved, saved.ok ? 200 : saved.code === "sensitive_content" ? 422 : 409);
     }
 
     if (request.method === "PATCH" && subPath.startsWith("memory/")) {
@@ -242,6 +242,9 @@ async function handleRestApi(
       });
       if (!updated) {
         return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
+      }
+      if ("rejected" in updated) {
+        return jsonResponse({ ok: false, code: "sensitive_content", error: updated.error }, 422);
       }
       return jsonResponse({ ok: true, item: updated });
     }

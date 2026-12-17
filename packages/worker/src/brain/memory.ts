@@ -1,5 +1,6 @@
 import { BrainSessions } from "./sessions.js";
 import { pathInScope } from "./path-scope.js";
+import { checkSensitiveMemoryText } from "../memory/sensitive.js";
 import {
   type MemoryCategory,
   type MemoryItem,
@@ -35,6 +36,8 @@ export type MemorySaveResult =
   | {
       ok: false;
       error: string;
+      /** supersede_conflict: the target was already superseded; sensitive_content: secret detected (#31). */
+      code: "supersede_conflict" | "supersede_target_missing" | "sensitive_content";
       /** Id of the memory that already superseded the requested one, if any. */
       conflict_with: string | null;
     };
@@ -61,6 +64,10 @@ export class BrainMemory extends BrainSessions {
     related_files?: string[];
   }): Promise<MemorySaveResult> {
     this.ensureProjectId(input.projectId);
+    const sensitive = checkSensitiveMemoryText(input.content, input.scope, ...(input.related_files ?? []));
+    if (sensitive) {
+      return { ok: false, code: "sensitive_content", error: sensitive, conflict_with: null };
+    }
     const now = Date.now();
     const id = `mem_${crypto.randomUUID().slice(0, 12)}`;
     const scope = input.scope?.trim() || "global";
@@ -78,11 +85,17 @@ export class BrainMemory extends BrainSessions {
         .exec<MemoryItem>("SELECT * FROM memory_items WHERE id = ?", input.supersedes_id)
         .toArray()[0];
       if (!target) {
-        return { ok: false, error: `Değiştirilecek hafıza bulunamadı: '${input.supersedes_id}'.`, conflict_with: null };
+        return {
+          ok: false,
+          code: "supersede_target_missing",
+          error: `Değiştirilecek hafıza bulunamadı: '${input.supersedes_id}'.`,
+          conflict_with: null
+        };
       }
       if (target.status !== "active") {
         return {
           ok: false,
+          code: "supersede_conflict",
           error: `Hafıza '${input.supersedes_id}' zaten ${target.superseded_by ? `'${target.superseded_by}' ile ` : ""}değiştirilmiş; önce güncel kuralı memory_search ile okuyup onu supersedes_id olarak verin.`,
           conflict_with: target.superseded_by
         };
@@ -228,12 +241,14 @@ export class BrainMemory extends BrainSessions {
     category?: MemoryCategory;
     scope?: string;
     status?: "active" | "superseded";
-  }): Promise<MemoryItem | null> {
+  }): Promise<MemoryItem | null | { rejected: true; error: string }> {
     this.ensureProjectId(input.projectId);
     const existing = this.ctx.storage.sql
       .exec<MemoryItem>("SELECT * FROM memory_items WHERE id = ?", input.id)
       .toArray()[0];
     if (!existing) return null;
+    const sensitive = checkSensitiveMemoryText(input.content, input.scope);
+    if (sensitive) return { rejected: true, error: sensitive };
 
     const nextContent = input.content ?? existing.content;
     const nextCategory = input.category ?? existing.category;
