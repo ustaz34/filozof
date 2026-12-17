@@ -24,6 +24,18 @@ import {
 } from "./codec.js";
 import { verifyDashboardTokenValue } from "../security/auth.js";
 import { VECTOR_MAX_ITEMS_PER_RUN } from "../memory/vector-queue.js";
+import type { ImpactRadiusResultBounded } from "./code-graph.js";
+
+/** Everything the Claude Code pre-edit hook needs, from ONE Durable Object RPC (#50). */
+export interface PreEditBundle {
+  contract_updates: Awaited<ReturnType<ProjectBrainDO["consumeUnseenContractUpdates"]>>;
+  agent_messages: Awaited<ReturnType<ProjectBrainDO["consumePendingAgentMessages"]>>;
+  /** null when no file_path was given (nothing to check). */
+  decision: Awaited<ReturnType<ProjectBrainDO["checkPreEdit"]>> | null;
+  config: Awaited<ReturnType<ProjectBrainDO["getProjectConfig"]>>;
+  impact: ImpactRadiusResultBounded | null;
+  dead_ends: DeadEndRecord[];
+}
 
 export class ProjectBrainDO extends BrainLanding {
   /**
@@ -49,7 +61,9 @@ export class ProjectBrainDO extends BrainLanding {
     const deadEnds = input.session_id
       ? await this.consumeRelevantDeadEnds({
           projectId,
-          session_id: input.session_id
+          session_id: input.session_id,
+          // Only the 3 shown are marked seen; the rest come in later envelopes (#41).
+          limit: 3
         })
       : [];
 
@@ -73,7 +87,7 @@ export class ProjectBrainDO extends BrainLanding {
       }));
     }
     if (deadEnds.length > 0) {
-      alerts.dead_ends = deadEnds.slice(0, 3).map((d) => ({
+      alerts.dead_ends = deadEnds.map((d) => ({
         id: d.id,
         symptom: d.symptom,
         tried_approach: d.tried_approach,
@@ -82,6 +96,58 @@ export class ProjectBrainDO extends BrainLanding {
     }
 
     return Object.keys(alerts).length > 0 ? alerts : null;
+  }
+
+  /**
+   * Pre-edit hook bundle (#50). The hook (packages/worker/src/hooks/handler.ts, pre-edit) used
+   * to make 6 DO RPCs per edit with a file path (consumeUnseenContractUpdates,
+   * consumePendingAgentMessages, checkPreEdit, getProjectConfig, getImpactRadius depth 2,
+   * consumeRelevantDeadEnds), and consumeRelevantDeadEnds ran a second impact BFS internally.
+   * This does the same work in one RPC and one BFS: the depth-2 impact's direct neighbours feed
+   * the dead-end match. Order matches the hook: consume contract updates/messages, then check.
+   */
+  async preEditBundle(input: {
+    projectId: string;
+    session_id?: string;
+    task_id?: string;
+    file_path?: string;
+    symbol_name?: string;
+    override_reason?: string;
+    impact_depth?: number;
+  }): Promise<PreEditBundle> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const contract_updates = await this.consumeUnseenContractUpdates({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const agent_messages = await this.consumePendingAgentMessages({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const config = await this.getProjectConfig(projectId);
+    const filePath = input.file_path?.trim();
+    if (!filePath) {
+      return { contract_updates, agent_messages, decision: null, config, impact: null, dead_ends: [] };
+    }
+    const decision = await this.checkPreEdit({
+      projectId,
+      session_id: input.session_id,
+      file_path: filePath,
+      symbol_name: input.symbol_name,
+      override_reason: input.override_reason
+    });
+    const impact = await this.getImpactRadius({ projectId, file_path: filePath, depth: input.impact_depth ?? 2 });
+    const dead_ends = input.session_id
+      ? await this.consumeRelevantDeadEnds({
+          projectId,
+          session_id: input.session_id,
+          file_path: filePath,
+          neighbor_paths: impact.direct_neighbors
+        })
+      : [];
+    return { contract_updates, agent_messages, decision, config, impact, dead_ends };
   }
 
   /**

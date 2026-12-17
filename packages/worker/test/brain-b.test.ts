@@ -343,4 +343,72 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     const actives = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM memory_items WHERE content LIKE '%v2 kuralı%' AND status = 'active'");
     expect(actives[0]?.cnt).toBe(1);
   });
+  it("#41 dead ends: dir/glob scope, LIMIT after filter, resolve route, alerts mark only emitted as seen", async () => {
+    const pid = "deadend-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    const base = { projectId: pid, tried_approach: "x", why_failed: "y" };
+    const dirDe = await stub.reportDeadEnd({ ...base, scope_paths: ["supabase/functions/_shared"], symptom: "Deno import haritası bozuluyor" });
+    const globDe = await stub.reportDeadEnd({ ...base, scope_paths: ["supabase/migrations/**/*.sql"], symptom: "göç sırası" });
+    for (let i = 0; i < 101; i++) {
+      await stub.reportDeadEnd({ ...base, scope_paths: [`src/unrelated/f${i}.ts`], symptom: `ilgisiz ${i}` });
+    }
+    // Old matching dead end is still found behind 101 newer unrelated ones (LIMIT after filter)
+    const byFile = await stub.listDeadEnds({ projectId: pid, status: "active", file_path: "supabase/functions/_shared/cors.ts" });
+    expect(byFile.map((d) => d.id)).toEqual([dirDe.id]);
+    const byGlob = await stub.listDeadEnds({ projectId: pid, file_path: "supabase/migrations/2026/001.sql" });
+    expect(byGlob.map((d) => d.id)).toEqual([globDe.id]);
+    expect((await stub.listDeadEnds({ projectId: pid })).length).toBe(100);
+
+    // Directory-scoped dead end reaches an edit of a file inside it
+    const forEdit = await stub.consumeRelevantDeadEnds({ projectId: pid, session_id: "s-edit", file_path: "supabase/functions/_shared/cors.ts" });
+    expect(forEdit.map((d) => d.id)).toEqual([dirDe.id]);
+
+    // _brain_alerts shows 3 per envelope and marks only those 3 as seen
+    const first = await stub.consumeBrainAlerts({ projectId: pid, session_id: "s-alerts" });
+    expect(first?.dead_ends?.length).toBe(3);
+    const second = await stub.consumeBrainAlerts({ projectId: pid, session_id: "s-alerts" });
+    expect(second?.dead_ends?.length).toBe(3);
+    expect(new Set([...first!.dead_ends!, ...second!.dead_ends!].map((d) => d.id)).size).toBe(6);
+    const seen = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM dead_end_seen WHERE session_id = 's-alerts'");
+    expect(seen[0]?.cnt).toBe(6);
+
+    // Resolve via REST; resolved dead ends are no longer pushed
+    const res = await exports.default.fetch(`http://example.com/api/${pid}/dead-ends/${globDe.id}/resolve`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ resolution: "Göçler artık tarih önekli", resolved_by: "sess-r" })
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json<{ item: { status: string; resolution: string } }>();
+    expect(body.item.status).toBe("resolved");
+    expect(body.item.resolution).toBe("Göçler artık tarih önekli");
+    const after = await stub.consumeRelevantDeadEnds({ projectId: pid, session_id: "s-new", file_path: "supabase/migrations/2026/001.sql" });
+    expect(after).toEqual([]);
+    expect(await stub.resolveDeadEnd({ projectId: pid, id: "de_missing", resolution: "x" })).toBeNull();
+  });
+
+  it("#50 preEditBundle answers the pre-edit hook in one RPC with one impact BFS", async () => {
+    const pid = "bundle-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    await stub.registerSession({ projectId: pid, session_id: "sess-b", environment: "local", task_id: "task-b" });
+    await stub.syncCodeGraph({
+      projectId: pid,
+      nodes: [
+        { node_id: "file:src/db/client.ts", node_type: "file", path_or_name: "src/db/client.ts", content_hash: "1" },
+        { node_id: "file:src/api/orders.ts", node_type: "file", path_or_name: "src/api/orders.ts", content_hash: "1" }
+      ],
+      edges: [{ from_node: "file:src/api/orders.ts", to_node: "file:src/db/client.ts", edge_type: "imports" }]
+    });
+    const de = await stub.reportDeadEnd({ projectId: pid, scope_paths: ["src/api"], symptom: "ORM geçişi", tried_approach: "x", why_failed: "y" });
+    const bundle = await stub.preEditBundle({ projectId: pid, session_id: "sess-b", task_id: "task-b", file_path: "src/db/client.ts" });
+    expect(bundle.decision?.allowed).toBe(true);
+    expect(bundle.impact?.direct_neighbors).toContain("src/api/orders.ts");
+    // Dead end on a neighbour's directory reaches the edit through the impact radius
+    expect(bundle.dead_ends.map((d) => d.id)).toEqual([de.id]);
+    const again = await stub.preEditBundle({ projectId: pid, session_id: "sess-b", file_path: "src/db/client.ts" });
+    expect(again.dead_ends).toEqual([]);
+    const noFile = await stub.preEditBundle({ projectId: pid, session_id: "sess-b" });
+    expect(noFile.decision).toBeNull();
+    expect(noFile.impact).toBeNull();
+  });
 });

@@ -58,6 +58,10 @@ export class BrainBase extends DurableObject<Env> {
       ensureCol("memory_items", "reviewed_at", "INTEGER");
       ensureCol("memory_items", "review_note", "TEXT");
       ensureCol("memory_items", "created_by_task", "TEXT");
+      // Dead-end resolution (#41)
+      ensureCol("dead_ends", "resolution", "TEXT");
+      ensureCol("dead_ends", "resolved_at", "INTEGER");
+      ensureCol("dead_ends", "resolved_by", "TEXT");
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

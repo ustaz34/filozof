@@ -454,6 +454,18 @@ async function handleRestApi(
       return jsonResponse(await stub.reportDeadEnd({ projectId, ...body }));
     }
 
+    if (request.method === "POST" && /^dead-ends\/[^/]+\/resolve$/.test(subPath)) {
+      const deadEndId = decodeURIComponent(subPath.slice("dead-ends/".length, -"/resolve".length));
+      const body = z
+        .object({ resolution: z.string().trim().min(1).max(2000), resolved_by: z.string().optional() })
+        .parse(await request.json());
+      const resolved = await stub.resolveDeadEnd({ projectId, id: deadEndId, ...body });
+      if (!resolved) {
+        return jsonResponse({ ok: false, error: "Dead end not found" }, 404);
+      }
+      return jsonResponse({ ok: true, item: resolved });
+    }
+
     if (request.method === "GET" && subPath === "dead-ends") {
       const status = url.searchParams.get("status") ?? undefined;
       const filePath = url.searchParams.get("file") ?? undefined;
