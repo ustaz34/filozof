@@ -1,22 +1,122 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export function runGit(args: string[], cwd: string = process.cwd()): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"]
-  }).trim();
+/**
+ * Upper bound for buffered git output. Node's execFileSync/execFile default `maxBuffer` is 1 MiB
+ * (https://nodejs.org/api/child_process.html#child_processexecfilesyncfile-args-options); a larger
+ * output kills the child with ENOBUFS. Diffs of real repos (lockfiles, binary patches) exceed that,
+ * so git calls get 1 GiB. A failure still throws (it is never swallowed into an empty string).
+ */
+export const GIT_MAX_BUFFER = 1024 * 1024 * 1024;
+
+export class GitCommandError extends Error {
+  constructor(
+    public readonly args: string[],
+    public readonly exitCode: number | null,
+    public readonly stderr: string,
+    public readonly stdout: string
+  ) {
+    const detail = (stderr || stdout).trim();
+    super(`git ${args.join(" ")} başarısız oldu (exit=${exitCode ?? "?"})${detail ? `:\n${detail}` : ""}`);
+    this.name = "GitCommandError";
+  }
 }
 
-export function tryRunGit(args: string[], cwd: string = process.cwd()): string | null {
+export interface GitRunOptions {
+  env?: NodeJS.ProcessEnv;
+  input?: string | Buffer;
+}
+
+function toGitError(args: string[], err: unknown): Error {
+  const e = err as { status?: number | null; stderr?: Buffer | string; stdout?: Buffer | string; code?: string; message?: string };
+  if (e && e.code === "ENOBUFS") {
+    return new Error(`git ${args.join(" ")} çıktısı ${GIT_MAX_BUFFER} byte sınırını aştı.`);
+  }
+  if (e && (e.stderr !== undefined || e.status !== undefined)) {
+    return new GitCommandError(args, e.status ?? null, String(e.stderr ?? ""), String(e.stdout ?? ""));
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * Runs git and returns stdout as raw bytes: never trimmed, never re-encoded.
+ * Use this for anything that is data (diffs, patches, file lists with -z).
+ */
+export function runGitRaw(args: string[], cwd: string = process.cwd(), options: GitRunOptions = {}): Buffer {
   try {
-    return runGit(args, cwd);
+    return execFileSync("git", args, {
+      cwd,
+      env: options.env ?? process.env,
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER,
+      stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"]
+    });
+  } catch (err) {
+    throw toGitError(args, err);
+  }
+}
+
+/**
+ * Runs git and returns trimmed UTF-8 stdout. ONLY for single-value outputs (sha, branch name, toplevel);
+ * patches/diffs must use runGitRaw (trimming the last newline corrupts a patch).
+ */
+export function runGit(args: string[], cwd: string = process.cwd(), options: GitRunOptions = {}): string {
+  return runGitRaw(args, cwd, options).toString("utf8").trim();
+}
+
+export function tryRunGit(args: string[], cwd: string = process.cwd(), options: GitRunOptions = {}): string | null {
+  try {
+    return runGit(args, cwd, options);
   } catch {
     return null;
   }
+}
+
+/**
+ * Async git (does not block the event loop, so landing-token renew timers keep running
+ * during long fetch/rebase/push and pre-push hooks). Output is streamed into memory with the same cap.
+ */
+export function runGitAsync(
+  args: string[],
+  cwd: string = process.cwd(),
+  options: GitRunOptions = {}
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      args,
+      { cwd, env: options.env ?? process.env, maxBuffer: GIT_MAX_BUFFER, encoding: "utf8" },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = (err as { code?: unknown }).code;
+          reject(
+            code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+              ? new Error(`git ${args.join(" ")} çıktısı ${GIT_MAX_BUFFER} byte sınırını aştı.`)
+              : new GitCommandError(args, typeof code === "number" ? code : null, String(stderr ?? ""), String(stdout ?? ""))
+          );
+          return;
+        }
+        resolve(String(stdout));
+      }
+    );
+  });
+}
+
+/** Splits NUL-separated git output (`-z`) into paths. Paths are returned verbatim (UTF-8, no quoting). */
+export function splitNul(buf: Buffer | string): string[] {
+  return String(buf)
+    .split("\0")
+    .filter((p) => p.length > 0);
+}
+
+/** Directory with local AgentBrain state (caches, credentials). Never committed, never put in a patch. */
+export const LOCAL_STATE_DIR = ".agent-brain-local";
+
+export function isLocalStatePath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  return norm === LOCAL_STATE_DIR || norm.startsWith(`${LOCAL_STATE_DIR}/`);
 }
 
 export function getRepoRoot(cwd: string = process.cwd()): string {
@@ -93,114 +193,172 @@ export function getChangedFilesAgainstBase(
   return Array.from(files).sort();
 }
 
-export const PATCH_EXCLUDED_PATHSPECS = [
-  ":!pnpm-lock.yaml",
-  ":!package-lock.json",
-  ":!yarn.lock",
-  ":!bun.lockb",
-  ":!bun.lock",
-  ":!Cargo.lock",
-  ":!poetry.lock",
-  ":!*.png",
-  ":!*.jpg",
-  ":!*.jpeg",
-  ":!*.gif",
-  ":!*.webp",
-  ":!*.ico",
-  ":!*.pdf",
-  ":!*.zip",
-  ":!*.tar.gz",
-  ":!*.woff",
-  ":!*.woff2",
-  ":!*.ttf",
-  ":!*.mp4"
+/** Lockfiles are regenerated by the package manager; they are listed as skipped, never dropped silently. */
+export const PATCH_SKIPPED_BASENAMES = [
+  "pnpm-lock.yaml",
+  "package-lock.json",
+  "yarn.lock",
+  "bun.lockb",
+  "bun.lock",
+  "Cargo.lock",
+  "poetry.lock"
 ] as const;
 
-const MAX_UNTRACKED_PATCH_FILE_BYTES = 256 * 1024;
+/** Single files above this size are listed as skipped (the server keeps the patch in one request). */
+export const DEFAULT_PATCH_MAX_FILE_BYTES = 8 * 1024 * 1024;
 
-function buildUntrackedFilePatch(relPath: string, fullPath: string): string | null {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(fullPath);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile() || stat.size > MAX_UNTRACKED_PATCH_FILE_BYTES) {
-    return null;
-  }
-
-  const buf = fs.readFileSync(fullPath);
-  // Skip binary files containing NUL bytes
-  const sampleLen = Math.min(buf.byteLength, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) return null;
-  }
-
-  const normPath = relPath.replace(/\\/g, "/");
-  const text = buf.toString("utf8").replace(/\r\n/g, "\n");
-  const header = [
-    `diff --git a/${normPath} b/${normPath}`,
-    "new file mode 100644",
-    "--- /dev/null",
-    `+++ b/${normPath}`
-  ];
-
-  if (text.length === 0) {
-    return header.join("\n") + "\n";
-  }
-
-  const hasTrailingNewline = text.endsWith("\n");
-  const lines = hasTrailingNewline ? text.slice(0, -1).split("\n") : text.split("\n");
-  const hunkHeader = `@@ -0,0 +1,${lines.length} @@`;
-  const bodyLines = lines.map((l) => `+${l}`);
-  if (!hasTrailingNewline) {
-    bodyLines.push("\\ No newline at end of file");
-  }
-  return [...header, hunkHeader, ...bodyLines].join("\n") + "\n";
+export interface SkippedPatchFile {
+  path: string;
+  reason: string;
 }
 
-export function captureWorkingDiffPatch(
-  baseSha: string,
-  cwd: string = process.cwd()
-): string {
-  // 1. Tracked changes (git diff omits binary payloads by default; pathspecs exclude lockfiles/binaries)
-  const trackedDiff =
-    tryRunGit(["diff", baseSha, "--", ".", ...PATCH_EXCLUDED_PATHSPECS], cwd) ?? "";
+export interface CapturedPatch {
+  /** `git diff --binary` text; applies with `git apply` on a clean checkout of the base commit. */
+  patch: string;
+  /** Repo-relative paths contained in the patch. */
+  files: string[];
+  /** Paths that changed but were deliberately left out, with the reason. */
+  skipped: SkippedPatchFile[];
+}
 
-  // 2. Newly created untracked text files (without mutating the Git index)
-  const untrackedOut =
-    tryRunGit(
-      ["ls-files", "--others", "--exclude-standard", "--", ".", ...PATCH_EXCLUDED_PATHSPECS],
-      cwd
-    ) ?? "";
-
-  const parts: string[] = [];
-  if (trackedDiff.length > 0) {
-    parts.push(trackedDiff.endsWith("\n") ? trackedDiff : `${trackedDiff}\n`);
+function isValidUtf8(buf: Buffer): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  if (untrackedOut.length > 0) {
-    for (const rel of untrackedOut.split(/\r?\n/)) {
-      const trimmed = rel.trim();
-      if (!trimmed) continue;
-      const patchChunk = buildUntrackedFilePatch(trimmed, path.join(cwd, trimmed));
-      if (patchChunk) {
-        parts.push(patchChunk);
+/** C-style quoted gitattributes pattern (git accepts quoted patterns with octal escapes). */
+function quoteAttrPattern(relPath: string): string {
+  let out = '"';
+  for (const byte of Buffer.from(relPath, "utf8")) {
+    const ch = String.fromCharCode(byte);
+    if (byte < 0x20 || byte >= 0x7f) out += `\\${byte.toString(8).padStart(3, "0")}`;
+    else if (ch === '"' || ch === "\\") out += `\\${ch}`;
+    else if (ch === "*" || ch === "?" || ch === "[") out += `\\${ch}`;
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
+/**
+ * Captures every change between `baseSha` and the working tree as a binary-safe git patch.
+ *
+ * - Uses a throw-away copy of the index (GIT_INDEX_FILE) and `git add -A` on it, so untracked
+ *   non-ignored files, deletions, binaries, CRLF content and the executable bit are all carried
+ *   exactly as git would commit them; the real index is never touched.
+ * - `git diff --cached --binary --no-renames` with `core.quotePath=false`, file lists via `-z`, so
+ *   non-ASCII (Turkish) paths work.
+ * - Text files that are not valid UTF-8 are emitted as binary hunks (attribute `-diff`), so the
+ *   patch survives the JSON round trip.
+ * - Lockfiles, `.agent-brain-local/` and files over `maxFileBytes` are reported in `skipped`.
+ * - Any git failure throws (no silent empty patch).
+ */
+export function captureHandoffPatch(
+  baseSha: string,
+  cwd: string = process.cwd(),
+  options: { maxFileBytes?: number } = {}
+): CapturedPatch {
+  const root = getRepoRoot(cwd);
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_PATCH_MAX_FILE_BYTES;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-brain-patch-"));
+  const tmpIndex = path.join(tmpDir, "index");
+  const realIndex = runGit(["rev-parse", "--path-format=absolute", "--git-path", "index"], root);
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex, GIT_LITERAL_PATHSPECS: "1" };
+  const cfg = ["-c", "core.quotePath=false"];
+  try {
+    if (fs.existsSync(realIndex)) {
+      // Copy keeps the stat cache, so `git add -A` only re-hashes files that actually changed.
+      fs.copyFileSync(realIndex, tmpIndex);
+    } else {
+      runGitRaw(["read-tree", "HEAD"], root, { env });
+    }
+    runGitRaw(["add", "-A", "--", "."], root, { env });
+
+    const changed = splitNul(
+      runGitRaw([...cfg, "diff", "--cached", "--no-renames", "--name-only", "-z", baseSha], root, { env })
+    );
+
+    const skipped: SkippedPatchFile[] = [];
+    const nonUtf8Text: string[] = [];
+    for (const rel of changed) {
+      const base = rel.split("/").pop() ?? rel;
+      if (isLocalStatePath(rel)) {
+        skipped.push({ path: rel, reason: "yerel AgentBrain durumu (.agent-brain-local/), asla taşınmaz" });
+        continue;
+      }
+      if ((PATCH_SKIPPED_BASENAMES as readonly string[]).includes(base)) {
+        skipped.push({ path: rel, reason: "kilit dosyası (paket yöneticisi yeniden üretir; WIP dalında durur)" });
+        continue;
+      }
+      const abs = path.join(root, rel);
+      let stat: fs.Stats | null = null;
+      try {
+        stat = fs.lstatSync(abs);
+      } catch {
+        stat = null; // deleted in working tree: deletion hunk is small, keep it
+      }
+      if (stat && stat.isFile() && stat.size > maxFileBytes) {
+        skipped.push({ path: rel, reason: `dosya çok büyük (${stat.size} byte > ${maxFileBytes})` });
+        continue;
+      }
+      if (stat && stat.isFile()) {
+        const buf = fs.readFileSync(abs);
+        if (!buf.includes(0) && !isValidUtf8(buf)) nonUtf8Text.push(rel);
       }
     }
-  }
 
-  return parts.join("");
+    if (skipped.length > 0) {
+      // Put skipped paths back to their base state in the temporary index so the diff omits them.
+      runGitRaw(["reset", "-q", baseSha, "--pathspec-from-file=-", "--pathspec-file-nul"], root, {
+        env,
+        input: skipped.map((s) => s.path).join("\0") + "\0"
+      });
+    }
+
+    const diffArgs = [...cfg];
+    if (nonUtf8Text.length > 0) {
+      const attrFile = path.join(tmpDir, "attributes");
+      fs.writeFileSync(attrFile, nonUtf8Text.map((p) => `${quoteAttrPattern(p)} -diff`).join("\n") + "\n");
+      diffArgs.push("-c", `core.attributesFile=${attrFile}`);
+    }
+    diffArgs.push("diff", "--cached", "--binary", "--no-renames", "--full-index", baseSha);
+    const patchBuf = runGitRaw(diffArgs, root, { env });
+    if (!isValidUtf8(patchBuf)) {
+      throw new Error(
+        `Yama geçerli UTF-8 değil; şu dosyalar ikili olarak işaretlenemedi: ${nonUtf8Text.join(", ") || "(bilinmiyor)"}`
+      );
+    }
+    const skippedSet = new Set(skipped.map((s) => s.path));
+    return {
+      patch: patchBuf.toString("utf8"),
+      files: changed.filter((p) => !skippedSet.has(p)),
+      skipped
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
+/** Backwards-compatible wrapper: patch text only. Prefer captureHandoffPatch (it reports skipped files). */
+export function captureWorkingDiffPatch(baseSha: string, cwd: string = process.cwd()): string {
+  return captureHandoffPatch(baseSha, cwd).patch;
+}
+
+/**
+ * Applies a patch produced by captureHandoffPatch. Written byte-for-byte (no newline
+ * normalisation); `--3way` falls back to a merge when the base differs.
+ */
 export function applyPatchText(patchText: string, cwd: string = process.cwd()): void {
-  const tmpFile = path.join(os.tmpdir(), `agent-brain-${Date.now()}.patch`);
-  const normalized = patchText.endsWith("\n") ? patchText : `${patchText}\n`;
-  fs.writeFileSync(tmpFile, normalized, "utf8");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-brain-apply-"));
+  const tmpFile = path.join(tmpDir, "handoff.patch");
+  fs.writeFileSync(tmpFile, Buffer.from(patchText, "utf8"));
   try {
-    runGit(["apply", "--3way", "--ignore-space-change", tmpFile], cwd);
+    runGitRaw(["apply", "--3way", "--whitespace=nowarn", tmpFile], cwd);
   } finally {
-    fs.rmSync(tmpFile, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
