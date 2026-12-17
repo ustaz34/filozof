@@ -16,6 +16,11 @@ import {
 } from "../security/webhook-policy.js";
 
 export class BrainWake extends BrainContracts {
+  /** Outbound fetch used for wake deliveries (seam so tests can observe/stub deliveries). */
+  protected wakeFetch(url: string, init: RequestInit): Promise<Response> {
+    return fetch(url, init);
+  }
+
   async registerWakeTarget(input: {
     projectId: string;
     target_id?: string;
@@ -184,13 +189,13 @@ export class BrainWake extends BrainContracts {
         ];
         if (input.task_id) {
           promptLines.push(
-            `Next step: Call resume_handoff(task_id="${input.task_id}") or inspect pending AgentBrain MCP alerts/messages and continue.`
+            `Next step: Call resume_task(task_id="${input.task_id}") or inspect pending AgentBrain MCP alerts/messages and continue.`
           );
         }
 
         routinesFired++;
         try {
-          const resp = await fetch(routineCheck.url, {
+          const resp = await this.wakeFetch(routineCheck.url, {
             method: "POST",
             headers: {
               Authorization: `Bearer ${routineToken}`,
@@ -287,7 +292,7 @@ export class BrainWake extends BrainContracts {
       }
 
       deliveries.push(
-        fetch(urlCheck.url, {
+        this.wakeFetch(urlCheck.url, {
           method: "POST",
           headers,
           body: bodyStr,
