@@ -5,6 +5,8 @@ import type { ProjectBrainDO } from "../src/brain-do.js";
 
 const API = (projectId: string, path: string) => `http://example.com/api/${projectId}/${path}`;
 const HEADERS = { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" };
+// Retention and on-demand prune are admin routes (#32): DASHBOARD_TOKEN, not BRAIN_API_KEY.
+const ADMIN_HEADERS = { Authorization: "Bearer test-dashboard-secret-token", "Content-Type": "application/json" };
 
 async function post(projectId: string, path: string, body: unknown): Promise<{ status: number; json: any }> {
   const res = await exports.default.fetch(API(projectId, path), {
@@ -211,14 +213,14 @@ describe("alarm prunes storage by a configurable retention policy (#48)", () => 
 
     const set = await exports.default.fetch(API(projectId, "retention"), {
       method: "PUT",
-      headers: HEADERS,
+      headers: ADMIN_HEADERS,
       body: JSON.stringify({ landedCommitsKeep: 50 })
     });
     expect(set.status).toBe(200);
     expect(((await set.json()) as any).retention).toMatchObject({ landedCommitsKeep: 50, eventDays: 30 });
     const bad = await exports.default.fetch(API(projectId, "retention"), {
       method: "PUT",
-      headers: HEADERS,
+      headers: ADMIN_HEADERS,
       body: JSON.stringify({ noSuchKey: 1 })
     });
     expect(bad.status).toBe(400);
@@ -248,7 +250,12 @@ describe("alarm prunes storage by a configurable retention policy (#48)", () => 
       q.exec("INSERT INTO wake_outbox (id, dedupe_key, target_id, event_type, summary, status, next_attempt_at, created_at, updated_at) VALUES ('w-pend', 'd2', 'tg', 'X', 's', 'pending', ?, ?, ?)", Date.now() + day, old, old);
     });
 
-    const res = await post(projectId, "maintenance/prune", {});
+    const pruneRes = await exports.default.fetch(API(projectId, "maintenance/prune"), {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: "{}"
+    });
+    const res = { status: pruneRes.status, json: (await pruneRes.json()) as any };
     expect(res.status).toBe(200);
     expect(res.json.report).toMatchObject({
       ran: true,

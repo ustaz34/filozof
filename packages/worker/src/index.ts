@@ -32,6 +32,13 @@ import {
   verifyDashboardAuth,
   verifyDashboardTokenValue
 } from "./security/auth.js";
+import {
+  classifyError,
+  decodeParam,
+  isProjectAllowed,
+  readJson,
+  validateProjectId
+} from "./security/request-policy.js";
 
 export { ProjectBrainDO };
 
@@ -75,10 +82,72 @@ function jsonResponse(body: unknown, status = 200): Response {
 const GRAPH_SYNC_MAX_NODES = 2000;
 const GRAPH_SYNC_MAX_EDGES = 20000;
 
-function validateProjectId(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const decoded = decodeURIComponent(raw).trim();
-  return /^[a-zA-Z0-9._-]{1,128}$/.test(decoded) ? decoded : null;
+function errorToResponse(err: unknown, route: string): Response {
+  const result = classifyError(err);
+  if (result.log) {
+    const e = err as { name?: string; message?: string; stack?: string } | null;
+    console.error(
+      JSON.stringify({
+        level: "error",
+        route,
+        request_id: result.requestId,
+        name: e?.name,
+        error: e?.message ?? String(err),
+        stack: e?.stack
+      })
+    );
+  }
+  return jsonResponse(result.body, result.status);
+}
+
+/** Canonical JSON (sorted keys) so two equal configs compare equal regardless of key order. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    return `{${Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * Route authorization classes (#32):
+ * - "human": DASHBOARD_TOKEN only. BRAIN_API_KEY (held by every agent) gets 403, so an agent
+ *   cannot approve its own playbook/upgrade, change retention, prune or re-embed everything.
+ * - "config": PUT config. DASHBOARD_TOKEN always; BRAIN_API_KEY only to bootstrap (no config
+ *   stored yet) or to re-send the identical config (`agent-brain land` syncs before landing).
+ * - "dashboard": DASHBOARD_TOKEN or BRAIN_API_KEY (read views and memory management).
+ * - "agent": BRAIN_API_KEY (coordination routes used by CLI / hooks).
+ */
+type RouteAuthClass = "human" | "config" | "dashboard" | "agent";
+
+function classifyRoute(method: string, subPath: string, url: URL): RouteAuthClass {
+  if (
+    (method === "PATCH" && /^extensions\/[^/]+\/review$/.test(subPath)) ||
+    (method === "GET" && subPath === "extensions" && url.searchParams.get("include_unreviewed") === "1") ||
+    (method === "PATCH" && /^upgrades\/[^/]+$/.test(subPath)) ||
+    (method === "PUT" && subPath === "retention") ||
+    (method === "POST" && subPath === "maintenance/prune") ||
+    (method === "POST" && subPath === "memory/reindex-vectors")
+  ) {
+    return "human";
+  }
+  if (method === "PUT" && subPath === "config") return "config";
+  if (
+    subPath === "snapshot" ||
+    subPath === "radar" ||
+    subPath === "events" ||
+    subPath === "contracts" ||
+    subPath.startsWith("upgrades") ||
+    subPath.startsWith("memory")
+  ) {
+    return "dashboard";
+  }
+  return "agent";
 }
 
 async function handleRestApi(
@@ -90,50 +159,31 @@ async function handleRestApi(
   const stub = env.PROJECT_BRAIN.getByName(projectId);
   const url = new URL(request.url);
 
-  // Human-only routes: reviewing agent-written protocols/playbooks. Agents hold BRAIN_API_KEY,
-  // so these accept DASHBOARD_TOKEN alone; otherwise an agent could approve its own playbook.
-  const isHumanReviewRoute =
-    (request.method === "PATCH" && /^extensions\/[^/]+\/review$/.test(subPath)) ||
-    (request.method === "GET" && subPath === "extensions" && url.searchParams.get("include_unreviewed") === "1");
-  if (isHumanReviewRoute) {
-    const token = extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token");
-    const humanAuthorized = await verifyDashboardTokenValue(token, env.DASHBOARD_TOKEN, undefined);
-    if (!humanAuthorized) {
-      return jsonResponse(
-        { ok: false, error: "This route requires DASHBOARD_TOKEN (human review); BRAIN_API_KEY is not accepted." },
-        403
-      );
-    }
+  const presented = extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token");
+  const isHuman = await verifyDashboardTokenValue(presented, env.DASHBOARD_TOKEN, undefined);
+  const isAgent = await verifyBrainApiKey(request, env.BRAIN_API_KEY);
+  const authClass = classifyRoute(request.method, subPath, url);
+
+  if (authClass === "human" && !isHuman) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "admin_required",
+        error: isAgent && !isHuman
+          ? "Bu uç yalnız DASHBOARD_TOKEN (insan onayı) kabul eder; ajan anahtarı (BRAIN_API_KEY) reddedildi."
+          : "Unauthorized"
+      },
+      isAgent ? 403 : 401
+    );
   }
-
-  // Dashboard + CLI read/memory management endpoints accept DASHBOARD_TOKEN or BRAIN_API_KEY
-  const isDashboardEligible =
-    subPath === "snapshot" ||
-    subPath === "radar" ||
-    subPath === "events" ||
-    subPath === "contracts" ||
-    subPath.startsWith("upgrades") ||
-    subPath.startsWith("memory");
-
-  const authorized = isHumanReviewRoute
-    ? true // already verified against DASHBOARD_TOKEN above
-    : isDashboardEligible
-    ? await verifyDashboardAuth(request, env.DASHBOARD_TOKEN, env.BRAIN_API_KEY)
-    : await verifyBrainApiKey(request, env.BRAIN_API_KEY);
-
-  if (!authorized) {
+  if ((authClass === "agent" && !isAgent) || ((authClass === "dashboard" || authClass === "config") && !isHuman && !isAgent)) {
     return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
   }
 
   try {
     if (request.method === "GET" && subPath === "snapshot") {
       // Unreviewed protocol/playbook bodies only for DASHBOARD_TOKEN, not BRAIN_API_KEY (#32)
-      const human = await verifyDashboardTokenValue(
-        extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token"),
-        env.DASHBOARD_TOKEN,
-        undefined
-      );
-      return jsonResponse(await stub.getDashboardSnapshot(projectId, { include_unreviewed: human }));
+      return jsonResponse(await stub.getDashboardSnapshot(projectId, { include_unreviewed: isHuman }));
     }
 
     if (request.method === "GET" && subPath === "radar") {
@@ -142,8 +192,26 @@ async function handleRestApi(
     }
 
     if (request.method === "PUT" && subPath === "config") {
-      const raw = await request.json();
+      const raw = await readJson(request);
       const parsed = AgentBrainConfigSchema.parse(raw);
+      if (!isHuman) {
+        // Agent key (#32): first-time bootstrap or an unchanged config only.
+        const current = await stub.getProjectConfig(projectId);
+        if (current && canonicalJson(current) !== canonicalJson(parsed)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "admin_required",
+              error:
+                "Proje ayarını (şeritler, süreler) değiştirmek DASHBOARD_TOKEN ister; ajan anahtarı yalnız ilk kurulumda ya da ayar aynıyken kabul edilir. Sahibi şunu çalıştırmalı: BRAIN_API_KEY=<DASHBOARD_TOKEN> agent-brain config-sync"
+            },
+            403
+          );
+        }
+        if (current) {
+          return jsonResponse({ ok: true, config: current, unchanged: true });
+        }
+      }
       return jsonResponse(await stub.configureProject({ projectId, config: parsed }));
     }
 
@@ -158,7 +226,7 @@ async function handleRestApi(
 
     if (request.method === "PUT" && subPath === "retention") {
       // Validated here as well, so a bad body is a 400 without an error crossing the DO RPC.
-      const retention = RetentionPolicyPatchSchema.strict().parse(await request.json());
+      const retention = RetentionPolicyPatchSchema.strict().parse(await readJson(request));
       return jsonResponse(await stub.setRetentionPolicy({ projectId, retention }));
     }
 
@@ -175,7 +243,7 @@ async function handleRestApi(
           branch: z.string().optional(),
           task_id: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.registerSession({ projectId, ...body }));
     }
 
@@ -188,14 +256,14 @@ async function handleRestApi(
           summary: z.string().optional(),
           raw_output: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.recordTurnEnd({ projectId, ...body }));
     }
 
     if (request.method === "POST" && subPath === "sessions/end") {
       const body = z
         .object({ session_id: z.string().min(1), reason: z.string().max(200).optional() })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.endSession({ projectId, ...body }));
     }
 
@@ -207,7 +275,7 @@ async function handleRestApi(
           file_path: z.string().min(1).optional(),
           symbol_name: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.releaseClaims({ projectId, ...body }));
     }
 
@@ -219,7 +287,7 @@ async function handleRestApi(
           symbol_name: z.string().optional(),
           reason: z.string().min(1).max(500)
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.overrideClaim({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : 409);
     }
@@ -234,7 +302,7 @@ async function handleRestApi(
           intent: z.string().min(1),
           severity: ClaimSeveritySchema.optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.claimSymbols({ projectId, ...body }));
     }
 
@@ -247,7 +315,7 @@ async function handleRestApi(
           summary: z.string().min(1),
           payload: z.record(z.string(), z.unknown()).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.postEvent({ projectId, ...body }));
     }
 
@@ -267,7 +335,7 @@ async function handleRestApi(
     if (request.method === "POST" && subPath === "memory/reindex-vectors") {
       const body = z
         .object({ include_skipped: z.boolean().optional() })
-        .parse(await request.json().catch(() => ({})));
+        .parse(await readJson(request, {}));
       return jsonResponse(await stub.reindexVectors({ projectId, ...body }));
     }
 
@@ -281,13 +349,13 @@ async function handleRestApi(
           related_files: z.array(z.string()).optional(),
           created_by: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const saved = await stub.memorySave({ projectId, ...body });
       return jsonResponse(saved, saved.ok ? 200 : saved.code === "sensitive_content" ? 422 : 409);
     }
 
     if (request.method === "PATCH" && subPath.startsWith("memory/")) {
-      const memoryId = subPath.slice("memory/".length);
+      const memoryId = decodeParam(subPath.slice("memory/".length));
       const body = z
         .object({
           content: z.string().min(1).optional(),
@@ -295,7 +363,7 @@ async function handleRestApi(
           scope: z.string().optional(),
           status: z.enum(["active", "superseded"]).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const updated = await stub.updateMemoryItem({
         projectId,
         id: memoryId,
@@ -311,14 +379,14 @@ async function handleRestApi(
     }
 
     if (request.method === "POST" && /^memory\/[^/]+\/review$/.test(subPath)) {
-      const memoryId = decodeURIComponent(subPath.slice("memory/".length, -"/review".length));
+      const memoryId = decodeParam(subPath.slice("memory/".length, -"/review".length));
       const body = z
         .object({
           still_valid: z.boolean(),
           note: z.string().max(2000).optional(),
           reviewed_by: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const reviewed = await stub.reviewMemoryItem({ projectId, id: memoryId, ...body });
       if (!reviewed) {
         return jsonResponse({ ok: false, error: "Memory item not found" }, 404);
@@ -350,7 +418,7 @@ async function handleRestApi(
           expected_version: z.number().int().nonnegative().optional(),
           takeover_reason: z.string().max(2000).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const published = await stub.publishContract({ projectId, ...body });
       return jsonResponse(published, published.ok ? 200 : 409);
     }
@@ -362,19 +430,19 @@ async function handleRestApi(
           task_id: z.string().min(1),
           add_dependency: z.boolean().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.subscribeContract({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : 400);
     }
 
     if (request.method === "PUT" && subPath.startsWith("tasks/") && subPath.endsWith("/dependencies")) {
-      const taskId = subPath.slice("tasks/".length, -"/dependencies".length);
+      const taskId = decodeParam(subPath.slice("tasks/".length, -"/dependencies".length));
       const body = z
         .object({
           depends_on: z.array(z.string()),
           title: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.setTaskDependencies({ projectId, task_id: taskId, ...body });
       return jsonResponse(res, res.ok ? 200 : 400);
     }
@@ -391,7 +459,7 @@ async function handleRestApi(
           snapshot: HandoffSnapshotSchema,
           patch_text: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.saveHandoff({ projectId, ...body }));
     }
 
@@ -409,7 +477,7 @@ async function handleRestApi(
         });
       const res = await stub.getHandoffPatchChunk({
         projectId,
-        task_id: decodeURIComponent(patchRoute[1]!),
+        task_id: decodeParam(patchRoute[1]!),
         ...q
       });
       return jsonResponse(res, res.ok ? 200 : 404);
@@ -427,7 +495,7 @@ async function handleRestApi(
           takeover_reason: z.string().max(500).optional(),
           inline_patch_max_bytes: z.number().int().min(0).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.resumeTaskChecked({ projectId, ...body });
       // 409: another live session owns the task (or the owner changed since the caller looked)
       return jsonResponse(res.ok ? res.bundle : res, res.ok ? 200 : 409);
@@ -441,7 +509,7 @@ async function handleRestApi(
           files: z.array(z.string().min(1)).min(1),
           session_id: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.markContractSkeletonLanded({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : 400);
     }
@@ -472,7 +540,7 @@ async function handleRestApi(
           session_id: z.string().optional(),
           task_id: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));
     }
 
@@ -517,7 +585,7 @@ async function handleRestApi(
           secret_header_env: z.string().optional(),
           events: z.array(z.string()).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       // Validate here so callers get a clear 400; the DO re-checks the same policy.
       if (body.kind === "webhook") {
         const urlCheck = checkWebhookUrl(
@@ -549,15 +617,15 @@ async function handleRestApi(
           tried_approach: z.string().min(1),
           why_failed: z.string().min(1)
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.reportDeadEnd({ projectId, ...body }));
     }
 
     if (request.method === "POST" && /^dead-ends\/[^/]+\/resolve$/.test(subPath)) {
-      const deadEndId = decodeURIComponent(subPath.slice("dead-ends/".length, -"/resolve".length));
+      const deadEndId = decodeParam(subPath.slice("dead-ends/".length, -"/resolve".length));
       const body = z
         .object({ resolution: z.string().trim().min(1).max(2000), resolved_by: z.string().optional() })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const resolved = await stub.resolveDeadEnd({ projectId, id: deadEndId, ...body });
       if (!resolved) {
         return jsonResponse({ ok: false, error: "Dead end not found" }, 404);
@@ -585,7 +653,7 @@ async function handleRestApi(
           question: z.string().min(1),
           session_id: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.askAgent({ projectId, ...body }));
     }
 
@@ -596,7 +664,7 @@ async function handleRestApi(
           answer: z.string().min(1),
           session_id: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.replyAgent({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : 400);
     }
@@ -609,7 +677,7 @@ async function handleRestApi(
           schema_or_body: z.string().min(1),
           created_by_task: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const ext = await stub.registerExtension({ projectId, ...body });
       return jsonResponse(ext, ext.ok ? 200 : 409);
     }
@@ -629,10 +697,10 @@ async function handleRestApi(
     }
 
     if (request.method === "PATCH" && /^extensions\/[^/]+\/review$/.test(subPath)) {
-      const key = decodeURIComponent(subPath.slice("extensions/".length, -"/review".length));
+      const key = decodeParam(subPath.slice("extensions/".length, -"/review".length));
       const body = z
         .object({ review_status: ExtensionReviewStatusSchema })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const updated = await stub.reviewExtension({ projectId, key, review_status: body.review_status });
       if (!updated) {
         return jsonResponse({ ok: false, error: "Extension not found" }, 404);
@@ -649,15 +717,15 @@ async function handleRestApi(
           acceptance_criteria: z.string().min(1),
           created_by: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.proposeBrainUpgrade({ projectId, ...body }));
     }
 
     if (request.method === "PATCH" && subPath.startsWith("upgrades/")) {
-      const id = subPath.slice("upgrades/".length);
+      const id = decodeParam(subPath.slice("upgrades/".length));
       const body = z
         .object({ status: UpgradeProposalStatusSchema })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const updated = await stub.updateUpgradeProposalStatus({ projectId, id, status: body.status });
       if (!updated) {
         return jsonResponse({ ok: false, error: "Upgrade proposal not found" }, 404);
@@ -676,12 +744,12 @@ async function handleRestApi(
           changed_files: z.array(z.string()),
           override_reason: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       return jsonResponse(await stub.acquireLandingToken({ projectId, ...body }));
     }
 
     if (request.method === "GET" && subPath.startsWith("landing/")) {
-      const queueId = subPath.slice("landing/".length);
+      const queueId = decodeParam(subPath.slice("landing/".length));
       // Polling a waiting entry is its heartbeat (#20); see pollLandingEntry.
       const entry = await stub.pollLandingEntry(queueId);
       if (!entry) {
@@ -700,7 +768,7 @@ async function handleRestApi(
           onto_sha: z.string().min(1).optional(),
           override_reason: z.string().optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.completeLandingChecked({ projectId, ...body });
       // 409: caller is not the current, unexpired token holder (or entry already landed)
       return jsonResponse(res, res.ok ? 200 : 409);
@@ -709,7 +777,7 @@ async function handleRestApi(
     if (request.method === "POST" && subPath === "landing/renew") {
       const body = z
         .object({ queue_id: z.string().min(1), session_id: z.string().min(1) })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.renewLanding({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
     }
@@ -721,33 +789,186 @@ async function handleRestApi(
           session_id: z.string().min(1),
           reason: z.string().max(200).optional()
         })
-        .parse(await request.json());
+        .parse(await readJson(request));
       const res = await stub.abortLanding({ projectId, ...body });
       return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
     }
 
     return jsonResponse({ ok: false, error: `Unknown API route: ${subPath}` }, 404);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(
-      JSON.stringify({
-        level: "error",
-        route: `/api/${projectId}/${subPath}`,
-        error: message
-      })
-    );
-    return jsonResponse({ ok: false, error: message }, 400);
+    return errorToResponse(err, `${request.method} /api/${projectId}/${subPath}`);
   }
+}
+
+/** Default time an unauthenticated /ws connection gets to send its AUTH frame (#35). */
+const WS_AUTH_TIMEOUT_DEFAULT_MS = 10_000;
+/** An AUTH frame is a small JSON object; anything larger before auth is dropped (#35). */
+const WS_AUTH_FRAME_MAX_BYTES = 4096;
+
+function wsAuthTimeoutMs(env: Env): number {
+  const n = Number(env.WS_AUTH_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 60_000) : WS_AUTH_TIMEOUT_DEFAULT_MS;
+}
+
+function forwardWsToDo(
+  request: Request,
+  env: Env,
+  projectId: string,
+  human: boolean
+): Promise<Response> {
+  const forwardUrl = new URL(request.url);
+  forwardUrl.searchParams.set("projectId", projectId);
+  const headers = new Headers();
+  headers.set("Upgrade", "websocket");
+  // Set by the Worker only: client-sent values are never copied through.
+  headers.set("X-Brain-Ws-Authenticated", "1");
+  headers.set("X-Brain-Ws-Human", human ? "1" : "0");
+  return env.PROJECT_BRAIN.getByName(projectId).fetch(new Request(forwardUrl.toString(), { headers }));
+}
+
+/**
+ * /ws/:projectId (#35). The Durable Object is only contacted after authentication, so an
+ * unauthenticated caller cannot create a DO (and its SQLite storage) for an arbitrary project
+ * name; Cloudflare also advises validating in the Worker so invalid requests are not billed to a
+ * DO (https://developers.cloudflare.com/durable-objects/best-practices/websockets/).
+ * - Authorization / X-Dashboard-Token header: forwarded straight to the DO.
+ * - Browsers cannot set headers on a WebSocket, so the dashboard sends {"type":"AUTH","token"}
+ *   as its first frame. The Worker accepts the socket, waits at most WS_AUTH_TIMEOUT_MS for that
+ *   frame (closing with 1008 otherwise), then opens the DO socket and relays frames both ways.
+ */
+async function handleWebSocket(request: Request, env: Env, projectId: string): Promise<Response> {
+  const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  const presented = extractBearerToken(request) ?? request.headers.get("X-Dashboard-Token");
+  const headerAuthorized = await verifyDashboardTokenValue(presented, env.DASHBOARD_TOKEN, env.BRAIN_API_KEY);
+  if (!isUpgrade) {
+    return jsonResponse(
+      { ok: false, error: headerAuthorized ? "Expected a WebSocket upgrade" : "Unauthorized WebSocket" },
+      headerAuthorized ? 426 : 401
+    );
+  }
+  if (headerAuthorized) {
+    const human = await verifyDashboardTokenValue(presented, env.DASHBOARD_TOKEN, undefined);
+    return forwardWsToDo(request, env, projectId, human);
+  }
+
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+  server.accept();
+
+  let state: "waiting" | "connecting" | "open" | "closed" = "waiting";
+  let upstream: WebSocket | null = null;
+  const pending: Array<string | ArrayBuffer> = [];
+
+  const closeBoth = (code: number, reason: string) => {
+    if (state === "closed") return;
+    state = "closed";
+    clearTimeout(timer);
+    for (const sock of [server, upstream]) {
+      try {
+        sock?.close(code, reason);
+      } catch {
+        // already closed
+      }
+    }
+  };
+
+  const timer = setTimeout(() => {
+    if (state === "waiting" || state === "connecting") closeBoth(1008, "Auth timeout");
+  }, wsAuthTimeoutMs(env));
+
+  server.addEventListener("message", (event: MessageEvent) => {
+    const data = event.data as string | ArrayBuffer;
+    if (state === "open") {
+      try {
+        upstream?.send(data);
+      } catch {
+        closeBoth(1011, "Upstream error");
+      }
+      return;
+    }
+    if (state === "connecting") {
+      if (pending.length < 16) pending.push(data);
+      return;
+    }
+    if (state !== "waiting") return;
+
+    const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+    if (text.length > WS_AUTH_FRAME_MAX_BYTES) {
+      closeBoth(1008, "Unauthorized");
+      return;
+    }
+    let token: string | null = null;
+    try {
+      const parsed = JSON.parse(text) as { type?: unknown; token?: unknown };
+      if (parsed.type === "AUTH" && typeof parsed.token === "string") token = parsed.token;
+    } catch {
+      token = null;
+    }
+    state = "connecting";
+    void (async () => {
+      const ok = await verifyDashboardTokenValue(token, env.DASHBOARD_TOKEN, env.BRAIN_API_KEY);
+      if (!ok) {
+        closeBoth(1008, "Unauthorized");
+        return;
+      }
+      const human = await verifyDashboardTokenValue(token, env.DASHBOARD_TOKEN, undefined);
+      const res = await forwardWsToDo(request, env, projectId, human);
+      const ws = res.webSocket;
+      if (!ws || state !== "connecting") {
+        closeBoth(1011, "Upstream unavailable");
+        return;
+      }
+      upstream = ws;
+      ws.accept();
+      ws.addEventListener("message", (e: MessageEvent) => {
+        try {
+          server.send(e.data as string | ArrayBuffer);
+        } catch {
+          closeBoth(1011, "Client gone");
+        }
+      });
+      ws.addEventListener("close", (e: CloseEvent) => closeBoth(e.code >= 1000 && e.code < 5000 && ![1005, 1006, 1015].includes(e.code) ? e.code : 1011, e.reason || "Upstream closed"));
+      ws.addEventListener("error", () => closeBoth(1011, "Upstream error"));
+      clearTimeout(timer);
+      state = "open";
+      for (const m of pending.splice(0)) ws.send(m);
+    })().catch(() => closeBoth(1011, "Upstream error"));
+  });
+  server.addEventListener("close", (e: CloseEvent) => {
+    closeBoth(e.code >= 1000 && e.code < 5000 && ![1005, 1006, 1015].includes(e.code) ? e.code : 1000, e.reason || "Client closed");
+  });
+  server.addEventListener("error", () => closeBoth(1011, "Client error"));
+
+  return new Response(null, { status: 101, webSocket: client });
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await routeRequest(request, env, ctx);
+    } catch (err) {
+      // Last resort (#49): never leak a raw stack or exception text to the client.
+      return errorToResponse(err, `${request.method} ${new URL(request.url).pathname}`);
+    }
+  }
+} satisfies ExportedHandler<Env>;
+
+async function routeRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
+    // Empty segments are dropped, so `/api/p/snapshot/` and `//api/p//snapshot` route like
+    // `/api/p/snapshot` (#49 trailing-slash tolerance).
     const segments = url.pathname.split("/").filter(Boolean);
+    if (["ws", "mcp", "hooks", "api"].includes(segments[0] ?? "")) {
+      const pid = validateProjectId(segments[1]);
+      if (pid && !isProjectAllowed(env, pid)) {
+        return jsonResponse({ ok: false, error: "Unknown project" }, 404);
+      }
+    }
 
     // Public health endpoint
     if (url.pathname === "/health") {
@@ -782,21 +1003,7 @@ export default {
           400
         );
       }
-      const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
-      const headerAuthorized = await verifyDashboardAuth(
-        request,
-        env.DASHBOARD_TOKEN,
-        env.BRAIN_API_KEY
-      );
-      if (!isUpgrade && !headerAuthorized) {
-        return jsonResponse({ ok: false, error: "Unauthorized WebSocket" }, 401);
-      }
-      const stub = env.PROJECT_BRAIN.getByName(projectId);
-      const forwardUrl = new URL(request.url);
-      forwardUrl.searchParams.set("projectId", projectId);
-      const forwardHeaders = new Headers(request.headers);
-      forwardHeaders.set("X-Brain-Ws-Authenticated", headerAuthorized ? "1" : "0");
-      return stub.fetch(new Request(forwardUrl.toString(), { headers: forwardHeaders }));
+      return handleWebSocket(request, env, projectId);
     }
 
     // 2. Streamable HTTP Remote MCP: /mcp/:projectId
@@ -858,4 +1065,4 @@ export default {
       200
     );
   }
-} satisfies ExportedHandler<Env>;
+}

@@ -22,7 +22,6 @@ import type {
 import {
   type WsAttachment
 } from "./codec.js";
-import { verifyDashboardTokenValue } from "../security/auth.js";
 import { VECTOR_MAX_ITEMS_PER_RUN } from "../memory/vector-queue.js";
 import type { ImpactRadiusResultBounded } from "./code-graph.js";
 
@@ -246,31 +245,35 @@ export class ProjectBrainDO extends BrainLanding {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const projectId = url.searchParams.get("projectId") ?? undefined;
-    if (projectId) {
-      this.ensureProjectId(projectId);
-    }
 
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      const preAuthed = request.headers.get("X-Brain-Ws-Authenticated") === "1";
+      // The Worker authenticates before it contacts this DO (#35): an upgrade without its
+      // marker never gets a socket, so no unauthenticated socket can sit open here.
+      if (request.headers.get("X-Brain-Ws-Authenticated") !== "1") {
+        return new Response("Unauthorized WebSocket", { status: 401 });
+      }
+      if (projectId) {
+        this.ensureProjectId(projectId);
+      }
+      const human = request.headers.get("X-Brain-Ws-Human") === "1";
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server, ["dashboard"]);
-      // Header-authenticated upgrades can't tell DASHBOARD_TOKEN from BRAIN_API_KEY here, so they
-      // get the agent view; the dashboard authenticates with an AUTH frame (human below).
       server.serializeAttachment({
-        authenticated: preAuthed,
+        authenticated: true,
         projectId,
-        human: false
+        human
       } satisfies WsAttachment);
 
-      if (preAuthed) {
-        const snapshot = await this.getDashboardSnapshot(projectId);
-        server.send(JSON.stringify({ type: "SNAPSHOT", data: snapshot } satisfies WsMessage));
-      }
+      const snapshot = await this.getDashboardSnapshot(projectId, { include_unreviewed: human });
+      server.send(JSON.stringify({ type: "SNAPSHOT", data: snapshot } satisfies WsMessage));
 
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    if (projectId) {
+      this.ensureProjectId(projectId);
+    }
     return Response.json(await this.getDashboardSnapshot(projectId));
   }
 
@@ -284,24 +287,8 @@ export class ProjectBrainDO extends BrainLanding {
       const parsed = JSON.parse(text) as { type?: string; token?: string };
 
       if (!att.authenticated) {
-        if (parsed.type === "AUTH" && typeof parsed.token === "string") {
-          const ok = await verifyDashboardTokenValue(
-            parsed.token,
-            this.env.DASHBOARD_TOKEN,
-            this.env.BRAIN_API_KEY
-          );
-          if (ok) {
-            const human = await verifyDashboardTokenValue(parsed.token, this.env.DASHBOARD_TOKEN, undefined);
-            ws.serializeAttachment({
-              authenticated: true,
-              projectId: att.projectId,
-              human
-            } satisfies WsAttachment);
-            const snap = await this.getDashboardSnapshot(att.projectId, { include_unreviewed: human });
-            ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
-            return;
-          }
-        }
+        // Not reachable for sockets accepted by fetch() above (#35); kept as a guard for
+        // sockets from an older deployment that hibernated before the upgrade.
         ws.close(1008, "Unauthorized");
         return;
       }
