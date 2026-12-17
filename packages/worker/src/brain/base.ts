@@ -35,6 +35,47 @@ export class BrainBase extends DurableObject<Env> {
       ensureCol("contracts", "skeleton_sha", "TEXT");
       // Agent-written protocols/playbooks need human review before other agents see them.
       ensureCol("dynamic_extensions", "review_status", "TEXT NOT NULL DEFAULT 'pending'");
+      // --- Landing queue liveness, renew/abort and monotonic main (#20, #21) ---
+      ensureCol("landing_queue", "lease_expires_at", "INTEGER");
+      ensureCol("landing_queue", "last_seen_at", "INTEGER");
+      ensureCol("landing_queue", "grant_seq", "INTEGER");
+      ensureCol("landing_queue", "onto_sha", "TEXT");
+      ensureCol("landing_queue", "end_reason", "TEXT");
+      ensureCol("landing_queue", "updated_at", "INTEGER");
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_landing_queue_session ON landing_queue(session_id, status)"
+      );
+      // --- Session lifecycle and claim release/override (#22, #23) ---
+      // Why a task is paused: 'stop'/'session_end' pauses are undone by the owner's next tool turn;
+      // a handoff's explicit pause (NULL) is not.
+      ensureCol("tasks", "paused_reason", "TEXT");
+      this.ctx.storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS claim_overrides (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          file_path TEXT NOT NULL,
+          symbol_name TEXT NOT NULL DEFAULT '*',
+          bypassed_claim_ids_json TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        )`
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_claim_overrides_session ON claim_overrides(session_id, file_path)"
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_claims_session ON symbol_claims(session_id)"
+      );
+      // --- Indexes for alarm cleanup and status scans (#48) ---
+      this.ctx.storage.sql.exec(
+        `CREATE INDEX IF NOT EXISTS idx_landing_queue_status ON landing_queue(status);
+         CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status, last_heartbeat);
+         CREATE INDEX IF NOT EXISTS idx_claims_expires ON symbol_claims(expires_at);
+         CREATE INDEX IF NOT EXISTS idx_landed_commits_parent ON landed_commits(parent_base_sha);
+         CREATE INDEX IF NOT EXISTS idx_patch_blobs_created ON patch_blobs(created_at);
+         CREATE INDEX IF NOT EXISTS idx_tasks_patch_ref ON tasks(patch_ref)`
+      );
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

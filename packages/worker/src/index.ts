@@ -19,6 +19,7 @@ import { z } from "zod";
 import { ProjectBrainDO } from "./brain-do.js";
 import type { Env } from "./env.js";
 import { handleHookRequest } from "./hooks/handler.js";
+import { RetentionPolicyPatchSchema } from "./brain/retention.js";
 import { handleMcpRequest } from "./mcp/handler.js";
 import {
   checkWakeSecretEnvName,
@@ -136,6 +137,21 @@ async function handleRestApi(
       return jsonResponse({ config: await stub.getProjectConfig(projectId) });
     }
 
+    // #48: storage retention policy and an on-demand prune run.
+    if (request.method === "GET" && subPath === "retention") {
+      return jsonResponse({ ok: true, retention: await stub.getRetentionPolicy() });
+    }
+
+    if (request.method === "PUT" && subPath === "retention") {
+      // Validated here as well, so a bad body is a 400 without an error crossing the DO RPC.
+      const retention = RetentionPolicyPatchSchema.strict().parse(await request.json());
+      return jsonResponse(await stub.setRetentionPolicy({ projectId, retention }));
+    }
+
+    if (request.method === "POST" && subPath === "maintenance/prune") {
+      return jsonResponse({ ok: true, report: await stub.pruneStorage({ force: true }) });
+    }
+
     if (request.method === "POST" && subPath === "sessions") {
       const body = z
         .object({
@@ -147,6 +163,51 @@ async function handleRestApi(
         })
         .parse(await request.json());
       return jsonResponse(await stub.registerSession({ projectId, ...body }));
+    }
+
+    // #23: per-turn heartbeat (Claude Code Stop) vs. real session end (SessionEnd).
+    if (request.method === "POST" && subPath === "sessions/turn-end") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          task_id: z.string().optional(),
+          summary: z.string().optional(),
+          raw_output: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.recordTurnEnd({ projectId, ...body }));
+    }
+
+    if (request.method === "POST" && subPath === "sessions/end") {
+      const body = z
+        .object({ session_id: z.string().min(1), reason: z.string().max(200).optional() })
+        .parse(await request.json());
+      return jsonResponse(await stub.endSession({ projectId, ...body }));
+    }
+
+    // #22: release own claims / logged override of someone else's blocking claim.
+    if (request.method === "POST" && subPath === "claims/release") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          file_path: z.string().min(1).optional(),
+          symbol_name: z.string().optional()
+        })
+        .parse(await request.json());
+      return jsonResponse(await stub.releaseClaims({ projectId, ...body }));
+    }
+
+    if (request.method === "POST" && subPath === "claims/override") {
+      const body = z
+        .object({
+          session_id: z.string().min(1),
+          file_path: z.string().min(1),
+          symbol_name: z.string().optional(),
+          reason: z.string().min(1).max(500)
+        })
+        .parse(await request.json());
+      const res = await stub.overrideClaim({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : 409);
     }
 
     if (request.method === "POST" && subPath === "claims") {
@@ -290,16 +351,42 @@ async function handleRestApi(
       return jsonResponse(await stub.saveHandoff({ projectId, ...body }));
     }
 
+    // #18: page a stored handoff patch instead of returning it whole.
+    const patchRoute = /^handoff\/([^/]+)\/patch$/.exec(subPath);
+    if (request.method === "GET" && patchRoute) {
+      const q = z
+        .object({
+          offset: z.coerce.number().int().min(0).optional(),
+          limit: z.coerce.number().int().min(1).optional()
+        })
+        .parse({
+          offset: url.searchParams.get("offset") ?? undefined,
+          limit: url.searchParams.get("limit") ?? undefined
+        });
+      const res = await stub.getHandoffPatchChunk({
+        projectId,
+        task_id: decodeURIComponent(patchRoute[1]!),
+        ...q
+      });
+      return jsonResponse(res, res.ok ? 200 : 404);
+    }
+
     if (request.method === "POST" && subPath === "resume") {
       const body = z
         .object({
           task_id: z.string().min(1),
           new_session_id: z.string().optional(),
           environment: SessionEnvironmentSchema.optional(),
-          machine_label: z.string().optional()
+          machine_label: z.string().optional(),
+          expected_owner_session_id: z.string().nullable().optional(),
+          takeover: z.boolean().optional(),
+          takeover_reason: z.string().max(500).optional(),
+          inline_patch_max_bytes: z.number().int().min(0).optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.resumeTask({ projectId, ...body }));
+      const res = await stub.resumeTaskChecked({ projectId, ...body });
+      // 409: another live session owns the task (or the owner changed since the caller looked)
+      return jsonResponse(res.ok ? res.bundle : res, res.ok ? 200 : 409);
     }
 
     if (request.method === "POST" && subPath === "contracts/skeleton") {
@@ -527,7 +614,8 @@ async function handleRestApi(
 
     if (request.method === "GET" && subPath.startsWith("landing/")) {
       const queueId = subPath.slice("landing/".length);
-      const entry = await stub.getLandingEntry(queueId);
+      // Polling a waiting entry is its heartbeat (#20); see pollLandingEntry.
+      const entry = await stub.pollLandingEntry(queueId);
       if (!entry) {
         return jsonResponse({ ok: false, error: "Queue entry not found" }, 404);
       }
@@ -539,10 +627,35 @@ async function handleRestApi(
         .object({
           queue_id: z.string().min(1),
           landed_sha: z.string().optional(),
-          status: z.enum(["landed", "aborted"])
+          status: z.enum(["landed", "aborted"]),
+          session_id: z.string().min(1).optional(),
+          onto_sha: z.string().min(1).optional(),
+          override_reason: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.completeLanding({ projectId, ...body }));
+      const res = await stub.completeLandingChecked({ projectId, ...body });
+      // 409: caller is not the current, unexpired token holder (or entry already landed)
+      return jsonResponse(res, res.ok ? 200 : 409);
+    }
+
+    if (request.method === "POST" && subPath === "landing/renew") {
+      const body = z
+        .object({ queue_id: z.string().min(1), session_id: z.string().min(1) })
+        .parse(await request.json());
+      const res = await stub.renewLanding({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
+    }
+
+    if (request.method === "POST" && subPath === "landing/abort") {
+      const body = z
+        .object({
+          queue_id: z.string().min(1),
+          session_id: z.string().min(1),
+          reason: z.string().max(200).optional()
+        })
+        .parse(await request.json());
+      const res = await stub.abortLanding({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
     }
 
     return jsonResponse({ ok: false, error: `Unknown API route: ${subPath}` }, 404);

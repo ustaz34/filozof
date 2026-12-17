@@ -181,6 +181,7 @@ export class BrainHandoff extends BrainMemory {
         lane_id = COALESCE(excluded.lane_id, tasks.lane_id),
         wip_branch = COALESCE(excluded.wip_branch, tasks.wip_branch),
         status = excluded.status,
+        paused_reason = NULL,
         handoff_snapshot_json = excluded.handoff_snapshot_json,
         patch_ref = COALESCE(excluded.patch_ref, tasks.patch_ref),
         depends_on_json = COALESCE(excluded.depends_on_json, tasks.depends_on_json),
@@ -236,6 +237,7 @@ export class BrainHandoff extends BrainMemory {
         input.session_id
       );
     }
+    if (!input.mark_stopped) this.extendSessionClaims(input.session_id, now);
 
     const effectiveTaskId = input.task_id ?? sessionRow?.task_id ?? null;
     let tailLength = 0;
@@ -272,10 +274,27 @@ export class BrainHandoff extends BrainMemory {
       tailLength = turns.length;
 
       if (taskRow) {
+        const pausedReason = (taskRow as TaskRecord & { paused_reason?: string | null }).paused_reason ?? null;
+        let nextStatus = taskRow.status;
+        let nextPausedReason = pausedReason;
+        if (input.mark_stopped && taskRow.status === "in_progress") {
+          nextStatus = "paused";
+          nextPausedReason = "stop";
+        } else if (
+          !input.mark_stopped &&
+          taskRow.status === "paused" &&
+          taskRow.owner_session_id === input.session_id &&
+          (pausedReason === "stop" || pausedReason === "session_end")
+        ) {
+          // #23: the owner is working again after a Stop/SessionEnd pause (not after an explicit handoff).
+          nextStatus = "in_progress";
+          nextPausedReason = null;
+        }
         this.ctx.storage.sql.exec(
-          "UPDATE tasks SET verbatim_tail_json = ?, status = ?, updated_at = ? WHERE task_id = ?",
+          "UPDATE tasks SET verbatim_tail_json = ?, status = ?, paused_reason = ?, updated_at = ? WHERE task_id = ?",
           JSON.stringify(turns),
-          input.mark_stopped && taskRow.status === "in_progress" ? "paused" : taskRow.status,
+          nextStatus,
+          nextPausedReason,
           now,
           effectiveTaskId
         );
@@ -307,13 +326,116 @@ export class BrainHandoff extends BrainMemory {
     return { ok: true, heartbeat: now, tail_length: tailLength };
   }
 
-  async resumeTask(input: {
+  /**
+   * Reads one piece of a task's stored handoff patch (#18), so a large patch never has to travel
+   * in one MCP result. Offsets are UTF-8 byte offsets into the whole patch; a chunk ends after its
+   * last newline when it has one (whole lines), otherwise on a UTF-8 character boundary, so
+   * concatenating chunks in `next_offset` order reproduces the patch exactly (check `sha256`).
+   */
+  async getHandoffPatchChunk(input: {
     projectId: string;
     task_id: string;
-    new_session_id?: string;
-    environment?: SessionEnvironment;
-    machine_label?: string;
-  }): Promise<ResumeTaskBundle> {
+    offset?: number;
+    limit?: number;
+  }): Promise<HandoffPatchChunk | { ok: false; code: "not_found" | "no_patch"; error: string }> {
+    this.ensureProjectId(input.projectId);
+    const task = this.ctx.storage.sql
+      .exec<{ patch_ref: string | null }>("SELECT patch_ref FROM tasks WHERE task_id = ?", input.task_id)
+      .toArray()[0];
+    if (!task) {
+      return { ok: false, code: "not_found", error: `Görev bulunamadı: '${input.task_id}'` };
+    }
+    const patch = await this.loadPatchArtifact(task.patch_ref);
+    if (patch === null) {
+      return { ok: false, code: "no_patch", error: `Görev '${input.task_id}' için kayıtlı yama yok.` };
+    }
+    const bytes = utf8Encoder.encode(patch);
+    const total = bytes.byteLength;
+    const limit = Math.min(
+      Math.max(Math.floor(input.limit ?? PATCH_CHUNK_DEFAULT_BYTES), PATCH_CHUNK_MIN_BYTES),
+      PATCH_CHUNK_MAX_BYTES
+    );
+    let offset = Math.max(0, Math.floor(input.offset ?? 0));
+    if (offset > total) offset = total;
+    // A caller-supplied offset inside a multi-byte character is moved back to its start.
+    while (offset > 0 && offset < total && (bytes[offset]! & 0xc0) === 0x80) offset--;
+
+    let end = Math.min(total, offset + limit);
+    if (end < total) {
+      const lastNl = bytes.lastIndexOf(0x0a, end - 1);
+      if (lastNl >= offset) {
+        end = lastNl + 1;
+      } else {
+        while (end > offset && (bytes[end]! & 0xc0) === 0x80) end--;
+        if (end === offset) end = Math.min(total, offset + limit); // cannot happen for limit >= 4
+      }
+    }
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return {
+      ok: true,
+      task_id: input.task_id,
+      offset,
+      next_offset: end < total ? end : null,
+      total_bytes: total,
+      chunk: new TextDecoder().decode(bytes.subarray(offset, end)),
+      done: end >= total,
+      sha256: Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")
+    };
+  }
+
+  /**
+   * End of one assistant turn (Claude Code `Stop` hook fires after every response, #23): records
+   * the turn summary and acts as a heartbeat. Unlike the legacy mark_stopped path it neither idles
+   * the session nor pauses the task; a real session end goes through endSession.
+   */
+  async recordTurnEnd(input: {
+    projectId: string;
+    session_id: string;
+    task_id?: string;
+    summary?: string;
+    raw_output?: string;
+  }): Promise<{ ok: true; heartbeat: number; tail_length: number }> {
+    return this.recordToolTurn({
+      projectId: input.projectId,
+      session_id: input.session_id,
+      task_id: input.task_id,
+      tool_name: "Stop",
+      summary: input.summary?.trim() || "Tur tamamlandı",
+      raw_output: input.raw_output,
+      mark_stopped: false
+    });
+  }
+
+  /** Throwing variant for RPC/MCP callers; REST uses resumeTaskChecked (409 on ownership conflict). */
+  async resumeTask(input: ResumeTaskInput): Promise<ResumeTaskBundle & { patch_info?: ResumePatchInfo }> {
+    // MCP results above 50,000 characters are moved to a file by Claude Code
+    // (https://code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings), so the MCP path
+    // inlines only small patches unless the caller asks for more.
+    const res = await this.resumeTaskChecked({
+      ...input,
+      inline_patch_max_bytes: input.inline_patch_max_bytes ?? RESUME_INLINE_PATCH_MAX_BYTES
+    });
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    return res.bundle;
+  }
+
+  /**
+   * Ownership is a compare-and-set (#29): the resume succeeds only if
+   *  - `expected_owner_session_id` (when given) equals the current owner, or
+   *  - the current owner is free: none, the caller itself, idle/handed off/closed, its heartbeat
+   *    is older than the lease, or the task was explicitly released (status paused/queued), or
+   *  - `takeover: true` is given; that is logged as OVERRIDE_USED.
+   * The check and the ownership write run with no await in between, so two machines resuming
+   * the same task cannot both win.
+   */
+  async resumeTaskChecked(
+    input: ResumeTaskInput
+  ): Promise<
+    | { ok: true; bundle: ResumeTaskBundle & { patch_info?: ResumePatchInfo } }
+    | { ok: false; code: "owner_changed" | "owner_active"; error: string; current_owner_session_id: string | null }
+  > {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
 
@@ -329,6 +451,38 @@ export class BrainHandoff extends BrainMemory {
       input.new_session_id?.trim() || `sess_${crypto.randomUUID().slice(0, 12)}`;
     const prevOwner = existingTask.owner_session_id;
     const newExpiry = now + this.getLeaseTtlMs();
+
+    if (input.expected_owner_session_id !== undefined) {
+      const expected = input.expected_owner_session_id?.trim() || null;
+      if (expected !== prevOwner) {
+        return {
+          ok: false,
+          code: "owner_changed",
+          current_owner_session_id: prevOwner,
+          error: `Görev '${input.task_id}' sahibi değişti: beklenen '${expected ?? "yok"}', şu anki '${prevOwner ?? "yok"}'. Görev başka bir oturum tarafından devralınmış olabilir.`
+        };
+      }
+    } else if (prevOwner && prevOwner !== newSessionId && !input.takeover) {
+      const owner = this.ctx.storage.sql
+        .exec<SessionRecord>("SELECT * FROM sessions WHERE session_id = ?", prevOwner)
+        .toArray()[0];
+      const ownerLive =
+        owner !== undefined &&
+        owner.status === "active" &&
+        owner.last_heartbeat > now - this.getLeaseTtlMs();
+      const released = existingTask.status === "paused" || existingTask.status === "queued";
+      if (ownerLive && !released) {
+        return {
+          ok: false,
+          code: "owner_active",
+          current_owner_session_id: prevOwner,
+          error: `Görev '${input.task_id}' hâlâ etkin '${prevOwner}' oturumunda (${owner?.machine_label ?? "ajan"}). Devralmak için expected_owner_session_id='${prevOwner}' ya da takeover=true (gerekçeyle, kayda geçer) verin.`
+        };
+      }
+    }
+
+    const forcedTakeover =
+      Boolean(input.takeover) && prevOwner !== null && prevOwner !== newSessionId;
 
     // Atomic SQLite handoff block: session registration, old session status, task ownership & symbol claims transfer!
     this.ctx.storage.sql.exec(
@@ -373,7 +527,7 @@ export class BrainHandoff extends BrainMemory {
     }
 
     this.ctx.storage.sql.exec(
-      "UPDATE tasks SET owner_session_id = ?, status = 'in_progress', updated_at = ? WHERE task_id = ?",
+      "UPDATE tasks SET owner_session_id = ?, status = 'in_progress', paused_reason = NULL, updated_at = ? WHERE task_id = ?",
       newSessionId,
       now,
       input.task_id
@@ -419,7 +573,35 @@ export class BrainHandoff extends BrainMemory {
       )
       .toArray();
 
-    const inlinePatch = await this.loadPatchArtifact(updatedTask.patch_ref);
+    const fullPatch = await this.loadPatchArtifact(updatedTask.patch_ref);
+    let inlinePatch: string | null = fullPatch;
+    let patchInfo: ResumePatchInfo | undefined;
+    if (fullPatch !== null) {
+      const totalBytes = utf8Encoder.encode(fullPatch).byteLength;
+      const inline =
+        input.inline_patch_max_bytes === undefined || totalBytes <= input.inline_patch_max_bytes;
+      if (!inline) inlinePatch = null;
+      patchInfo = {
+        total_bytes: totalBytes,
+        inline,
+        chunk_route: `/api/${projectId}/handoff/${encodeURIComponent(input.task_id)}/patch?offset=0&limit=${PATCH_CHUNK_DEFAULT_BYTES}`
+      };
+    }
+
+    if (forcedTakeover) {
+      await this.postEvent({
+        projectId,
+        from_session: newSessionId,
+        event_type: "OVERRIDE_USED",
+        target_scope: "all",
+        summary: `[KAÇIŞ KAPISI] Görev '${input.task_id}' '${prevOwner}' oturumundan zorla devralındı. Gerekçe: ${input.takeover_reason?.trim() || "belirtilmedi"}`,
+        payload: {
+          task_id: input.task_id,
+          previous_owner_session_id: prevOwner,
+          takeover_reason: input.takeover_reason ?? null
+        }
+      });
+    }
 
     await this.postEvent({
       projectId,
@@ -429,7 +611,7 @@ export class BrainHandoff extends BrainMemory {
       summary: `Görev '${input.task_id}' yeni oturum '${newSessionId}' tarafından devralındı (önceki: ${prevOwner ?? "yok"}).`
     });
 
-    return {
+    const bundle: ResumeTaskBundle = {
       task: updatedTask,
       new_owner_session_id: newSessionId,
       previous_owner_session_id: prevOwner,
@@ -439,6 +621,7 @@ export class BrainHandoff extends BrainMemory {
       critical_events: criticalEvents,
       inline_patch: inlinePatch
     };
+    return { ok: true, bundle: patchInfo ? { ...bundle, patch_info: patchInfo } : bundle };
   }
 
   // ---------------------------------------------------------------------------
@@ -534,4 +717,54 @@ export class BrainHandoff extends BrainMemory {
     });
     return { ok: true, task: updated };
   }
+}
+
+export interface ResumeTaskInput {
+  projectId: string;
+  task_id: string;
+  new_session_id?: string;
+  environment?: SessionEnvironment;
+  machine_label?: string;
+  /** Compare-and-set: the owner the caller saw (null = unowned). Mismatch => conflict. */
+  expected_owner_session_id?: string | null;
+  /** Explicit, logged takeover from a live owner. */
+  takeover?: boolean;
+  takeover_reason?: string;
+  /**
+   * Inline the stored patch only when it is at most this many UTF-8 bytes; otherwise
+   * `inline_patch` is null and `patch_info` says how to page it (#18). Undefined = always inline
+   * (REST/CLI default; the stored patch itself is capped at MAX_R2_PATCH_BYTES).
+   */
+  inline_patch_max_bytes?: number;
+}
+
+/** Default inline cap on the MCP resume path; JSON-escaped it stays far below 50,000 chars. */
+export const RESUME_INLINE_PATCH_MAX_BYTES = 16 * 1024;
+export const PATCH_CHUNK_DEFAULT_BYTES = 16 * 1024;
+export const PATCH_CHUNK_MIN_BYTES = 1024;
+/**
+ * Upper bound per chunk. Far below the 32 MiB DO RPC message limit
+ * (https://developers.cloudflare.com/workers/runtime-apis/rpc/) and the 16 MiB response cap
+ * Claude Code applies to HTTP MCP servers (https://code.claude.com/docs/en/mcp).
+ */
+export const PATCH_CHUNK_MAX_BYTES = 1024 * 1024;
+
+export interface ResumePatchInfo {
+  total_bytes: number;
+  /** true when `inline_patch` carries the whole patch. */
+  inline: boolean;
+  /** REST route for the first chunk; continue with `next_offset`. */
+  chunk_route: string;
+}
+
+export interface HandoffPatchChunk {
+  ok: true;
+  task_id: string;
+  offset: number;
+  next_offset: number | null;
+  total_bytes: number;
+  chunk: string;
+  done: boolean;
+  /** Hex SHA-256 of the whole patch (UTF-8), to verify the reassembled text. */
+  sha256: string;
 }

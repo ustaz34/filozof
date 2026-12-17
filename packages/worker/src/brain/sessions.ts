@@ -161,6 +161,7 @@ export class BrainSessions extends BrainBase {
       now,
       input.session_id
     );
+    this.extendSessionClaims(input.session_id, now);
 
     // Find overlapping unexpired claims from OTHER sessions
     const otherClaims = this.ctx.storage.sql
@@ -255,7 +256,7 @@ export class BrainSessions extends BrainBase {
     file_path: string;
     symbol_name?: string;
     override_reason?: string;
-  }): Promise<PreEditDecision & { overridden?: boolean }> {
+  }): Promise<PreEditDecision & { overridden?: boolean; denied?: PreEditDenial[]; deny_message?: string }> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
     const normFile = normalizeRepoPath(input.file_path);
@@ -268,6 +269,7 @@ export class BrainSessions extends BrainBase {
         now,
         callerSession
       );
+      this.extendSessionClaims(callerSession, now);
     }
 
     const activeClaims = this.ctx.storage.sql
@@ -334,12 +336,256 @@ export class BrainSessions extends BrainBase {
       };
     }
 
+    // Per-session bypass recorded by overrideClaim (#22): honoured only while unexpired and only
+    // for the very claims that were bypassed; a new blocking claim needs a new override.
+    if (blockingClaims.length > 0 && callerSession) {
+      const bypass = this.findActiveBypass(callerSession, normFile, symbolName, blockingClaims, now);
+      if (bypass) {
+        advisoryNotes.push(
+          `[KAÇIŞ KAPISI ETKİN] '${normFile}' üzerindeki breaking_contract kilidi bu oturum için daha önce gerekçeyle aşıldı: "${bypass.reason}"`
+        );
+        return {
+          allowed: true,
+          overridden: true,
+          blocking_claims: blockingClaims,
+          advisory_notes: advisoryNotes,
+          hot_append_only: hotAppendOnly
+        };
+      }
+    }
+
+    if (blockingClaims.length > 0) {
+      const labels = new Map(
+        this.ctx.storage.sql
+          .exec<{ session_id: string; machine_label: string | null }>(
+            `SELECT session_id, machine_label FROM sessions WHERE session_id IN (${blockingClaims.map(() => "?").join(",")})`,
+            ...blockingClaims.map((c) => c.session_id)
+          )
+          .toArray()
+          .map((r) => [r.session_id, r.machine_label] as const)
+      );
+      const denied: PreEditDenial[] = blockingClaims.map((c) => ({
+        claim_id: c.id,
+        holder_session_id: c.session_id,
+        holder_machine_label: labels.get(c.session_id) ?? null,
+        holder_task_id: c.task_id ?? null,
+        file_path: c.file_path,
+        symbol_name: c.symbol_name ?? "*",
+        intent: c.intent,
+        expires_at: c.expires_at
+      }));
+      const holders = denied
+        .map(
+          (d) =>
+            `'${d.holder_session_id}' (${d.holder_machine_label ?? "ajan"}) '${d.file_path}#${d.symbol_name}' kilidini ${new Date(d.expires_at).toISOString()} tarihine kadar tutuyor`
+        )
+        .join("; ");
+      return {
+        allowed: false,
+        blocking_claims: blockingClaims,
+        advisory_notes: advisoryNotes,
+        hot_append_only: hotAppendOnly,
+        denied,
+        deny_message:
+          `[KİLİTLİ] ${holders}. Sahibi çöktüyse veya işi bittiyse: sahibi \`release_claims\` ile bırakabilir; ` +
+          `siz de gerekçe yazarak \`override_claim\` (file_path, reason) ile geçebilirsiniz (OVERRIDE_USED olarak herkese kaydedilir).`
+      };
+    }
+
     return {
-      allowed: blockingClaims.length === 0,
+      allowed: true,
       blocking_claims: blockingClaims,
       advisory_notes: advisoryNotes,
       hot_append_only: hotAppendOnly
     };
+  }
+
+  /** Heartbeat keeps a live session's own claims alive (#22): expiry moves to now + lease TTL. */
+  protected extendSessionClaims(sessionId: string, now = Date.now()): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE symbol_claims SET expires_at = MAX(expires_at, ?) WHERE session_id = ? AND expires_at > ?",
+      now + this.getLeaseTtlMs(),
+      sessionId,
+      now
+    );
+  }
+
+  protected findActiveBypass(
+    sessionId: string,
+    normFile: string,
+    symbolName: string,
+    blockingClaims: SymbolClaim[],
+    now: number
+  ): { reason: string } | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ symbol_name: string; bypassed_claim_ids_json: string; reason: string }>(
+        "SELECT symbol_name, bypassed_claim_ids_json, reason FROM claim_overrides WHERE session_id = ? AND file_path = ? AND expires_at > ? ORDER BY created_at DESC",
+        sessionId,
+        normFile,
+        now
+      )
+      .toArray();
+    for (const row of rows) {
+      if (row.symbol_name !== "*" && symbolName !== "*" && row.symbol_name !== symbolName) continue;
+      if (row.symbol_name !== "*" && symbolName === "*") continue;
+      let ids: string[] = [];
+      try {
+        ids = JSON.parse(row.bypassed_claim_ids_json) as string[];
+      } catch {
+        ids = [];
+      }
+      if (blockingClaims.every((c) => ids.includes(c.id))) return { reason: row.reason };
+    }
+    return null;
+  }
+
+  /**
+   * Releases the caller's own claims (#22): all of them, or one file, or one file#symbol.
+   * Only the holder's session can release; others use overrideClaim.
+   */
+  async releaseClaims(input: {
+    projectId: string;
+    session_id: string;
+    file_path?: string;
+    symbol_name?: string;
+  }): Promise<{ ok: true; released: number; claim_ids: string[] }> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const where: string[] = ["session_id = ?"];
+    const params: unknown[] = [input.session_id];
+    if (input.file_path) {
+      where.push("file_path = ?");
+      params.push(normalizeRepoPath(input.file_path));
+      if (input.symbol_name?.trim()) {
+        where.push("symbol_name = ?");
+        params.push(input.symbol_name.trim());
+      }
+    }
+    const ids = this.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM symbol_claims WHERE ${where.join(" AND ")}`, ...params)
+      .toArray()
+      .map((r) => r.id);
+    if (ids.length > 0) {
+      this.ctx.storage.sql.exec(`DELETE FROM symbol_claims WHERE ${where.join(" AND ")}`, ...params);
+      this.broadcastWs({ type: "STATE_CHANGED", reason: "claims_released", timestamp: now });
+    }
+    return { ok: true, released: ids.length, claim_ids: ids };
+  }
+
+  /**
+   * Logged escape hatch for a blocking (breaking_contract) claim held by another session (#22):
+   * posts OVERRIDE_USED and stores a per-session bypass that checkPreEdit honours for the bypassed
+   * claims until it expires (one lease TTL). The holder's claim itself is left in place.
+   */
+  async overrideClaim(input: {
+    projectId: string;
+    session_id: string;
+    file_path: string;
+    symbol_name?: string;
+    reason: string;
+  }): Promise<
+    | { ok: true; override_id: string; bypassed_claims: SymbolClaim[]; expires_at: number }
+    | { ok: false; code: "nothing_to_override" | "reason_required"; error: string }
+  > {
+    const projectId = this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const reason = input.reason?.trim() ?? "";
+    if (!reason) {
+      return { ok: false, code: "reason_required", error: "Kilidi geçmek için gerekçe (reason) zorunludur." };
+    }
+    const normFile = normalizeRepoPath(input.file_path);
+    const symbolName = input.symbol_name?.trim() || "*";
+    const blocking = this.ctx.storage.sql
+      .exec<SymbolClaim>(
+        "SELECT * FROM symbol_claims WHERE file_path = ? AND session_id != ? AND expires_at > ? AND severity = 'breaking_contract'",
+        normFile,
+        input.session_id,
+        now
+      )
+      .toArray()
+      .filter((c) => c.symbol_name === "*" || symbolName === "*" || c.symbol_name === symbolName);
+    if (blocking.length === 0) {
+      return {
+        ok: false,
+        code: "nothing_to_override",
+        error: `'${normFile}' üzerinde geçilecek etkin bir breaking_contract kilidi yok.`
+      };
+    }
+    const id = `ovr_${crypto.randomUUID().slice(0, 12)}`;
+    const expiresAt = now + this.getLeaseTtlMs();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO claim_overrides (id, session_id, file_path, symbol_name, bypassed_claim_ids_json, reason, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.session_id,
+      normFile,
+      symbolName,
+      JSON.stringify(blocking.map((c) => c.id)),
+      reason.slice(0, 500),
+      expiresAt,
+      now
+    );
+    await this.postEvent({
+      projectId,
+      from_session: input.session_id,
+      event_type: "OVERRIDE_USED",
+      target_scope: "all",
+      summary: `[KAÇIŞ KAPISI] '${input.session_id}' oturumu '${normFile}#${symbolName}' üzerindeki breaking_contract kilidini aştı (sahipler: ${[...new Set(blocking.map((c) => c.session_id))].join(", ")}). Gerekçe: ${reason.slice(0, 500)}`,
+      payload: {
+        file_path: normFile,
+        symbol_name: symbolName,
+        override_reason: reason.slice(0, 500),
+        bypassed_claims: blocking.map((c) => c.id),
+        expires_at: expiresAt
+      }
+    });
+    await this.ensureAlarmScheduled();
+    return { ok: true, override_id: id, bypassed_claims: blocking, expires_at: expiresAt };
+  }
+
+  /**
+   * Real end of a session (Claude Code SessionEnd, #23): the session goes idle, its claims and
+   * bypasses are released, and tasks it owns that are in progress are paused (paused_reason
+   * 'session_end', so they can be resumed by anyone and are restored by the owner's next turn).
+   */
+  async endSession(input: {
+    projectId: string;
+    session_id: string;
+    reason?: string;
+  }): Promise<{ ok: true; found: boolean; released_claims: number; paused_tasks: string[] }> {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const found =
+      this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM sessions WHERE session_id = ?", input.session_id)
+        .one().n > 0;
+    this.ctx.storage.sql.exec(
+      "UPDATE sessions SET status = 'idle', last_heartbeat = ? WHERE session_id = ? AND status = 'active'",
+      now,
+      input.session_id
+    );
+    const released =
+      this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM symbol_claims WHERE session_id = ?", input.session_id)
+        .one().n ?? 0;
+    this.ctx.storage.sql.exec("DELETE FROM symbol_claims WHERE session_id = ?", input.session_id);
+    this.ctx.storage.sql.exec("DELETE FROM claim_overrides WHERE session_id = ?", input.session_id);
+    const paused = this.ctx.storage.sql
+      .exec<{ task_id: string }>(
+        "SELECT task_id FROM tasks WHERE owner_session_id = ? AND status = 'in_progress'",
+        input.session_id
+      )
+      .toArray()
+      .map((r) => r.task_id);
+    if (paused.length > 0) {
+      this.ctx.storage.sql.exec(
+        "UPDATE tasks SET status = 'paused', paused_reason = 'session_end', updated_at = ? WHERE owner_session_id = ? AND status = 'in_progress'",
+        now,
+        input.session_id
+      );
+    }
+    this.broadcastWs({ type: "STATE_CHANGED", reason: "session_ended", timestamp: now });
+    return { ok: true, found, released_claims: released, paused_tasks: paused };
   }
 
   // ---------------------------------------------------------------------------
@@ -385,4 +631,16 @@ export class BrainSessions extends BrainBase {
     this.broadcastWs({ type: "EVENT", data: event });
     return event;
   }
+}
+
+/** One blocking claim behind a denied pre-edit check (#22). */
+export interface PreEditDenial {
+  claim_id: string;
+  holder_session_id: string;
+  holder_machine_label: string | null;
+  holder_task_id: string | null;
+  file_path: string;
+  symbol_name: string;
+  intent: string;
+  expires_at: number;
 }
