@@ -1,3 +1,5 @@
+import { backoffDelayMs, createCoalescedRunner, shouldReconnect } from "./live.js";
+
 const LS_PROJECT = "agent_brain_project_id";
 const LS_TOKEN = "agent_brain_dashboard_token";
 
@@ -44,6 +46,8 @@ const el = {
 };
 
 let ws = null;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
 let currentSnapshot = null;
 let activeSearchResults = null;
 
@@ -514,16 +518,39 @@ async function fetchSnapshot() {
   renderSnapshot(snap);
 }
 
-function connectWs() {
+// Many agents produce bursts of STATE_CHANGED; refresh the snapshot once per burst (#49).
+const scheduleSnapshotRefresh = createCoalescedRunner(() => fetchSnapshot(), { waitMs: 400 });
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) return;
+  const delay = backoffDelayMs(reconnectAttempt);
+  reconnectAttempt += 1;
+  setWsState(false, `YENİDEN BAĞLANIYOR (${Math.round(delay / 1000)} sn)...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWs({ manual: false });
+  }, delay);
+}
+
+function connectWs({ manual = true } = {}) {
   const { projectId, token } = getCreds();
   if (!projectId || !token) return;
 
   localStorage.setItem(LS_PROJECT, projectId);
   localStorage.setItem(LS_TOKEN, token);
 
+  if (manual) {
+    reconnectAttempt = 0;
+  }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (ws) {
+    const old = ws;
+    ws = null; // its close event must not schedule a reconnect
     try {
-      ws.close();
+      old.close(1000, "reconnect");
     } catch {
       // ignore
     }
@@ -534,30 +561,44 @@ function connectWs() {
   const wsUrl = `${proto}//${location.host}/ws/${encodeURIComponent(projectId)}`;
   setWsState(false, "CONNECTING...");
 
-  ws = new WebSocket(wsUrl);
-  ws.addEventListener("open", () => {
-    ws.send(JSON.stringify({ type: "AUTH", token }));
-    setWsState(true, "LIVE");
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+  sock.addEventListener("open", () => {
+    sock.send(JSON.stringify({ type: "AUTH", token }));
+    setWsState(false, "AUTH...");
   });
-  ws.addEventListener("message", (ev) => {
+  sock.addEventListener("message", (ev) => {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "SNAPSHOT") {
+        reconnectAttempt = 0;
+        setWsState(true, "LIVE");
         renderSnapshot(msg.data);
       } else if (msg.type === "STATE_CHANGED" || msg.type === "EVENT") {
-        fetchSnapshot().catch(() => {});
+        scheduleSnapshotRefresh();
       }
     } catch {
       // ignore
     }
   });
-  ws.addEventListener("close", () => {
-    setWsState(false, "DISCONNECTED");
+  sock.addEventListener("close", (ev) => {
+    if (ws !== sock) return; // replaced by a newer connection
+    ws = null;
+    if (!shouldReconnect(ev.code)) {
+      setWsState(false, "YETKİSİZ: DASHBOARD_TOKEN'ı kontrol edin");
+      return;
+    }
+    scheduleReconnect();
   });
-  ws.addEventListener("error", () => {
-    setWsState(false, "AUTH / WS ERROR");
+  sock.addEventListener("error", () => {
+    if (ws === sock) setWsState(false, "WS ERROR");
   });
 }
+
+// Network came back: reconnect now instead of waiting out the backoff.
+window.addEventListener("online", () => {
+  if (!ws) connectWs({ manual: true });
+});
 
 el.form.addEventListener("submit", (e) => {
   e.preventDefault();
