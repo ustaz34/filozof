@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -46,6 +47,7 @@ export interface CodeGraphScanResult {
   deleted_paths: string[];
   scanned_files: number;
   changed_files: number;
+  file_source: "git" | "walk";
   next_cache: Record<string, string>;
 }
 
@@ -62,12 +64,83 @@ function walkIndexableFiles(rootDir: string, currentDir: string, out: string[]):
       if (IGNORED_DIRS.has(entry.name)) continue;
       walkIndexableFiles(rootDir, path.join(currentDir, entry.name), out);
     } else if (entry.isFile()) {
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!INDEXABLE_EXTS.has(ext)) continue;
       const rel = normalizeRepoPath(path.relative(rootDir, path.join(currentDir, entry.name)));
       out.push(rel);
     }
   }
+}
+
+/**
+ * Paths that must never be indexed even when git reports them (untracked and not ignored):
+ * the local cache dir and Claude Code / agent-brain worktree copies living inside the repo.
+ */
+export function isExcludedRepoPath(rel: string): boolean {
+  const segments = rel.split("/");
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg === ".agent-brain-local" || seg === ".git") return true;
+    if (seg === "worktrees" && i > 0 && segments[i - 1] === ".claude") return true;
+    if (seg.endsWith("-worktrees") && i < segments.length - 1) return true;
+  }
+  return false;
+}
+
+export interface RepoFileList {
+  /** Repo-relative POSIX paths of existing regular files (every extension). */
+  files: string[];
+  source: "git" | "walk";
+}
+
+/**
+ * Lists the files to index. Inside a git work tree this is exactly what git would consider part of
+ * the project: tracked files plus untracked files that are not ignored
+ * (`git ls-files --cached --others --exclude-standard -z`, see
+ * https://git-scm.com/docs/git-ls-files). `.gitignore`, `.git/info/exclude` and
+ * core.excludesFile are honoured, so build outputs (dist-*), and ignored worktree copies drop out.
+ * -z avoids core.quotepath quoting of non-ASCII (Turkish) file names. Nested repositories and
+ * worktrees are reported by git as a single "dir/" entry and skipped. Tracked files that were
+ * deleted from the working tree are still listed by --cached, so existence is checked.
+ * Outside a git repository (or without git) it falls back to the directory walker.
+ */
+export function listRepoFiles(cwd: string): RepoFileList {
+  let raw: string | null = null;
+  try {
+    raw = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 512 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+  } catch {
+    raw = null;
+  }
+
+  if (raw === null) {
+    const walked: string[] = [];
+    walkIndexableFiles(cwd, cwd, walked);
+    return { files: walked.filter((f) => !isExcludedRepoPath(f)).sort(), source: "walk" };
+  }
+
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const entry of raw.split("\0")) {
+    if (!entry || entry.endsWith("/")) continue;
+    const rel = normalizeRepoPath(entry);
+    if (seen.has(rel) || isExcludedRepoPath(rel)) continue;
+    seen.add(rel);
+    try {
+      if (!fs.statSync(path.join(cwd, rel)).isFile()) continue; // deleted file or submodule dir
+    } catch {
+      continue;
+    }
+    files.push(rel);
+  }
+  files.sort();
+  return { files, source: "git" };
+}
+
+function isIndexable(rel: string): boolean {
+  return INDEXABLE_EXTS.has(path.posix.extname(rel).toLowerCase());
 }
 
 function sha256Short(text: string): string {
@@ -241,8 +314,8 @@ export function scanProjectCodeGraph(options: {
   previousCache?: Record<string, string>;
 }): CodeGraphScanResult {
   const { cwd, config, full = false, onlyFiles, previousCache = {} } = options;
-  const allFiles: string[] = [];
-  walkIndexableFiles(cwd, cwd, allFiles);
+  const listed = listRepoFiles(cwd);
+  const allFiles = listed.files.filter(isIndexable);
   const allFileSet = new Set(allFiles);
 
   const targetFiles =
@@ -308,6 +381,7 @@ export function scanProjectCodeGraph(options: {
     edges,
     deleted_paths: deletedPaths,
     scanned_files: targetFiles.length,
+    file_source: listed.source,
     changed_files: changedFiles,
     next_cache: nextCache
   };

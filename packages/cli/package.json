@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test dist/cli.test.js"
+    "test": "node --test dist/cli.test.js dist/indexer.test.js"
   },
   "dependencies": {
     "@agent-brain/shared": "workspace:*",
