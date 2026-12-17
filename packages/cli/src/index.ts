@@ -19,9 +19,9 @@ import {
 import { runClaudeChannelBridge } from "./channel.js";
 import { BrainClient } from "./client.js";
 import { attemptLanding, deriveTaskIdFromBranch } from "./land.js";
-import { detectProjectLanes, detectTypecheckCommand, inferProjectSlug } from "./detect.js";
+import { checkLaneCommands, detectProjectLanes, detectTypecheckCommand, findOnPath, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
-import { mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
+import { mergeAgentBrainConfig, mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
 import {
   GitCommandError,
   WipCommitError,
@@ -34,6 +34,7 @@ import {
   getBaseMainSha,
   getChangedFilesAgainstBase,
   getCurrentBranch,
+  isLocalStateGitignored,
   getOriginMainSha,
   hasOriginRemote,
   rebaseOrAbort,
@@ -331,13 +332,23 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   const skipMigrate = Boolean(flags["skip-migrate"]);
   const globalProfile = readGlobalProfile();
 
+  const agentBrainPath = path.join(cwd, ".agent-brain.json");
+  // #19: an existing .agent-brain.json is merged, not overwritten. It is read BEFORE any write
+  // (a corrupt file aborts init with nothing touched) and its values are the defaults; flags win.
+  const existingConfig = readExistingJsonObject(agentBrainPath);
+  const existingStr = (key: string): string | undefined => {
+    const v = existingConfig?.[key];
+    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+  };
+
   let projectId =
     typeof flags.project === "string" && flags.project.trim()
       ? flags.project.trim()
-      : inferProjectSlug(cwd);
-  let defaultBranch = typeof flags.branch === "string" ? flags.branch : "main";
+      : (existingStr("projectId") ?? inferProjectSlug(cwd));
+  let defaultBranch = typeof flags.branch === "string" ? flags.branch : (existingStr("defaultBranch") ?? "main");
   let workerUrl =
     (typeof flags.url === "string" ? flags.url.trim() : undefined) ??
+    existingStr("workerUrl") ??
     process.env.AGENT_BRAIN_URL ??
     globalProfile?.defaultWorkerUrl ??
     DEFAULT_WORKER_URL;
@@ -360,23 +371,21 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   }
 
   const detectedLanes = detectProjectLanes(cwd);
-
-  const config: AgentBrainConfig = AgentBrainConfigSchema.parse({
+  const merged = mergeAgentBrainConfig(existingConfig, {
     projectId,
     defaultBranch,
     workerUrl,
-    lanes: detectedLanes,
-    hotAppendOnlyFiles: ["**/routes.ts", "**/i18n/*.json"],
-    leaseTtlSeconds: 900,
-    landingTokenTtlSeconds: 60,
-    memoryPolicy: {
-      managedRuleFiles: ["CLAUDE.md"],
-      nudgeOnLocalMemoryWrite: true,
-      autoInjectSessionRule: true
-    }
+    detectedLanes,
+    redetectLanes: Boolean(flags["redetect-lanes"])
   });
-
-  const agentBrainPath = path.join(cwd, ".agent-brain.json");
+  const config: AgentBrainConfig = merged.config;
+  if (existingConfig) {
+    console.log(
+      `[agent-brain] Mevcut .agent-brain.json korundu (birleştirildi; elle tanımlı şeritler aynen kaldı: ${merged.keptLanes.join(", ") || "yok"}).${merged.suggestedLanes.length ? ` Tespit edilen ama yapılandırmada olmayan şeritler: ${merged.suggestedLanes.join(", ")} (eklemek için: agent-brain init --redetect-lanes).` : ""}`
+    );
+  }
+  const laneWarnings = checkLaneCommands(cwd, config.lanes);
+  for (const w of laneWarnings) console.warn(`[agent-brain] Uyarı: ${w}`);
 
   const mcpJson = {
     mcpServers: {
@@ -484,7 +493,7 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   console.log(
     `  - ${gitignoreRes.path} (${gitignoreRes.changed ? ".agent-brain-local/ eklendi" : ".agent-brain-local/ zaten var"})`
   );
-  console.log(`  - ${agentBrainPath} (${detectedLanes.map((l) => `${l.id}:${l.mode}`).join(", ")})`);
+  console.log(`  - ${agentBrainPath} (${config.lanes.map((l) => `${l.id}:${l.mode}`).join(", ")})`);
   console.log(`  - ${path.join(cwd, ".mcp.json")}`);
   console.log(`  - ${path.join(claudeDir, "settings.json")}`);
   for (const rf of updatedRuleFiles) {
@@ -1492,6 +1501,46 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     fail("Canlı Auth (/radar)", "Worker URL veya BRAIN_API_KEY eksik olduğu için doğrulanamadı");
   }
 
+  // 5b. Authenticated hook probe (#45): the exact path Claude Code's HTTP hooks call. A GET is used
+  // so nothing is recorded: the worker checks the Bearer key first (401 when wrong) and only then
+  // rejects the method (405), so 405 proves "reachable + key accepted" with no side effects.
+  if (effectiveUrl && !effectiveUrl.includes("<your-subdomain>") && apiKey) {
+    const pid = projectConfig?.projectId ?? "doctor-check";
+    const hookUrl = `${effectiveUrl.replace(/\/+$/, "")}/hooks/${pid}/session-start`;
+    try {
+      const hookRes = await fetch(hookUrl, { method: "GET", headers: { Authorization: `Bearer ${apiKey}` } });
+      if (hookRes.status === 401 || hookRes.status === 403) {
+        fail("Canlı hook (/hooks)", `${hookUrl} -> HTTP ${hookRes.status}: anahtar hook ucunda reddedildi`);
+      } else if (hookRes.status === 405 || hookRes.ok) {
+        pass("Canlı hook (/hooks)", `${hookUrl} -> erişilebilir, anahtar kabul edildi (HTTP ${hookRes.status})`);
+      } else {
+        warn("Canlı hook (/hooks)", `${hookUrl} -> beklenmeyen HTTP ${hookRes.status}`);
+      }
+    } catch (err) {
+      fail("Canlı hook (/hooks)", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 5c. Tools the lanes need (#45): git always, deno for the Supabase functions lane, and every
+  // package.json script a lane's testCommand runs.
+  const gitBin = findOnPath("git");
+  if (gitBin) pass("git", gitBin);
+  else fail("git", "PATH üzerinde bulunamadı (land/handoff/worktree çalışmaz)");
+  if (projectConfig) {
+    const needsDeno = projectConfig.lanes.some((l) => l.paths.some((p) => p.startsWith("supabase/functions")));
+    if (needsDeno) {
+      const denoBin = findOnPath("deno");
+      if (denoBin) pass("deno", denoBin);
+      else warn("deno", "PATH üzerinde bulunamadı (functions şeridinin tip kontrolü land sırasında başarısız olur)");
+    }
+    const laneWarnings = checkLaneCommands(cwd, projectConfig.lanes).filter((w) => !/'deno'/.test(w) || !needsDeno);
+    if (laneWarnings.length === 0) {
+      pass("Şerit komutları", projectConfig.lanes.map((l) => `${l.id}: ${l.testCommand}`).join(" | "));
+    } else {
+      for (const w of laneWarnings) warn("Şerit komutları", w);
+    }
+  }
+
   // 6. .claude/settings.json allowedHttpHookUrls match
   const claudeSettingsPath = path.join(cwd, ".claude", "settings.json");
   if (fs.existsSync(claudeSettingsPath)) {
@@ -1544,6 +1593,13 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
       `dal=${branch}, origin=${hasOrigin ? "var" : "yok"}, bekleyen değişiklik=${dirtyLines}`
     );
   }
+  if (gitTop) {
+    if (isLocalStateGitignored(cwd)) {
+      pass(".agent-brain-local/", ".gitignore ile yok sayılıyor");
+    } else {
+      fail(".agent-brain-local/", "git tarafından yok sayılmıyor (kimlik/önbellek dosyaları commit'lenebilir; 'agent-brain init' ekler)");
+    }
+  }
 
   console.log("");
   if (failures > 0) {
@@ -1559,7 +1615,7 @@ function printHelp(): void {
 
 Kullanım:
   agent-brain setup [--url <worker-url>] [--api-key <key>] [--routine-url <url>] [--routine-token <token>] [--deploy] [--yes]
-  agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--yes]
+  agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--redetect-lanes] [--yes]
   agent-brain doctor [--url <worker-url>]
   agent-brain worktree <task-id> [--base <branch>]
   agent-brain status [--scope <path>]
