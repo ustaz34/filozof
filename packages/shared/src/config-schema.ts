@@ -235,6 +235,61 @@ export function matchPathRules(
   return !negatives.some((n) => n && matchGlob(n, rawPath));
 }
 
+/**
+ * Compiles an include/exclude list into one predicate with the exact semantics of
+ * `matchPathRules`, but with every include pattern merged into a single RegExp (and every
+ * exclusion into another). A flow imported from Ortak Beyin can hold 100+ patterns; testing them
+ * one by one for ~17k files costs seconds of CPU, the merged form a few hundred milliseconds.
+ */
+export function compilePathRules(
+  patterns: ReadonlyArray<string>,
+  exclude: ReadonlyArray<string> | null | undefined
+): (rawPath: string) => boolean {
+  const merge = (list: string[]): RegExp | "ANY" | null => {
+    const sources: string[] = [];
+    for (const p of list) {
+      if (!p) continue;
+      const c = compileGlob(p);
+      if (c === "ANY") return "ANY";
+      sources.push(`(?:${c.source})`);
+    }
+    return sources.length > 0 ? new RegExp(sources.join("|")) : null;
+  };
+  const positives: string[] = [];
+  const negatives: string[] = [];
+  for (const p of patterns) {
+    const t = p.trim();
+    if (t.startsWith("!")) negatives.push(t.slice(1).trim());
+    else positives.push(t);
+  }
+  for (const p of exclude ?? []) negatives.push(p.trim().replace(/^!/, "").trim());
+  // Nested negation (`!!x`) keeps matchGlob's meaning: fall back to the per-pattern path.
+  if ([...positives, ...negatives].some((p) => p.startsWith("!"))) {
+    return (rawPath) => matchPathRules(patterns, exclude, rawPath);
+  }
+  const include = merge(positives);
+  const excl = merge(negatives);
+  return (rawPath) => {
+    if (!include) return false;
+    const normPath = normalizeRepoPath(rawPath);
+    if (!normPath) return false;
+    if (include !== "ANY" && !include.test(normPath)) return false;
+    if (!excl) return true;
+    return excl !== "ANY" && !excl.test(normPath);
+  };
+}
+
+const compiledRuleCache = new WeakMap<object, (rawPath: string) => boolean>();
+
+function cachedRules(rules: { paths: ReadonlyArray<string>; exclude?: ReadonlyArray<string> | null }) {
+  let fn = compiledRuleCache.get(rules);
+  if (!fn) {
+    fn = compilePathRules(rules.paths, rules.exclude);
+    compiledRuleCache.set(rules, fn);
+  }
+  return fn;
+}
+
 /** True when `file` belongs to the lane (`paths` minus `exclude` / `!` patterns). */
 export function laneMatchesFile(lane: Pick<LaneConfig, "paths" | "exclude">, file: string): boolean {
   return matchPathRules(lane.paths, lane.exclude, file);
@@ -242,7 +297,8 @@ export function laneMatchesFile(lane: Pick<LaneConfig, "paths" | "exclude">, fil
 
 /** True when `file` belongs to the flow (`paths` minus `exclude` / `!` patterns). */
 export function flowMatchesFile(flow: Pick<FlowConfig, "paths" | "exclude">, file: string): boolean {
-  return matchPathRules(flow.paths, flow.exclude, file);
+  // Compiled once per flow object (config objects are not mutated after parsing).
+  return cachedRules(flow)(file);
 }
 
 export interface LaneClassification {

@@ -6,6 +6,7 @@ import {
   FlowConfigSchema,
   LaneConfigSchema,
   classifyChangedFiles,
+  compilePathRules,
   flowMatchesFile,
   laneMatchesFile,
   matchGlob,
@@ -116,4 +117,29 @@ test("lanes and flows accept an optional exclude list (backward compatible)", ()
   const c = classifyChangedFiles(cfg, ["src/mobile/a.ts"]);
   assert.deepEqual(c.matchedLanes.map((l) => l.id), ["mobile"]);
   assert.equal(classifyChangedFiles(cfg, ["src/{x}.ts"]).primaryLane.id, "web");
+});
+
+test("compilePathRules / flowMatchesFile (merged regex) match matchPathRules", () => {
+  const cases = [
+    { paths: ["src/pay/**", "shared/{a,b{1,2}}*.ts", "docs"], exclude: ["src/pay/legacy/**"] },
+    { paths: ["src/**", "!src/**/__tests__/**"], exclude: ["!src/gen/**"] },
+    { paths: ["**"], exclude: ["dist/"] },
+    { paths: ["**"] },
+    { paths: ["lib/*.ts"], exclude: ["**"] },
+    { paths: ["!only/negative/**"] }
+  ];
+  const files = [
+    "src/pay/a.ts", "src/pay/legacy/b.ts", "shared/a.ts", "shared/b2x.ts", "shared/b3.ts", "docs", "docs/x/y.md",
+    "src/x/__tests__/t.ts", "src/gen/g.ts", "dist/out.js", "lib/a.ts", "lib/sub/a.ts", "./src/pay/c.ts", "",
+    "only/negative/x.ts", "other.ts"
+  ];
+  {
+    for (const rules of cases) {
+      const fast = compilePathRules(rules.paths, rules.exclude);
+      for (const f of files) {
+        assert.equal(fast(f), matchPathRules(rules.paths, rules.exclude, f), `${JSON.stringify(rules)} ${f}`);
+        assert.equal(flowMatchesFile({ ...rules }, f), matchPathRules(rules.paths, rules.exclude, f));
+      }
+    }
+  }
 });
