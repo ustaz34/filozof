@@ -359,3 +359,66 @@ describe("#39 landing staleness spares the lander's own and newer memories", () 
     expect(status[after]).toBe("fresh");
   });
 });
+
+describe("#48 versioned schema migrations and orphan code-node pruning", () => {
+  it("records every migration once, re-runs idempotently on a pre-versioning DO, stops on failure", async () => {
+    const { runInDurableObject } = await import("cloudflare:test");
+    const { SCHEMA_MIGRATIONS, runSchemaMigrations } = await import("../src/brain/migrations.js");
+    const stub = env.PROJECT_BRAIN.getByName("migrations-proj");
+    await runInDurableObject(stub, async (_i, state) => {
+      const sql = state.storage.sql;
+      const versions = sql.exec<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version").toArray().map((r) => r.version);
+      expect(versions).toEqual(SCHEMA_MIGRATIONS.map((m) => m.version));
+      const meta = sql.exec<{ value: string }>("SELECT value FROM project_meta WHERE key = 'schema_version'").one();
+      expect(Number(meta.value)).toBe(Math.max(...SCHEMA_MIGRATIONS.map((m) => m.version)));
+
+      // Second run: nothing to do
+      expect(runSchemaMigrations(state.storage).applied).toEqual([]);
+
+      // A DO deployed before versioning: columns exist, no record. Every migration re-runs cleanly.
+      sql.exec("DROP TABLE schema_migrations");
+      const rerun = runSchemaMigrations(state.storage);
+      expect(rerun.applied).toEqual(SCHEMA_MIGRATIONS.map((m) => m.version));
+
+      // A failing migration is not recorded and later ones do not run
+      const extra = [
+        { version: 1001, name: "ok", up: ({ sql: q }: { sql: SqlStorage }) => q.exec("CREATE TABLE IF NOT EXISTS mig_probe (x INTEGER)") },
+        { version: 1002, name: "boom", up: () => { throw new Error("boom"); } },
+        { version: 1003, name: "after", up: ({ sql: q }: { sql: SqlStorage }) => q.exec("CREATE TABLE IF NOT EXISTS mig_after (x INTEGER)") }
+      ];
+      expect(() => runSchemaMigrations(state.storage, extra)).toThrow("boom");
+      const recorded = sql.exec<{ version: number }>("SELECT version FROM schema_migrations WHERE version > 1000").toArray().map((r) => r.version);
+      expect(recorded).toEqual([1001]);
+      expect(sql.exec("SELECT name FROM sqlite_master WHERE name = 'mig_after'").toArray()).toHaveLength(0);
+    });
+  });
+
+  it("the alarm deletes old non-file nodes that have no edges, keeps linked and recent ones", async () => {
+    const { runInDurableObject, runDurableObjectAlarm } = await import("cloudflare:test");
+    const projectId = "orphan-proj";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.syncCodeGraph({
+      projectId,
+      nodes: [
+        { node_id: "file:src/a.ts", node_type: "file", path_or_name: "src/a.ts" },
+        { node_id: "table:users", node_type: "table", path_or_name: "users" },
+        { node_id: "table:orders", node_type: "table", path_or_name: "orders" },
+        { node_id: "table:fresh", node_type: "table", path_or_name: "fresh" }
+      ],
+      edges: [{ from_node: "file:src/a.ts", to_node: "table:users", edge_type: "touches_table" }]
+    } as Parameters<typeof stub.syncCodeGraph>[0]);
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec("UPDATE code_nodes SET updated_at = 1 WHERE node_id != 'table:fresh'");
+      state.storage.sql.exec("UPDATE code_nodes SET vector_indexed = 1 WHERE node_id = 'table:orders'");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const left = await runInDurableObject(stub, async (_i, state) => ({
+      nodes: state.storage.sql.exec<{ node_id: string }>("SELECT node_id FROM code_nodes ORDER BY node_id").toArray().map((r) => r.node_id),
+      deletions: state.storage.sql.exec<{ vector_id: string }>("SELECT vector_id FROM vector_deletions").toArray().map((r) => r.vector_id)
+    }));
+    expect(left.nodes).toEqual(["file:src/a.ts", "table:fresh", "table:users"]);
+    const { makeCodeMapVectorId } = await import("../src/memory/vector.js");
+    expect(left.deletions).toContain(makeCodeMapVectorId(projectId, "table:orders"));
+  });
+});
