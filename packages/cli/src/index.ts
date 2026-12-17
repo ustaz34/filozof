@@ -56,6 +56,7 @@ import {
 } from "./git.js";
 import {
   getGlobalConfigPath,
+  getKeyEnvFilePath,
   persistBrainApiKeyToOsEnv,
   readGlobalProfile,
   readLocalCredentialsHint,
@@ -296,13 +297,16 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
   }
 
   if (apiKey) {
-    let shouldPersistEnv = true;
-    if (process.platform !== "win32" && !nonInteractive && process.stdin.isTTY) {
+    let shouldPersistEnv = !flags["no-persist-key"];
+    if (shouldPersistEnv && !nonInteractive && process.stdin.isTTY) {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       try {
-        const rcName = (process.env.SHELL ?? "").includes("zsh") ? "~/.zshrc" : "~/.bashrc";
+        const where =
+          process.platform === "win32"
+            ? "Windows kullanıcı ortam değişkenine"
+            : `${getKeyEnvFilePath()} dosyasına (izin 600; ${(process.env.SHELL ?? "").includes("zsh") ? "~/.zshrc" : "~/.bashrc"} yalnız bu dosyayı yükler)`;
         const ans = await rl.question(
-          `BRAIN_API_KEY değeri ${rcName} dosyasına kalıcı export olarak yazılsın mı? [E/h]: `
+          `BRAIN_API_KEY ${where} ŞİFRESİZ (düz metin) olarak kalıcı yazılsın mı? [E/h]: `
         );
         if (["h", "hayir", "hayır", "n", "no"].includes(ans.trim().toLowerCase())) {
           shouldPersistEnv = false;
@@ -312,9 +316,16 @@ async function cmdSetup(flags: Record<string, string | boolean>): Promise<void> 
       }
     }
 
-    if (shouldPersistEnv) {
+    if (!shouldPersistEnv) {
+      console.log("[agent-brain] BRAIN_API_KEY diske yazılmadı; yalnız bu işlem boyunca geçerli. Yeni terminallerde kendiniz tanımlayın.");
+    } else {
       const persisted = persistBrainApiKeyToOsEnv(apiKey);
-      console.log(`[agent-brain] BRAIN_API_KEY işletim sistemi ortamına kaydedildi: ${persisted.target}`);
+      console.log(
+        `[agent-brain] BRAIN_API_KEY DÜZ METİN olarak kaydedildi: ${persisted.target} (${persisted.protection}).${persisted.rcPath ? ` ${persisted.rcPath} yalnız bu dosyayı yükler; anahtarın kendisi orada yok.` : ""}`
+      );
+      console.log(
+        "[agent-brain] Diske yazılmasını istemiyorsanız: 'agent-brain setup --no-persist-key' ve BRAIN_API_KEY'i kendi gizli yöneticinizden ortam değişkeni olarak verin."
+      );
       if (process.platform === "win32") {
         console.log("[agent-brain] Not: Yeni açılacak terminallerde BRAIN_API_KEY otomatik yüklenecektir.");
       }
@@ -1612,7 +1623,7 @@ function printHelp(): void {
   console.log(`AgentBrain CLI — Çoklu-Ajan Merkezi Beyin ve PR'sız Paralel İniş Aracı
 
 Kullanım:
-  agent-brain setup [--url <worker-url>] [--api-key <key>] [--routine-url <url>] [--routine-token <token>] [--deploy] [--yes]
+  agent-brain setup [--url <worker-url>] [--api-key <key>] [--routine-url <url>] [--routine-token <token>] [--deploy] [--no-persist-key] [--yes]
   agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--redetect-lanes] [--yes]
   agent-brain doctor [--url <worker-url>]
   agent-brain worktree <task-id> [--base <branch>]
