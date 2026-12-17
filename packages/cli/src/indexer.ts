@@ -31,7 +31,7 @@ const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
  * an upgrade each file is re-sent (and re-embedded) exactly once, then stays stable again.
  */
-export const INDEXER_VERSION = "2";
+export const INDEXER_VERSION = "3";
 
 /** Files larger than this are still indexed (node + hash), but only this head is analysed. */
 export const ANALYZE_HEAD_BYTES = 4 * 1024 * 1024;
@@ -270,6 +270,8 @@ export interface ModuleFacts {
   specifiers: string[];
   /** Exported names: declarations, `export { a, b }`, `export * as ns`, `* from <spec>`, `default`. */
   exports: string[];
+  /** String / template literals that read as SQL (for table references, #6). `${...}` -> `$1`. */
+  sqlStrings: string[];
 }
 
 function scriptKindFor(relPath: string): ts.ScriptKind {
@@ -320,6 +322,10 @@ export function extractModuleFacts(relPath: string, text: string, sf?: ts.Source
     if (!name || seenExports.has(name)) return;
     seenExports.add(name);
     exports.push(name);
+  };
+  const sqlStrings: string[] = [];
+  const addSql = (text: string) => {
+    if (text.length >= 10 && looksLikeSqlString(text)) sqlStrings.push(text);
   };
 
   // Top-level export declarations
@@ -379,11 +385,17 @@ export function extractModuleFacts(relPath: string, text: string, sf?: ts.Source
       const arg = node.argument;
       if (ts.isLiteralTypeNode(arg)) addSpec(literalText(arg.literal));
     }
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      addSql(node.text);
+    } else if (ts.isTemplateExpression(node)) {
+      // Interpolations become `$1`, which never matches a table-name position.
+      addSql(node.head.text + node.templateSpans.map((sp) => ` $1 ${sp.literal.text}`).join(""));
+    }
     ts.forEachChild(node, visit);
   };
   visit(source);
 
-  return { specifiers, exports };
+  return { specifiers, exports, sqlStrings };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -710,6 +722,218 @@ function resolveSpecifiers(
   return Array.from(targets).sort();
 }
 
+// ---------------------------------------------------------------------------------------------
+// SQL table / function references (#6). Postgres folds unquoted identifiers to lower case and
+// resolves unqualified names through search_path (public by default), so `public.x`, `"public"."x"`
+// and `x` are the same table: the `public` schema is stripped, other schemas (auth., storage.,
+// private., ...) stay qualified because `auth.users` is not `public.users`.
+// https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS
+// https://www.postgresql.org/docs/current/ddl-schemas.html#DDL-SCHEMAS-PATH
+// Comments and '...' string literals are removed before matching (they produced tables such as
+// `only`, `if`, `the`, `to`, `bu`), and every statement pattern needs the grammar that follows the
+// table name (UPDATE x SET, INSERT INTO x (/VALUES/SELECT, ...), so prose never matches.
+// ---------------------------------------------------------------------------------------------
+
+/** Removes `--` / `/* *\/` comments and the contents of '...' / E'...' literals. Dollar-quoted
+ *  bodies ($$ ... $$, $fn$ ... $fn$) stay: they hold PL/pgSQL code with real table references. */
+export function stripSqlCommentsAndStrings(sql: string): string {
+  let out = "";
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      const eol = sql.indexOf("\n", i);
+      i = eol === -1 ? n : eol;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else i++;
+      }
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < n) {
+        if (sql[i] === "\\" && i + 1 < n) {
+          i += 2; // E'..\'..' escapes; harmless for standard strings (backslash is then literal)
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        i++;
+      }
+      i++;
+      out += "''";
+      continue;
+    }
+    if (ch === '"') {
+      const end = sql.indexOf('"', i + 1);
+      const stop = end === -1 ? n : end + 1;
+      out += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const SQL_IDENT = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
+const SQL_QNAME = String.raw`(${SQL_IDENT}(?:\s*\.\s*${SQL_IDENT})?)`;
+
+// Words that can never be an unquoted table name in these positions (reserved / clause words).
+const SQL_NAME_STOPWORDS = new Set([
+  "only", "if", "not", "exists", "select", "set", "values", "where", "table", "from", "into",
+  "on", "or", "and", "of", "for", "as", "to", "the", "a", "an", "with", "each", "row", "default",
+  "cascade", "restrict", "returning", "using", "do", "nothing", "update", "delete", "insert", "lateral"
+]);
+
+const SQL_TABLE_PATTERNS: RegExp[] = [
+  // CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] TABLE [IF NOT EXISTS] name
+  new RegExp(
+    String.raw`\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${SQL_QNAME}`,
+    "gi"
+  ),
+  // ALTER TABLE [IF EXISTS] [ONLY] name ; DROP TABLE [IF EXISTS] name ; TRUNCATE [TABLE] [ONLY] name
+  new RegExp(String.raw`\bALTER\s+TABLE\s+()(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?${SQL_QNAME}`, "gi"),
+  new RegExp(String.raw`\bDROP\s+TABLE\s+()(?:IF\s+EXISTS\s+)?${SQL_QNAME}`, "gi"),
+  new RegExp(String.raw`\bTRUNCATE\s+()(?:TABLE\s+)?(?:ONLY\s+)?${SQL_QNAME}`, "gi"),
+  // INSERT INTO name [AS alias] ( | VALUES | SELECT | DEFAULT VALUES | OVERRIDING | WITH
+  new RegExp(
+    String.raw`\bINSERT\s+INTO\s+()${SQL_QNAME}(?=\s*(?:AS\s+${SQL_IDENT}\s*)?(?:\(|VALUES\b|SELECT\b|DEFAULT\b|OVERRIDING\b|WITH\b))`,
+    "gi"
+  ),
+  // UPDATE [ONLY] name [*] [[AS] alias] SET
+  new RegExp(
+    String.raw`\bUPDATE\s+()(?:ONLY\s+)?${SQL_QNAME}(?=\s*\*?\s+(?:(?:AS\s+)?${SQL_IDENT}\s+)?SET\b)`,
+    "gi"
+  ),
+  // DELETE FROM [ONLY] name [[AS] alias] (WHERE | USING | RETURNING | ; | ) | end)
+  new RegExp(
+    String.raw`\bDELETE\s+FROM\s+()(?:ONLY\s+)?${SQL_QNAME}(?=\s*\*?\s*(?:(?:AS\s+)?${SQL_IDENT}\s*)?(?:WHERE\b|USING\b|RETURNING\b|;|\)|$))`,
+    "gi"
+  ),
+  // CREATE POLICY name ON name ; CREATE [UNIQUE] INDEX ... ON [ONLY] name ; CREATE TRIGGER ... ON name
+  new RegExp(String.raw`\bCREATE\s+POLICY\s+${SQL_IDENT}\s+ON\s+()${SQL_QNAME}`, "gi"),
+  new RegExp(
+    String.raw`\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:${SQL_IDENT}\s+)?ON\s+()(?:ONLY\s+)?${SQL_QNAME}`,
+    "gi"
+  ),
+  new RegExp(
+    String.raw`\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+${SQL_IDENT}\s+(?:BEFORE|AFTER|INSTEAD\s+OF)\s+[A-Za-z_,\s]{1,120}?\bON\s+()${SQL_QNAME}`,
+    "gi"
+  )
+];
+
+const SQL_FUNCTION_PATTERN = new RegExp(
+  String.raw`\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+${SQL_QNAME}\s*\(`,
+  "gi"
+);
+
+function sqlIdentPart(raw: string): { name: string; quoted: boolean } {
+  const t = raw.trim();
+  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+    return { name: t.slice(1, -1).replace(/""/g, '"'), quoted: true };
+  }
+  return { name: t.toLowerCase(), quoted: false };
+}
+
+/**
+ * Canonical name of a table/function reference: unquoted parts lower-cased, quotes removed, the
+ * `public.` schema dropped. Returns null for names that cannot be a real relation here
+ * (stop words, temp schema, empty).
+ */
+function splitSqlQName(raw: string): Array<{ name: string; quoted: boolean }> {
+  return Array.from(raw.matchAll(new RegExp(SQL_IDENT, "g")), (m) => sqlIdentPart(m[0]));
+}
+
+export function normalizeSqlName(raw: string): string | null {
+  const parts = splitSqlQName(raw);
+  if (parts.length === 0 || parts.length > 2) return null;
+  const rel = parts[parts.length - 1]!;
+  if (!rel.name) return null;
+  if (!rel.quoted && SQL_NAME_STOPWORDS.has(rel.name)) return null;
+  if (parts.length === 2) {
+    const schema = parts[0]!.name;
+    if (schema === "public") return rel.name;
+    if (schema === "pg_temp" || schema.startsWith("pg_temp_")) return null;
+    return `${schema}.${rel.name}`;
+  }
+  return rel.name;
+}
+
+/** Tables referenced by SQL text (a .sql file or a SQL string literal), temp tables excluded. */
+export function extractSqlTables(sql: string): string[] {
+  const clean = stripSqlCommentsAndStrings(sql);
+  const temp = new Set<string>();
+  const found = new Set<string>();
+  for (const re of SQL_TABLE_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(clean)) !== null) {
+      const name = normalizeSqlName(m[2]!);
+      if (!name) continue;
+      const kind = (m[1] ?? "").toLowerCase();
+      if (kind === "temp" || kind === "temporary") temp.add(name);
+      else found.add(name);
+    }
+  }
+  for (const t of temp) found.delete(t);
+  return Array.from(found).sort();
+}
+
+/** Functions defined by `CREATE [OR REPLACE] FUNCTION [schema.]name(` (callable as .rpc(name)). */
+export function extractSqlFunctions(sql: string): string[] {
+  const clean = stripSqlCommentsAndStrings(sql);
+  const found = new Set<string>();
+  SQL_FUNCTION_PATTERN.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SQL_FUNCTION_PATTERN.exec(clean)) !== null) {
+    const parts = splitSqlQName(m[1]!);
+    if (parts.length > 2) continue;
+    const fn = parts[parts.length - 1]!.name;
+    if (!fn) continue;
+    const schema = parts.length === 2 ? parts[0]!.name : "public";
+    if (schema === "pg_temp" || schema.startsWith("pg_temp_")) continue;
+    found.add(schema === "public" ? fn : `${schema}.${fn}`);
+  }
+  return Array.from(found).sort();
+}
+
+const SQL_START =
+  /^\s*(?:WITH|SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|BEGIN|GRANT|REVOKE|COMMENT|DO|SET|EXPLAIN|MERGE)\b/i;
+
+/** True when a JS/TS string literal is SQL (only such strings are searched for table DML). */
+export function looksLikeSqlString(text: string): boolean {
+  return SQL_START.test(stripSqlCommentsAndStrings(text));
+}
+
+/** `supabase/functions/<name>/index.ts` -> `<name>` (shared folders starting with `_` excluded). */
+export function edgeFunctionNameForPath(relPath: string): string | null {
+  const m = /(?:^|\/)supabase\/functions\/([^/]+)\/index\.(?:ts|tsx|js|jsx|mjs|mts)$/.exec(relPath);
+  if (!m || m[1]!.startsWith("_") || m[1]!.startsWith(".")) return null;
+  return m[1]!;
+}
+
 function analyzeFileContent(
   relPath: string,
   content: string,
@@ -744,20 +968,35 @@ function analyzeFileContent(
     if (target !== relPath) addEdge(`file:${target}`, "imports");
   }
 
+  const addTable = (tbl: string) => {
+    const tid = `table:${tbl}`;
+    extraNodes.set(tid, { node_id: tid, node_type: "table", path_or_name: tbl });
+    addEdge(tid, "touches_table");
+  };
+  const addEndpoint = (ep: string, edgeType: CodeEdgeType) => {
+    const eid = `endpoint:${ep}`;
+    extraNodes.set(eid, { node_id: eid, node_type: "endpoint", path_or_name: ep });
+    addEdge(eid, edgeType);
+  };
+
+  // An Edge Function's entry file implements endpoint:functions/<name> (what .functions.invoke() calls).
+  const edgeFn = edgeFunctionNameForPath(relPath);
+  if (edgeFn) addEndpoint(`functions/${edgeFn}`, "implements");
+
   if (ext !== ".sql") {
     let m: RegExpExecArray | null;
     // 3. Supabase / ORM table references: .from('table'), .rpc('fn')
-    const supabaseFromRegex = /\.from\s*\(\s*["'`]([a-zA-Z0-9_.-]+)["'`]\s*\)/g;
+    //    (storage.from('bucket') is a Storage bucket; Array/Buffer.from are not tables)
+    const supabaseFromRegex =
+      /(?<!\b(?:storage|Array|Buffer|Uint8Array|Object)\s*)\.from\s*\(\s*["'`]([a-zA-Z0-9_."-]+)["'`]\s*\)/g;
     while ((m = supabaseFromRegex.exec(content)) !== null) {
-      const tbl = m[1]!;
-      const tid = `table:${tbl}`;
-      extraNodes.set(tid, { node_id: tid, node_type: "table", path_or_name: tbl });
-      addEdge(tid, "touches_table");
+      const tbl = normalizeSqlName(m[1]!);
+      if (tbl) addTable(tbl);
     }
 
     const rpcRegex = /\.rpc\s*\(\s*["'`]([a-zA-Z0-9_.-]+)["'`]/g;
     while ((m = rpcRegex.exec(content)) !== null) {
-      const fn = m[1]!;
+      const fn = m[1]!.replace(/^public\./i, "");
       const eid = `endpoint:rpc/${fn}`;
       extraNodes.set(eid, { node_id: eid, node_type: "endpoint", path_or_name: `rpc/${fn}` });
       addEdge(eid, "calls_endpoint");
@@ -771,6 +1010,11 @@ function analyzeFileContent(
       extraNodes.set(eid, { node_id: eid, node_type: "endpoint", path_or_name: ep });
       addEdge(eid, "calls_endpoint");
     }
+    // Direct HTTP calls: `${SUPABASE_URL}/functions/v1/<name>` (Supabase Edge Function URL form)
+    const fnUrlRegex = /\/functions\/v1\/([a-zA-Z0-9][a-zA-Z0-9_-]*)(?![a-zA-Z0-9_$-])/g;
+    while ((m = fnUrlRegex.exec(content)) !== null) {
+      if (m[1] !== edgeFn) addEndpoint(`functions/${m[1]!}`, "calls_endpoint");
+    }
 
     const fetchApiRegex = /fetch\s*\(\s*["'`](\/api\/[a-zA-Z0-9_/${}:-]+)["'`]/g;
     while ((m = fetchApiRegex.exec(content)) !== null) {
@@ -781,16 +1025,16 @@ function analyzeFileContent(
     }
   }
 
-  // 5. SQL DDL / DML table references (works for both .sql migrations and inline SQL in TS)
-  const sqlTableRegex =
-    /\b(?:CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?|ALTER\s+TABLE\s+|INSERT\s+INTO\s+|UPDATE\s+|DELETE\s+FROM\s+)["'`]?([a-zA-Z_][a-zA-Z0-9_.]*)["'`]?/gi;
-  let sm: RegExpExecArray | null;
-  while ((sm = sqlTableRegex.exec(content)) !== null) {
-    const tbl = sm[1]!.toLowerCase();
-    if (["select", "where", "values", "set", "table"].includes(tbl)) continue;
-    const tid = `table:${tbl}`;
-    extraNodes.set(tid, { node_id: tid, node_type: "table", path_or_name: tbl });
-    addEdge(tid, "touches_table");
+  // 5. SQL DDL / DML table references: whole .sql files, and in JS/TS only string / template
+  //    literals that read as SQL (never comments or prose). CREATE FUNCTION in a .sql file
+  //    implements endpoint:rpc/<name> (what .rpc('<name>') calls).
+  if (ext === ".sql") {
+    for (const tbl of extractSqlTables(content)) addTable(tbl);
+    for (const fn of extractSqlFunctions(content)) addEndpoint(`rpc/${fn}`, "implements");
+  } else {
+    for (const sqlText of facts?.sqlStrings ?? []) {
+      for (const tbl of extractSqlTables(sqlText)) addTable(tbl);
+    }
   }
 
   // 6. Configured flows from .agent-brain.json

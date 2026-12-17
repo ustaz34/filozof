@@ -396,3 +396,96 @@ describe("indexer — #4 içe aktarma kapsamı", () => {
     }
   });
 });
+
+describe("indexer — #6 SQL tabloları ve uygulayıcı uç noktalar", () => {
+  it("merges public./quoted names, handles ONLY / IF [NOT] EXISTS, ignores comments, prose and temp tables", () => {
+    const dir = makeTmpDir("ab-idx-sql-");
+    try {
+      write(
+        dir,
+        "supabase/migrations/001_init.sql",
+        [
+          "-- Update the denormalized fields on profiles; alter table only if needed",
+          "/* insert into the queue and delete from it later */",
+          "CREATE TABLE IF NOT EXISTS public.profiles (id uuid primary key);",
+          'ALTER TABLE ONLY "public"."profiles" ADD COLUMN x int;',
+          "ALTER TABLE IF EXISTS ONLY public.orders ENABLE ROW LEVEL SECURITY;",
+          'CREATE TABLE "Sema"."Tablo" (id int);',
+          "CREATE TEMP TABLE _gecici AS SELECT 1;",
+          "INSERT INTO _gecici VALUES (1);",
+          "CREATE TABLE auth_mirror (id uuid REFERENCES auth.users ON DELETE CASCADE ON UPDATE CASCADE);",
+          "UPDATE auth.users SET raw = '{}';",
+          "INSERT INTO public.audit (msg) VALUES ('update the table if only');",
+          "CREATE POLICY \"okur\" ON public.messages FOR SELECT USING (true);",
+          "CREATE TRIGGER t1 AFTER INSERT OR UPDATE OR DELETE ON public.ledger FOR EACH ROW EXECUTE FUNCTION f();",
+          "CREATE OR REPLACE FUNCTION public.get_profile(p uuid) RETURNS void AS $$",
+          "BEGIN",
+          "  UPDATE profiles p SET x = 1 WHERE p.id = $1; -- update the cache",
+          "  DELETE FROM ONLY public.sessions WHERE true;",
+          "  INSERT INTO x (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2;",
+          "END $$ LANGUAGE plpgsql;",
+          "CREATE FUNCTION private.ic_is() RETURNS int AS $f$ SELECT 1 $f$ LANGUAGE sql;"
+        ].join("\n")
+      );
+      write(
+        dir,
+        "src/api.ts",
+        [
+          "// update bu davranışı; insert into the list, delete from here",
+          'const a = supabase.from("profiles").select("*");',
+          'const b = supabase.from("public.orders").select("*");',
+          'const c = supabase.storage.from("avatars").upload("x", f);',
+          'const d = Buffer.from("abc");',
+          'const e = supabase.rpc("get_profile", { p });',
+          'const ui = "update the profile if only you can";',
+          "const q = `UPDATE public.invoices SET paid = true WHERE id = ${id}`;",
+          'const r = "delete from public.carts where id = $1";',
+          "const s = `INSERT INTO ${tablo} (a) VALUES (1)`;",
+          'await supabase.functions.invoke("send-mail", { body });',
+          "await fetch(`${SUPABASE_URL}/functions/v1/odeme-al`, { method: 'POST' });"
+        ].join("\n")
+      );
+      write(dir, "supabase/functions/send-mail/index.ts", "Deno.serve(() => new Response('ok'));\n");
+      write(dir, "supabase/functions/odeme-al/index.ts", "Deno.serve(() => new Response('ok'));\n");
+      write(dir, "supabase/functions/_shared/util.ts", "export const u = 1;\n");
+
+      const scan = scanProjectCodeGraph({ cwd: dir, config: null, full: true });
+      const tables = scan.nodes
+        .filter((n) => n.node_type === "table")
+        .map((n) => n.path_or_name)
+        .sort();
+      assert.deepEqual(tables, [
+        "Sema.Tablo",
+        "audit",
+        "auth.users",
+        "auth_mirror",
+        "carts",
+        "invoices",
+        "ledger",
+        "messages",
+        "orders",
+        "profiles",
+        "sessions",
+        "x"
+      ]);
+      const edges = edgeSet(scan);
+      assert.ok(edges.has("file:supabase/migrations/001_init.sql -> endpoint:rpc/get_profile [implements]"));
+      assert.ok(edges.has("file:supabase/migrations/001_init.sql -> endpoint:rpc/private.ic_is [implements]"));
+      assert.ok(edges.has("file:src/api.ts -> endpoint:rpc/get_profile [calls_endpoint]"));
+      assert.ok(edges.has("file:supabase/functions/send-mail/index.ts -> endpoint:functions/send-mail [implements]"));
+      assert.ok(edges.has("file:supabase/functions/odeme-al/index.ts -> endpoint:functions/odeme-al [implements]"));
+      assert.ok(edges.has("file:src/api.ts -> endpoint:functions/send-mail [calls_endpoint]"));
+      assert.ok(edges.has("file:src/api.ts -> endpoint:functions/odeme-al [calls_endpoint]"));
+      assert.ok(
+        !scan.edges.some((e) => e.from_node === "file:supabase/functions/_shared/util.ts" && e.edge_type === "implements")
+      );
+      // code and migrations meet on the same table node
+      assert.ok(edges.has("file:src/api.ts -> table:profiles [touches_table]"));
+      assert.ok(edges.has("file:supabase/migrations/001_init.sql -> table:profiles [touches_table]"));
+      assert.ok(edges.has("file:src/api.ts -> table:orders [touches_table]"));
+      assert.ok(edges.has("file:supabase/migrations/001_init.sql -> table:orders [touches_table]"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
