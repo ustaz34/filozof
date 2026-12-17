@@ -128,9 +128,17 @@ export class BrainHandoff extends BrainMemory {
     depends_on?: string[];
     snapshot: HandoffSnapshot;
     patch_text?: string;
-  }): Promise<{ task: TaskRecord; patch_ref: string | null }> {
+    /** Import mode: leave an existing task untouched and report it as skipped. */
+    if_absent?: boolean;
+  }): Promise<{ task: TaskRecord; patch_ref: string | null; skipped?: boolean }> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
+    if (input.if_absent) {
+      const present = this.ctx.storage.sql
+        .exec<TaskRecord>("SELECT * FROM tasks WHERE task_id = ?", input.task_id)
+        .toArray()[0];
+      if (present) return { task: present, patch_ref: present.patch_ref ?? null, skipped: true };
+    }
     // #18: cap every free-text field before storing (HANDOFF_LIMITS, ~50 KB worst case).
     const validated = capHandoffSnapshot(
       HandoffSnapshotSchema.parse({

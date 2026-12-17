@@ -222,7 +222,7 @@ export function buildProjectMcpServer(
     "get_radar",
     {
       description:
-        "Aktif oturumları, dokunulan sembolleri, iniş kuyruğunu ve son INTERFACE_CHANGED / kritik olayları özetler.",
+        "Aktif oturumları, dokunulan sembolleri, iniş kuyruğunu, sahipsiz açık görevleri (open_tasks; resume_task ile devralınır) ve son INTERFACE_CHANGED / kritik olayları özetler.",
       inputSchema: z.object({
         scope: z.string().optional()
       })

@@ -384,3 +384,63 @@ describe("#36 Bash edits are seen through changed_files", () => {
     expect(task!.verbatim_tail_json).toContain("değişen dosyalar: src/locked.ts, src/free.ts");
   });
 });
+
+describe("open tasks from another system (Ortak Beyin migration)", () => {
+  function snap(taskId: string) {
+    return {
+      task_id: taskId,
+      original_goal: "goal",
+      current_cursor: { phase: "planning" as const, next_immediate_action: "start" },
+      dead_ends_do_not_repeat: [],
+      files_touched_and_learned: [],
+      workspace_ref: { base_main_sha: "sha_0" },
+      updated_at: Date.now()
+    };
+  }
+
+  it("if_absent leaves an existing task untouched; radar and SessionStart list ownerless tasks; resume takes one over", async () => {
+    const projectId = "open-tasks";
+    const stub = env.PROJECT_BRAIN.getByName(projectId);
+    await stub.saveHandoff({ projectId, task_id: "beyin-alt-11", title: "İade webhook", status: "paused", snapshot: snap("beyin-alt-11") });
+    await stub.saveHandoff({
+      projectId,
+      task_id: "beyin-gorev-1",
+      title: "Ödeme akışı",
+      status: "queued",
+      depends_on: ["beyin-alt-11"],
+      snapshot: snap("beyin-gorev-1")
+    });
+    const again = await stub.saveHandoff({
+      projectId,
+      task_id: "beyin-alt-11",
+      title: "DEĞİŞMEMELİ",
+      status: "queued",
+      if_absent: true,
+      snapshot: snap("beyin-alt-11")
+    });
+    expect(again.skipped).toBe(true);
+    expect(again.task.title).toBe("İade webhook");
+    expect(again.task.status).toBe("paused");
+
+    // a live session with its own in-progress task: not listed
+    await hook(projectId, "session-start", { session_id: "busy", hook_event_name: "SessionStart" });
+    await stub.saveHandoff({ projectId, task_id: "own", session_id: "busy", status: "in_progress", snapshot: snap("own") });
+
+    const radar = await stub.getRadar({ projectId });
+    const ids = radar.open_tasks.map((t) => t.task_id).sort();
+    expect(ids).toEqual(["beyin-alt-11", "beyin-gorev-1"]);
+    expect(radar.open_tasks.find((t) => t.task_id === "beyin-gorev-1")!.waiting_on).toEqual(["beyin-alt-11"]);
+
+    const r = await hook(projectId, "session-start", { session_id: "new-agent", hook_event_name: "SessionStart" });
+    const ctx = r.body.hookSpecificOutput?.additionalContext ?? "";
+    expect(ctx).toContain("Sahipsiz açık görevler (1)");
+    expect(ctx).toContain("beyin-alt-11 «İade webhook» [paused]");
+    expect(ctx).not.toContain("beyin-gorev-1"); // still waiting on its part
+    expect(ctx).toContain("resume_task");
+
+    const bundle = await stub.resumeTask({ projectId, task_id: "beyin-alt-11", new_session_id: "new-agent" });
+    expect(bundle.task.owner_session_id).toBe("new-agent");
+    const after = await stub.getRadar({ projectId });
+    expect(after.open_tasks.map((t) => t.task_id)).toEqual(["beyin-gorev-1"]);
+  });
+});

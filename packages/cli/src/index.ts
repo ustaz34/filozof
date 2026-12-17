@@ -46,7 +46,13 @@ import {
 } from "./claude-config.js";
 import { fetchHandoffPatch } from "./handoff-patch.js";
 import { AGENT_BRAIN_HOOK_SCRIPT, HOOK_SCRIPT_REL_PATH, agentBrainHooksConfig } from "./hook-script.js";
-import { readBeyinCandidates } from "./beyin-import.js";
+import {
+  type BeyinTaskCandidate,
+  defaultBeyinDir,
+  readBeyinCandidates,
+  readBeyinTasks,
+  resolveBeyinDbPath
+} from "./beyin-import.js";
 import {
   GitCommandError,
   WipCommitError,
@@ -1009,13 +1015,14 @@ async function cmdMigrateMemory(flags: Record<string, string | boolean>): Promis
   const dryRun = Boolean(flags["dry-run"]);
   const autoYes = Boolean(flags.yes || flags.y);
   const fromPath = typeof flags.from === "string" ? flags.from : undefined;
-  const fromBeyin = typeof flags["from-beyin"] === "string" ? flags["from-beyin"] : undefined;
+  const fromBeyin =
+    typeof flags["from-beyin"] === "string" ? flags["from-beyin"] : flags["from-beyin"] === true ? defaultBeyinDir() : undefined;
   const extraConfigDirs = typeof flags["claude-config-dir"] === "string" ? [flags["claude-config-dir"]] : [];
 
   const allCandidates: MemoryMigrationCandidate[] = [];
   let sourceLabel: string;
   if (fromBeyin) {
-    const dbPath = path.resolve(invocationCwd, fromBeyin);
+    const dbPath = resolveBeyinDbPath(path.resolve(invocationCwd, fromBeyin));
     allCandidates.push(...(await readBeyinCandidates(dbPath)));
     sourceLabel = `Ortak Beyin: ${dbPath}`;
   } else {
@@ -1116,6 +1123,106 @@ async function cmdMigrateMemory(flags: Record<string, string | boolean>): Promis
 
   console.log(
     `[agent-brain] Tamamlandı: ${uploaded} yeni kayıt yüklendi, ${skippedDuplicates} mükerrer kayıt atlandı, ${rejected.length} hassas aday reddedildi.`
+  );
+}
+
+/** Order so that every task comes after the tasks it depends on (parts before their gorev). */
+function orderByDependencies(tasks: BeyinTaskCandidate[]): BeyinTaskCandidate[] {
+  const byId = new Map(tasks.map((t) => [t.task_id, t]));
+  const done = new Set<string>();
+  const out: BeyinTaskCandidate[] = [];
+  const visit = (t: BeyinTaskCandidate, stack: Set<string>) => {
+    if (done.has(t.task_id) || stack.has(t.task_id)) return;
+    stack.add(t.task_id);
+    for (const d of t.depends_on) {
+      const dep = byId.get(d);
+      if (dep) visit(dep, stack);
+    }
+    stack.delete(t.task_id);
+    done.add(t.task_id);
+    out.push(t);
+  };
+  for (const t of tasks) visit(t, new Set());
+  return out;
+}
+
+async function cmdMigrateTasks(flags: Record<string, string | boolean>): Promise<void> {
+  const cwd = process.cwd();
+  const config = loadProjectConfig(cwd);
+  const dryRun = Boolean(flags["dry-run"]);
+  const autoYes = Boolean(flags.yes || flags.y);
+  const from = typeof flags["from-beyin"] === "string" ? flags["from-beyin"] : defaultBeyinDir();
+  const maxAgeRaw = typeof flags["max-age-days"] === "string" ? Number(flags["max-age-days"]) : 30;
+  if (!Number.isFinite(maxAgeRaw) || maxAgeRaw <= 0) throw new Error("--max-age-days pozitif bir sayı olmalı");
+  const dbPath = resolveBeyinDbPath(path.resolve(invocationCwd, from));
+  const tasks = orderByDependencies(await readBeyinTasks(dbPath, { maxAgeDays: maxAgeRaw }));
+
+  console.log(`\n=== ORTAK BEYİN → AGENTBRAIN GÖREV AKTARIMI ÖNİZLEME (${dbPath}) ===`);
+  if (tasks.length === 0) {
+    console.log("[agent-brain] Aktarılacak yarım iş bulunamadı (açık görev, açık parça ya da bitmemiş ana görev yok).");
+    return;
+  }
+  for (const [i, t] of tasks.entries()) {
+    const deps = t.depends_on.length ? ` ← bekler: ${t.depends_on.join(", ")}` : "";
+    const red = t.redacted.length ? ` [gizlendi: ${t.redacted.join(", ")}]` : "";
+    console.log(`  ${i + 1}. ${t.task_id} [${t.status}] ${t.title}${deps}${red}`);
+  }
+  console.log(
+    `\n  Toplam ${tasks.length} görev. Var olan görevlere dokunulmaz (aynı task_id atlanır); hassas değerler yüklenmeden gizlenir.`
+  );
+  if (dryRun) {
+    console.log("[agent-brain] --dry-run aktif; sunucuya hiçbir görev gönderilmedi.");
+    return;
+  }
+  if (!autoYes) {
+    if (!process.stdin.isTTY) {
+      console.log("[agent-brain] Onay için etkileşimli terminal gerekiyor; otomatik çalıştırmada --yes verin.");
+      return;
+    }
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const ans = await rl.question(`${tasks.length} görev '${config.projectId}' beynine aktarılsın mı? [e/H]: `);
+      if (!["e", "evet", "y", "yes"].includes(ans.trim().toLowerCase())) {
+        console.log("[agent-brain] İşlem iptal edildi.");
+        return;
+      }
+    } finally {
+      rl.close();
+    }
+  }
+
+  let baseSha = "unknown";
+  try {
+    baseSha = getBaseMainSha(config.defaultBranch, cwd);
+  } catch {
+    baseSha = tryRunGit(["rev-parse", "HEAD"], cwd) ?? "unknown";
+  }
+  const client = createClientFromEnv(config, flags);
+  let created = 0;
+  let skipped = 0;
+  const now = Date.now();
+  for (const t of tasks) {
+    const res = await client.saveHandoff({
+      task_id: t.task_id,
+      title: t.title,
+      status: t.status,
+      depends_on: t.depends_on,
+      if_absent: true,
+      snapshot: {
+        task_id: t.task_id,
+        original_goal: t.goal || t.title,
+        current_cursor: { phase: "planning", next_immediate_action: t.next_action || "Görevi incele ve devam et." },
+        dead_ends_do_not_repeat: [],
+        files_touched_and_learned: [],
+        workspace_ref: { base_main_sha: baseSha || "unknown" },
+        updated_at: now
+      }
+    });
+    if (res.skipped) skipped++;
+    else created++;
+  }
+  console.log(
+    `[agent-brain] Tamamlandı: ${created} görev aktarıldı, ${skipped} görev zaten vardı (dokunulmadı). Ajanlar bunları oturum açılışında "sahipsiz açık görevler" olarak görür ve resume_task ile devralır.`
   );
 }
 
@@ -1744,7 +1851,8 @@ Kullanım:
   agent-brain daemon [--task <id>]
   agent-brain channel [--task <id>]
   agent-brain wake-register --kind <claude_routine|webhook|daemon_ws> --url <endpoint> [--task <id>] [--secret-env <NAME>]
-  agent-brain migrate-memory [--from <dosya|klasör>] [--from-beyin <beyin.db>] [--claude-config-dir <dizin>] [--dry-run] [--yes]
+  agent-brain migrate-memory [--from <dosya|klasör>] [--from-beyin [<beyin.db|klasör>]] [--claude-config-dir <dizin>] [--dry-run] [--yes]
+  agent-brain migrate-tasks [--from-beyin <beyin.db|klasör>] [--max-age-days 30] [--dry-run] [--yes]
   agent-brain config-sync
 
 Ortam Değişkenleri:
@@ -1810,6 +1918,9 @@ async function main(): Promise<void> {
       break;
     case "migrate-memory":
       await cmdMigrateMemory(flags);
+      break;
+    case "migrate-tasks":
+      await cmdMigrateTasks(flags);
       break;
     case "config-sync":
       await cmdConfigSync(flags);

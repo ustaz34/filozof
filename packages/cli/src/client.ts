@@ -123,9 +123,12 @@ export class BrainClient {
     title?: string;
     lane_id?: string;
     status?: "queued" | "in_progress" | "paused" | "landed";
+    depends_on?: string[];
     snapshot: HandoffSnapshot;
     patch_text?: string;
-  }): Promise<{ task: TaskRecord; patch_ref: string | null }> {
+    /** Leave an existing task untouched (import mode); the reply then has skipped: true. */
+    if_absent?: boolean;
+  }): Promise<{ task: TaskRecord; patch_ref: string | null; skipped?: boolean }> {
     return this.request("POST", "handoff", input);
   }
 

@@ -459,7 +459,8 @@ async function handleRestApi(
           status: z.enum(["queued", "in_progress", "paused", "ready_to_land", "landed"]).optional(),
           depends_on: z.array(z.string()).optional(),
           snapshot: HandoffSnapshotSchema,
-          patch_text: z.string().optional()
+          patch_text: z.string().optional(),
+          if_absent: z.boolean().optional()
         })
         .parse(await readJson(request));
       return jsonResponse(await stub.saveHandoff({ projectId, ...body }));

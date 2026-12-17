@@ -6,11 +6,13 @@ import {
   type ClaimSeverity,
   type LandingQueueEntry,
   type MemoryItem,
+  type OpenTaskSummary,
   type PreEditDecision,
   type RadarSummary,
   type SessionEnvironment,
   type SessionRecord,
   type SymbolClaim,
+  type TaskStatus,
   matchGlob,
   normalizeRepoPath
 } from "@agent-brain/shared";
@@ -128,8 +130,55 @@ export class BrainSessions extends BrainBase {
       active_claims: activeClaims,
       recent_events: recentEvents,
       landing_queue: landingQueue,
+      open_tasks: this.listOpenTasks(activeSessions),
       generated_at: now
     };
+  }
+
+  /** Unfinished tasks without a live owner (see RadarSummary.open_tasks). */
+  listOpenTasks(activeSessions: SessionRecord[], limit = 20): OpenTaskSummary[] {
+    const active = new Set(activeSessions.map((s) => s.session_id));
+    const rows = this.ctx.storage.sql
+      .exec<{
+        task_id: string;
+        title: string;
+        status: TaskStatus;
+        owner_session_id: string | null;
+        depends_on_json: string | null;
+        updated_at: number;
+      }>(
+        "SELECT task_id, title, status, owner_session_id, depends_on_json, updated_at FROM tasks WHERE status NOT IN ('landed', 'ready_to_land') ORDER BY updated_at DESC LIMIT 500"
+      )
+      .toArray();
+    const landed = new Set(
+      this.ctx.storage.sql
+        .exec<{ task_id: string }>("SELECT task_id FROM tasks WHERE status = 'landed'")
+        .toArray()
+        .map((r) => r.task_id)
+    );
+    const out: OpenTaskSummary[] = [];
+    for (const r of rows) {
+      const orphan =
+        r.status === "queued" || r.status === "paused" || !r.owner_session_id || !active.has(r.owner_session_id);
+      if (!orphan) continue;
+      let deps: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(r.depends_on_json ?? "[]");
+        if (Array.isArray(parsed)) deps = parsed.filter((d): d is string => typeof d === "string");
+      } catch {
+        deps = [];
+      }
+      out.push({
+        task_id: r.task_id,
+        title: r.title,
+        status: r.status,
+        owner_session_id: r.owner_session_id,
+        waiting_on: deps.filter((d) => !landed.has(d)),
+        updated_at: r.updated_at
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------------------

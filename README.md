@@ -34,7 +34,7 @@ flowchart LR
 | --- | --- |
 | `packages/shared` | Ortak TypeScript tipleri, `.agent-brain.json` ve `HandoffSnapshot` Zod şemaları, şerit sınıflandırıcı (`classifyChangedFiles`). |
 | `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 30 Remote MCP aracı (`createMcpHandler` + `_brain_alerts` zarfı + `wait_for_wake`), HTTP Hooks, Claude Code Routines `/fire` uyandırıcı, Workers AI + Vectorize ortak hafıza & kod haritası. |
-| `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `channel`, `wake-register`, `migrate-memory`, `config-sync`). |
+| `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `channel`, `wake-register`, `migrate-memory`, `migrate-tasks`, `config-sync`). |
 | `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" izleme, sıfır bağımlılıklı etkileşimli SVG Canlı Harita ve Öz-Evrim / Bağışıklık paneli. |
 | `templates/` | Herhangi bir repoya kopyalanabilecek `.agent-brain.json`, `.mcp.json` ve `.claude/settings.json` şablonları. |
 
@@ -87,7 +87,8 @@ Sonradan eklenen komut/bayraklar:
 * `agent-brain init --redetect-lanes`: mevcut `.agent-brain.json` varsayılan olarak korunur (elle yazılmış şeritler ezilmez); bu bayrakla şeritler yeniden tespit edilip eklenir.
 * `agent-brain setup --no-persist-key`: anahtarı diske yazmaz (yukarıya bakın).
 * `agent-brain index --chunk-files <n>` ve `agent-brain land --chunk-files <n>`: kod grafı `POST /graph/sync`'e dosya bütünlüğü korunarak parça parça, yeniden denemeli gönderilir (varsayılan parça boyutu CLI'da; büyük ilk taramada yarıda kalan iş `index` yeniden çalıştırılınca kaldığı yerden sürer).
-* `agent-brain migrate-memory --from-beyin <beyin.db>`: Ortak Beyin'in SQLite veritabanından taşır; `--claude-config-dir <dizin>`: Claude Code hafıza klasörü varsayılan (`CLAUDE_CONFIG_DIR` / `~/.claude`) dışındaysa.
+* `agent-brain migrate-memory --from-beyin [<beyin.db|klasör>]`: Ortak Beyin'in SQLite veritabanından taşır (klasör verilirse ya da yol verilmezse `~/.claude/loop-beyin`; bulut eşitlemesi açıksa en yeni `bulut-okuma-a/b.db` kopyası okunur); `--claude-config-dir <dizin>`: Claude Code hafıza klasörü varsayılan (`CLAUDE_CONFIG_DIR` / `~/.claude`) dışındaysa.
+* `agent-brain migrate-tasks [--from-beyin <beyin.db|klasör>] [--max-age-days 30] [--dry-run] [--yes]`: Ortak Beyin'deki yarım işleri görev olarak aktarır: açık görevler (`beyin-gorev-N`, kuyrukta), açık/alınmış/engelli parçalar (`beyin-alt-N`, bağımlılıklarıyla; ana görev açık parçalarını bekler) ve bitmemiş, devredilmemiş ana görevler (`beyin-ana-…`, bu makinede `~/.claude/ana-gorev/<oturum>.md` varsa kuyruktaki açık maddeleriyle). Veritabanı salt okunur açılır, hassas değerler yüklenmeden gizlenir, var olan görevlere dokunulmaz. Ajanlar bunları oturum açılışında **sahipsiz açık görevler** olarak görür (tam liste `get_radar` → `open_tasks`) ve `resume_task` ile devralır.
 * `agent-brain config-sync`: `.agent-brain.json`'ı Worker'a gönderir. Ajan anahtarı yalnız ilk kurulumda ya da ayar değişmemişken kabul edilir; şerit/süre değişikliği için proje sahibi `BRAIN_API_KEY=<DASHBOARD_TOKEN> agent-brain config-sync` çalıştırır. `land` bu durumda (403) uyarı verip Worker'daki kurallarla devam eder.
 
 ---

@@ -421,6 +421,15 @@ async function dispatchHook(
           .join("; ")}`
       );
     }
+    const openTasks = (reg.radar.open_tasks ?? []).filter((t) => t.waiting_on.length === 0);
+    if (openTasks.length > 0) {
+      agentLines.push(
+        `Sahipsiz açık görevler (${openTasks.length}${openTasks.length >= 5 ? "+" : ""}): ${openTasks
+          .slice(0, 5)
+          .map((t) => sanitizeAgentText(`${t.task_id} «${t.title.slice(0, 80)}» [${t.status}]`))
+          .join("; ")}. Kullanıcı bunlardan birini sürdürmeni isterse resume_task(task_id, new_session_id) ile devral; tam liste get_radar'da.`
+      );
+    }
     const interfaceChanges = reg.radar.recent_events.filter(
       (e) => e.event_type === "INTERFACE_CHANGED" || e.event_type === "BLOCKED"
     );

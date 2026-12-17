@@ -187,7 +187,23 @@ export interface RadarSummary {
   active_claims: SymbolClaim[];
   recent_events: BrainEvent[];
   landing_queue: LandingQueueEntry[];
+  /**
+   * Unfinished tasks nobody is working on now: queued/paused tasks, and in-progress tasks whose
+   * owner session is not active (e.g. tasks migrated from another system, or a session that died).
+   * An agent continues one with resume_task. Newest first, at most 20.
+   */
+  open_tasks: OpenTaskSummary[];
   generated_at: number;
+}
+
+export interface OpenTaskSummary {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  owner_session_id: string | null;
+  /** Dependencies that have not landed yet (the task should wait for these). */
+  waiting_on: string[];
+  updated_at: number;
 }
 
 export interface ClaimConflictWarning {
