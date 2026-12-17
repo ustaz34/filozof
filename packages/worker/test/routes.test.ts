@@ -96,6 +96,10 @@ describe("#32 admin-only routes need DASHBOARD_TOKEN", () => {
     expect(humanApprove.status).toBe(200);
     const prune = await api(p, "maintenance/prune", { method: "POST", headers: HUMAN, body: "{}" });
     expect(prune.status).toBe(200);
+    // Settings are readable with either key
+    expect((await api(p, "retention", { headers: HUMAN })).status).toBe(200);
+    expect((await api(p, "retention", { headers: AGENT })).status).toBe(200);
+    expect((await api(p, "config", { headers: HUMAN })).status).toBe(200);
   });
 
   it("re-registering a pending protocol as kv_state is refused and stays hidden from agents and the agent snapshot", async () => {

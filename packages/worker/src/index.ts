@@ -138,6 +138,8 @@ function classifyRoute(method: string, subPath: string, url: URL): RouteAuthClas
   }
   if (method === "PUT" && subPath === "config") return "config";
   if (
+    // Read-only settings: the human admin reads what they are about to change.
+    (method === "GET" && (subPath === "retention" || subPath === "config")) ||
     subPath === "snapshot" ||
     subPath === "radar" ||
     subPath === "events" ||
