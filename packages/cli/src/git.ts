@@ -119,6 +119,52 @@ export function isLocalStatePath(relPath: string): boolean {
   return norm === LOCAL_STATE_DIR || norm.startsWith(`${LOCAL_STATE_DIR}/`);
 }
 
+/**
+ * Ensures `.agent-brain-local/` is listed in the repo's .gitignore (creates the file if missing).
+ * Idempotent: recognises `.agent-brain-local`, `/.agent-brain-local/` etc. Keeps the file's EOL style.
+ */
+export function ensureLocalStateGitignored(root: string): { path: string; changed: boolean } {
+  const gitignorePath = path.join(root, ".gitignore");
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf8") : "";
+  const already = existing
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^\//, "").replace(/\/\**$/, "").replace(/\/$/, ""))
+    .some((l) => l === LOCAL_STATE_DIR);
+  if (already) return { path: gitignorePath, changed: false };
+  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+  const prefix = existing.length === 0 ? "" : existing.endsWith("\n") ? eol : eol + eol;
+  const block = `# AgentBrain yerel durumu (önbellek, kimlik bilgileri) — commit'lenmez${eol}${LOCAL_STATE_DIR}/${eol}`;
+  fs.writeFileSync(gitignorePath, existing + prefix + block, "utf8");
+  return { path: gitignorePath, changed: true };
+}
+
+/** True when git ignores files inside `.agent-brain-local/` (git check-ignore exits 0 when ignored). */
+export function isLocalStateGitignored(root: string): boolean {
+  try {
+    runGitRaw(["check-ignore", "-q", "--", `${LOCAL_STATE_DIR}/credentials.json`], root);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Paths with uncommitted changes (`git status --porcelain=v1 -z`), excluding `.agent-brain-local/`,
+ * so local AgentBrain caches never make the tree "dirty" for land.
+ */
+export function getDirtyPaths(cwd: string = process.cwd()): string[] {
+  const entries = splitNul(runGitRaw(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd));
+  const paths: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const status = entry.slice(0, 2);
+    paths.push(entry.slice(3));
+    // rename/copy entries are followed by the original path as a separate NUL field
+    if (status.includes("R") || status.includes("C")) i++;
+  }
+  return paths.filter((p) => !isLocalStatePath(p));
+}
+
 export function getRepoRoot(cwd: string = process.cwd()): string {
   return runGit(["rev-parse", "--show-toplevel"], cwd);
 }
@@ -168,27 +214,18 @@ export function getChangedFilesAgainstBase(
 ): string[] {
   const files = new Set<string>();
   const ref = hasOriginRemote(cwd) ? `origin/${defaultBranch}` : defaultBranch;
+  const add = (buf: Buffer) => {
+    for (const p of splitNul(buf)) if (!isLocalStatePath(p)) files.add(p);
+  };
 
-  const committed = tryRunGit(["diff", "--name-only", `${ref}...HEAD`], cwd);
-  if (committed) {
-    for (const line of committed.split(/\r?\n/)) {
-      if (line.trim()) files.add(line.trim());
-    }
+  // -z: paths verbatim (Turkish names are not octal-quoted)
+  if (tryRunGit(["rev-parse", "--verify", "--quiet", ref], cwd)) {
+    add(runGitRaw(["diff", "--name-only", "-z", `${ref}...HEAD`], cwd));
   }
-
-  const workingTree = tryRunGit(["diff", "--name-only", "HEAD"], cwd);
-  if (workingTree) {
-    for (const line of workingTree.split(/\r?\n/)) {
-      if (line.trim()) files.add(line.trim());
-    }
+  if (tryRunGit(["rev-parse", "--verify", "--quiet", "HEAD"], cwd)) {
+    add(runGitRaw(["diff", "--name-only", "-z", "HEAD"], cwd));
   }
-
-  const untracked = tryRunGit(["ls-files", "--others", "--exclude-standard"], cwd);
-  if (untracked) {
-    for (const line of untracked.split(/\r?\n/)) {
-      if (line.trim()) files.add(line.trim());
-    }
-  }
+  add(runGitRaw(["ls-files", "-z", "--others", "--exclude-standard"], cwd));
 
   return Array.from(files).sort();
 }
@@ -433,10 +470,10 @@ export function fetchRebaseAndPushMain(
     throw new Error("Git 'origin' uzak deposu tanımlı değil; main dalına push yapılamadı.");
   }
 
-  const dirty = runGit(["status", "--porcelain"], cwd);
+  const dirty = getDirtyPaths(cwd);
   if (dirty.length > 0) {
     throw new Error(
-      "Çalışma dizininde commit edilmemiş değişiklikler var. İniş öncesi tüm değişiklikleri commit edin."
+      `Çalışma dizininde commit edilmemiş değişiklikler var (${dirty.slice(0, 10).join(", ")}${dirty.length > 10 ? ", …" : ""}). İniş öncesi tüm değişiklikleri commit edin.`
     );
   }
 

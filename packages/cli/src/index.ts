@@ -26,6 +26,7 @@ import {
   captureWorkingDiffPatch,
   commitAndPushWipBranch,
   createTaskWorktree,
+  ensureLocalStateGitignored,
   fetchRebaseAndPushMain,
   getBaseMainSha,
   getChangedFilesAgainstBase,
@@ -468,7 +469,13 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
     updatedRuleFiles.push(targetPath);
   }
 
+  // .agent-brain-local/ (index önbelleği, credentials.json) asla commit'lenmesin; land'i kirletmesin.
+  const gitignoreRes = ensureLocalStateGitignored(cwd);
+
   console.log("[agent-brain] Dosyalar oluşturuldu / güncellendi:");
+  console.log(
+    `  - ${gitignoreRes.path} (${gitignoreRes.changed ? ".agent-brain-local/ eklendi" : ".agent-brain-local/ zaten var"})`
+  );
   console.log(`  - ${agentBrainPath} (${detectedLanes.map((l) => `${l.id}:${l.mode}`).join(", ")})`);
   console.log(`  - ${path.join(cwd, ".mcp.json")}`);
   console.log(`  - ${path.join(claudeDir, "settings.json")}`);
