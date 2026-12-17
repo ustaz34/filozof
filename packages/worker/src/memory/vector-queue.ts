@@ -1,4 +1,4 @@
-import { type CodeNodeRecord, type MemoryItem, matchGlob } from "@agent-brain/shared";
+import { type CodeNodeRecord, type FlowConfig, type MemoryItem, flowMatchesFile } from "@agent-brain/shared";
 import type { Env } from "../env.js";
 import {
   codeMapEmbeddingText,
@@ -53,7 +53,8 @@ export function vectorBackoffMs(attempts: number): number {
  * file vectors leaves room for ~1,300 memory vectors. Files that don't fit stay searchable
  * lexically (search_code_map merges lexical results) and are reported as skipped.
  * On Workers Paid (10M dimensions included, then billed) set VECTOR_CODE_MAP_MODE=all.
- * Budget mode prefers files matched by `.agent-brain.json` flows, then the most recently changed.
+ * Budget mode fills the budget by `codeMapVectorTier` (flow source files, other source files,
+ * migrations/docs/archives, tests), most recently changed first within a tier.
  */
 export interface CodeMapVectorPolicy {
   mode: "budget" | "all" | "flows" | "off";
@@ -108,15 +109,62 @@ export function enqueueVectorDeletions(sql: SqlStorage, vectorIds: string[], now
   }
 }
 
-function matchesAnyFlow(path: string, flowGlobs: string[]): boolean {
-  return flowGlobs.some((g) => matchGlob(g, path));
+/** Flow rules as the worker needs them: include patterns plus exclusions (`!` entries / `exclude`). */
+export type FlowRules = Pick<FlowConfig, "paths" | "exclude">;
+
+/**
+ * A file is in a flow by the same include/exclude rules the CLI indexer uses (`flowMatchesFile`).
+ * Matching each glob on its own would treat an `!pattern` entry as "every file except pattern"
+ * and ignore `exclude`.
+ */
+function matchesAnyFlow(path: string, flows: ReadonlyArray<FlowRules>): boolean {
+  return flows.some((f) => flowMatchesFile(f, path));
+}
+
+const TEST_DIR_RE = /(^|\/)(__tests__|__test-shims__|__mocks__|tests?|e2e|fixtures?)\//;
+const TEST_FILE_RE = /[.-](test|spec|e2e|pglite-test)\.[cm]?[jt]sx?$/;
+const LOW_VALUE_DIR_RE = /(^|\/)(migrations|docs?|examples?|_?arsiv|_?archive|\.superpowers|\.scratch[^/]*)\//;
+
+/** Test files: `__tests__/`, `tests/`, `e2e/`, fixtures, `*.test.*`, `*.spec.*`. */
+export function isTestPath(path: string): boolean {
+  return TEST_DIR_RE.test(path) || TEST_FILE_RE.test(path);
+}
+
+/** Files rarely searched by meaning: database migrations, docs, examples, archives, scratch dirs. */
+export function isLowValuePath(path: string): boolean {
+  return LOW_VALUE_DIR_RE.test(path);
+}
+
+/**
+ * Budget-mode priority (lower first): 0 source file in a configured flow, 1 other source file,
+ * 2 migration/doc/archive file, 3 test file. A flow often covers most of a repo (tests and
+ * migrations included), so flow membership alone would not pick the files worth a vector.
+ */
+export function codeMapVectorTier(path: string, flows: ReadonlyArray<FlowRules>): number {
+  if (isTestPath(path)) return 3;
+  if (isLowValuePath(path)) return 2;
+  return matchesAnyFlow(path, flows) ? 0 : 1;
+}
+
+function byVectorPriority(flows: ReadonlyArray<FlowRules>) {
+  const tiers = new Map<string, number>();
+  const tier = (p: string) => {
+    let t = tiers.get(p);
+    if (t === undefined) {
+      t = codeMapVectorTier(p, flows);
+      tiers.set(p, t);
+    }
+    return t;
+  };
+  return (a: { path_or_name: string; updated_at: number }, b: { path_or_name: string; updated_at: number }) =>
+    tier(a.path_or_name) - tier(b.path_or_name) || b.updated_at - a.updated_at;
 }
 
 /** Moves file nodes between pending (0) and skipped (2) according to the policy. */
 export function applyCodeMapVectorPolicy(
   sql: SqlStorage,
   policy: CodeMapVectorPolicy,
-  flowGlobs: string[]
+  flows: ReadonlyArray<FlowRules>
 ): number {
   const count = (state: number) =>
     sql
@@ -152,7 +200,7 @@ export function applyCodeMapVectorPolicy(
     const toSkip: string[] = [];
     const toPending: string[] = [];
     for (const r of rows) {
-      const inFlow = matchesAnyFlow(r.path_or_name, flowGlobs);
+      const inFlow = matchesAnyFlow(r.path_or_name, flows);
       if (r.vector_indexed === VEC_PENDING && !inFlow) toSkip.push(r.node_id);
       if (r.vector_indexed === VEC_SKIPPED && inFlow) toPending.push(r.node_id);
     }
@@ -169,11 +217,7 @@ export function applyCodeMapVectorPolicy(
         "SELECT node_id, path_or_name, updated_at FROM code_nodes WHERE node_type = 'file' AND vector_indexed = 0"
       )
       .toArray();
-    rows.sort((a, b) => {
-      const fa = matchesAnyFlow(a.path_or_name, flowGlobs) ? 1 : 0;
-      const fb = matchesAnyFlow(b.path_or_name, flowGlobs) ? 1 : 0;
-      return fb - fa || b.updated_at - a.updated_at;
-    });
+    rows.sort(byVectorPriority(flows));
     const toSkip = rows.slice(allowed).map((r) => r.node_id);
     setNodeVectorState(sql, toSkip, VEC_SKIPPED);
     return toSkip.length;
@@ -184,11 +228,7 @@ export function applyCodeMapVectorPolicy(
         "SELECT node_id, path_or_name, updated_at FROM code_nodes WHERE node_type = 'file' AND vector_indexed = 2"
       )
       .toArray();
-    rows.sort((a, b) => {
-      const fa = matchesAnyFlow(a.path_or_name, flowGlobs) ? 1 : 0;
-      const fb = matchesAnyFlow(b.path_or_name, flowGlobs) ? 1 : 0;
-      return fb - fa || b.updated_at - a.updated_at;
-    });
+    rows.sort(byVectorPriority(flows));
     setNodeVectorState(
       sql,
       rows.slice(0, allowed - pendingCount).map((r) => r.node_id),
@@ -220,7 +260,7 @@ export async function processVectorQueue(args: {
   projectId: string;
   now: number;
   maxItems: number;
-  flowGlobs: string[];
+  flows: ReadonlyArray<FlowRules>;
   memoryIds?: string[];
   nodeIds?: string[];
 }): Promise<VectorQueueResult> {
@@ -330,7 +370,7 @@ export async function processVectorQueue(args: {
   let nodeRows: NodeRow[] = [];
   const remaining = args.maxItems - memRows.length;
   if (remaining > 0 && !args.memoryIds) {
-    result.skipped_by_policy = applyCodeMapVectorPolicy(sql, readCodeMapVectorPolicy(env), args.flowGlobs);
+    result.skipped_by_policy = applyCodeMapVectorPolicy(sql, readCodeMapVectorPolicy(env), args.flows);
     if (args.nodeIds) {
       for (const part of chunked(args.nodeIds)) {
         nodeRows.push(

@@ -31,7 +31,9 @@ export const FlowConfigSchema = z.object({
   description: z.string().optional(),
   paths: z.array(z.string().min(1)).min(1),
   /** Glob patterns removed from `paths`. `!pattern` entries in `paths` work too. */
-  exclude: z.array(z.string().min(1)).optional()
+  exclude: z.array(z.string().min(1)).optional(),
+  /** Name of the agent skill that documents this flow (e.g. `loop-alan-para`); informational. */
+  skill: z.string().min(1).max(128).optional()
 });
 export type FlowConfig = z.infer<typeof FlowConfigSchema>;
 

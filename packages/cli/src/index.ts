@@ -20,6 +20,7 @@ import { runClaudeChannelBridge } from "./channel.js";
 import { AgentBrainApiError, BrainClient } from "./client.js";
 import { attemptLanding, deriveTaskIdFromBranch } from "./land.js";
 import { checkLaneCommands, detectProjectLanes, detectTypecheckCommand, findOnPath, inferProjectSlug } from "./detect.js";
+import { ORTAK_BEYIN_DOMAIN_DIR, detectProjectFlows } from "./flows-detect.js";
 import {
   applySentChunk,
   buildGraphSyncChunks,
@@ -416,13 +417,26 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   }
 
   const detectedLanes = detectProjectLanes(cwd);
+  const detectedFlows = detectProjectFlows(cwd);
+  for (const w of detectedFlows.warnings) console.warn(`[agent-brain] Uyarı (akış): ${w}`);
   const merged = mergeAgentBrainConfig(existingConfig, {
     projectId,
     defaultBranch,
     workerUrl,
     detectedLanes,
-    redetectLanes: Boolean(flags["redetect-lanes"])
+    redetectLanes: Boolean(flags["redetect-lanes"]),
+    detectedFlows: detectedFlows.flows,
+    redetectFlows: Boolean(flags["redetect-flows"])
   });
+  if (merged.addedFlows.length > 0) {
+    const from = detectedFlows.source === "ortak-beyin" ? `Ortak Beyin alan dosyalarından (${ORTAK_BEYIN_DOMAIN_DIR})` : "özellik klasörlerinden";
+    console.log(`[agent-brain] ${merged.addedFlows.length} akış ${from} eklendi: ${merged.addedFlows.join(", ")}`);
+  }
+  if (merged.suggestedFlows.length > 0) {
+    console.log(
+      `[agent-brain] Tespit edilen ama yapılandırmada olmayan akışlar: ${merged.suggestedFlows.join(", ")} (yerine yazmak için: agent-brain init --redetect-flows).`
+    );
+  }
   const config: AgentBrainConfig = merged.config;
   if (existingConfig) {
     console.log(
@@ -1718,7 +1732,7 @@ function printHelp(): void {
 
 Kullanım:
   agent-brain setup [--url <worker-url>] [--api-key <key>] [--routine-url <url>] [--routine-token <token>] [--deploy] [--no-persist-key] [--yes]
-  agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--redetect-lanes] [--yes]
+  agent-brain init [--project <id>] [--url <worker-url>] [--routine-url <url>] [--skip-migrate] [--redetect-lanes] [--redetect-flows] [--yes]
   agent-brain doctor [--url <worker-url>]
   agent-brain worktree <task-id> [--base <branch>]
   agent-brain status [--scope <path>]

@@ -4,6 +4,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { foldForSearch } from "@agent-brain/shared";
 import { rankMemoriesLexically } from "../src/memory/vector.js";
+import { codeMapVectorTier, isLowValuePath, isTestPath } from "../src/memory/vector-queue.js";
 import { FakeAi, FakeVectorize, injectVectorBindings, readRows } from "./helpers/fake-vector.js";
 
 function testConfig(projectId: string) {
@@ -222,6 +223,59 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     const lex = await small.searchCodeMapWithMode({ projectId: "budget-proj", query: "src/misc/f499.ts" });
     expect(lex.items[0]?.path_or_name).toBe("src/misc/f499.ts");
     expect(lex.vector_coverage).toEqual({ indexed: 100, pending: 0, skipped: 400 });
+  });
+
+  it("budget mode ranks flow source files first, tests last, and honours flow exclusions", async () => {
+    expect(isTestPath("src/lib/__tests__/a.test.ts")).toBe(true);
+    expect(isTestPath("scripts/v36/prim-matrahi.pglite-test.mjs")).toBe(true);
+    expect(isTestPath("src/pay/charge.spec.tsx")).toBe(true);
+    expect(isTestPath("src/pay/testimonials.ts")).toBe(false);
+    expect(isLowValuePath("supabase/migrations/2026_x.sql")).toBe(true);
+    expect(isLowValuePath("docs/superpowers/plan.mjs")).toBe(true);
+    expect(isLowValuePath("src/documents/x.ts")).toBe(false);
+    const flows = [{ id: "pay", paths: ["src/pay/**", "!src/pay/legacy/**"] }];
+    expect(codeMapVectorTier("src/pay/a.ts", flows)).toBe(0);
+    expect(codeMapVectorTier("src/pay/legacy/a.ts", flows)).toBe(1); // `!` entry excludes it
+    expect(codeMapVectorTier("src/other/a.ts", flows)).toBe(1); // a `!` entry must not match everything else
+    expect(codeMapVectorTier("supabase/migrations/a.sql", flows)).toBe(2);
+    expect(codeMapVectorTier("src/pay/__tests__/a.test.ts", flows)).toBe(3);
+
+    const stub = env.PROJECT_BRAIN.getByName("tier-proj");
+    const ai = new FakeAi();
+    const index = new FakeVectorize();
+    await injectVectorBindings(stub, ai, index, { VECTOR_CODE_MAP_BUDGET: "30" });
+    await stub.configureProject({
+      projectId: "tier-proj",
+      config: AgentBrainConfigSchema.parse({
+        projectId: "tier-proj",
+        lanes: [{ id: "core", paths: ["**"], testCommand: "true" }],
+        flows: [{ id: "pay", paths: ["src/pay/**", "!src/pay/legacy/**"], exclude: ["src/pay/gen/**"] }]
+      })
+    });
+    const file = (p: string, i: number) => ({
+      node_id: `file:${p}`,
+      node_type: "file" as const,
+      path_or_name: p,
+      content_hash: `h-${p}`,
+      summary: `module ${i}`
+    });
+    const paths = [
+      ...Array.from({ length: 20 }, (_, i) => `src/pay/__tests__/t${i}.test.ts`),
+      ...Array.from({ length: 20 }, (_, i) => `supabase/migrations/m${i}.sql`),
+      ...Array.from({ length: 10 }, (_, i) => `src/pay/legacy/l${i}.ts`),
+      ...Array.from({ length: 10 }, (_, i) => `src/pay/gen/g${i}.ts`),
+      ...Array.from({ length: 15 }, (_, i) => `src/other/o${i}.ts`),
+      ...Array.from({ length: 10 }, (_, i) => `src/pay/p${i}.ts`)
+    ];
+    await stub.syncCodeGraph({ projectId: "tier-proj", nodes: paths.map(file), edges: [] });
+    await drainAlarms(stub);
+    const indexed = await readRows<{ path_or_name: string }>(stub,
+      "SELECT path_or_name FROM code_nodes WHERE vector_indexed = 1");
+    const got = indexed.map((r) => r.path_or_name);
+    expect(got).toHaveLength(30);
+    // all 10 flow files, then 20 of the 35 other source files; no migrations, no tests
+    expect(got.filter((p) => /^src\/pay\/p\d+\.ts$/.test(p))).toHaveLength(10);
+    expect(got.filter((p) => p.includes("migrations") || p.includes("__tests__"))).toEqual([]);
   });
 
   it("#28 impact radius uses indexed BFS, does not expand through hubs and caps results", async () => {

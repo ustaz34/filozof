@@ -307,13 +307,13 @@ export class BrainMemory extends BrainSessions {
     memoryIds?: string[];
     nodeIds?: string[];
   }): Promise<VectorQueueResult> {
-    const flowGlobs = (this.getStoredConfig()?.flows ?? []).flatMap((f) => f.paths);
+    const flows = this.getStoredConfig()?.flows ?? [];
     return processVectorQueue({
       sql: this.ctx.storage.sql,
       env: this.env,
       projectId: this.ensureProjectId(),
       now: Date.now(),
-      flowGlobs,
+      flows,
       ...opts
     });
   }

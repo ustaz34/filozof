@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type AgentBrainConfig, AgentBrainConfigSchema, type LaneConfig } from "@agent-brain/shared";
+import { type AgentBrainConfig, AgentBrainConfigSchema, type FlowConfig, type LaneConfig } from "@agent-brain/shared";
 
 export const AGENT_BRAIN_MCP_SERVER = "agent-brain";
 /** Worker hook endpoints (/hooks/:projectId/<endpoint>); the old HTTP template used the first four. */
@@ -135,6 +135,10 @@ export interface AgentBrainConfigMergeInput {
   detectedLanes: LaneConfig[];
   /** Replace the existing lanes with the detected ones (`init --redetect-lanes`). */
   redetectLanes?: boolean;
+  /** Flows found by `detectProjectFlows`; used when the config has none (or with redetectFlows). */
+  detectedFlows?: FlowConfig[];
+  /** Replace the existing flows with the detected ones (`init --redetect-flows`). */
+  redetectFlows?: boolean;
 }
 
 export interface AgentBrainConfigMergeResult {
@@ -143,6 +147,10 @@ export interface AgentBrainConfigMergeResult {
   suggestedLanes: string[];
   /** Existing lanes kept exactly as the user wrote them. */
   keptLanes: string[];
+  /** Detected flow ids the existing flows lack (NOT added; use --redetect-flows). */
+  suggestedFlows: string[];
+  /** Detected flows written because the config had none (or --redetect-flows). */
+  addedFlows: string[];
 }
 
 const DEFAULT_INIT_CONFIG = {
@@ -187,12 +195,24 @@ export function mergeAgentBrainConfig(
     suggestedLanes.push(...input.detectedLanes.filter((l) => !ids.has(l.id)).map((l) => l.id));
     base.lanes = existingLanes;
   }
+  // Flows: hand-written flows are kept; detected ones fill an empty list (or replace on request).
+  const existingFlows = Array.isArray(existing?.flows) ? (existing!.flows as unknown[]) : [];
+  const detectedFlows = input.detectedFlows ?? [];
+  const suggestedFlows: string[] = [];
+  const addedFlows: string[] = [];
+  if (detectedFlows.length > 0 && (input.redetectFlows || existingFlows.length === 0)) {
+    base.flows = detectedFlows;
+    addedFlows.push(...detectedFlows.map((f) => f.id));
+  } else if (existingFlows.length > 0) {
+    const ids = new Set(existingFlows.map((f) => (isObject(f) && typeof f.id === "string" ? f.id : "")));
+    suggestedFlows.push(...detectedFlows.filter((f) => !ids.has(f.id)).map((f) => f.id));
+  }
   const parsed = AgentBrainConfigSchema.safeParse(base);
   if (!parsed.success) {
     throw new ExistingConfigError(".agent-brain.json", parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
   }
   // Keep keys the schema does not know (zod strips them) so nothing the user wrote is lost.
-  return { config: { ...base, ...parsed.data } as AgentBrainConfig, suggestedLanes, keptLanes };
+  return { config: { ...base, ...parsed.data } as AgentBrainConfig, suggestedLanes, keptLanes, suggestedFlows, addedFlows };
 }
 
 /**
