@@ -1,5 +1,10 @@
 import readline from "node:readline";
-import { PROTOCOL_VERSION } from "@agent-brain/shared";
+import {
+  PROTOCOL_VERSION,
+  sanitizeAgentText,
+  sanitizeChannelMeta,
+  wrapAgentContent
+} from "@agent-brain/shared";
 
 export interface ChannelNotificationParams {
   content: string;
@@ -17,6 +22,40 @@ const FORWARDED_EVENT_TYPES = new Set([
   "CLAUDE_ROUTINE_FIRED"
 ]);
 
+/** Max UTF-8 bytes of agent-written summary text forwarded into one channel notification. */
+export const CHANNEL_SUMMARY_MAX_BYTES = 2048;
+
+function buildChannelNotification(
+  kind: "WAKE" | "EVENT",
+  eventType: string,
+  targetTask: string | undefined,
+  rawSummary: unknown,
+  projectId: string
+): { jsonrpc: "2.0"; method: "notifications/claude/channel"; params: ChannelNotificationParams } {
+  // #34: the summary (and the task id) were written by another agent: sanitized, capped and
+  // wrapped as untrusted data; meta values become <channel> tag attributes, so they are
+  // sanitized with sanitizeChannelMeta.
+  const safeType = eventType.replace(/[^A-Z0-9_]/gi, "").slice(0, 40) || kind;
+  const safeTask = targetTask ? sanitizeAgentText(targetTask, { maxBytes: 128 }) : undefined;
+  const summary = sanitizeAgentText(String(rawSummary ?? ""), { maxBytes: CHANNEL_SUMMARY_MAX_BYTES });
+  const header = `[AGENTBRAIN ${kind}:${safeType}]${safeTask ? ` (task=${safeTask})` : ""}`;
+  const wrapped = wrapAgentContent(summary);
+  const meta = sanitizeChannelMeta({
+    source: "agent-brain",
+    project_id: projectId,
+    event_type: safeType,
+    ...(targetTask ? { task_id: targetTask } : {})
+  });
+  return {
+    jsonrpc: "2.0",
+    method: "notifications/claude/channel",
+    params: {
+      content: wrapped ? `${header}\n${wrapped}` : header,
+      meta
+    }
+  };
+}
+
 /**
  * Converts a live ProjectBrainDO WebSocket frame into a Claude Code Channels
  * JSON-RPC `notifications/claude/channel` payload, or returns null if filtered out.
@@ -33,21 +72,7 @@ export function formatChannelNotification(
       return null;
     }
     const eventType = String(frame.data.event_type ?? "WAKE");
-    const summary = String(frame.data.summary ?? "");
-    const meta: Record<string, string> = {
-      source: "agent-brain",
-      project_id: opts.projectId,
-      event_type: eventType
-    };
-    if (targetTask) meta.task_id = targetTask;
-    return {
-      jsonrpc: "2.0",
-      method: "notifications/claude/channel",
-      params: {
-        content: `[AGENTBRAIN WAKE:${eventType}]${targetTask ? ` (task=${targetTask})` : ""} ${summary}`,
-        meta
-      }
-    };
+    return buildChannelNotification("WAKE", eventType, targetTask, frame.data.summary, opts.projectId);
   }
 
   if (frame.type === "EVENT") {
@@ -57,21 +82,7 @@ export function formatChannelNotification(
     if (opts.taskFilter && targetTask && targetTask !== opts.taskFilter) {
       return null;
     }
-    const summary = String(frame.data.summary ?? "");
-    const meta: Record<string, string> = {
-      source: "agent-brain",
-      project_id: opts.projectId,
-      event_type: eventType
-    };
-    if (targetTask) meta.task_id = targetTask;
-    return {
-      jsonrpc: "2.0",
-      method: "notifications/claude/channel",
-      params: {
-        content: `[AGENTBRAIN EVENT:${eventType}]${targetTask ? ` (task=${targetTask})` : ""} ${summary}`,
-        meta
-      }
-    };
+    return buildChannelNotification("EVENT", eventType, targetTask, frame.data.summary, opts.projectId);
   }
 
   return null;
