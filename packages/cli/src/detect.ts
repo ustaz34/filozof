@@ -17,6 +17,60 @@ function readPackageJson(cwd: string): Record<string, unknown> | null {
   }
 }
 
+export type PackageManager = "pnpm" | "yarn" | "bun" | "npm";
+
+/** Package manager from the lockfile in `dir` (pnpm > yarn > bun > npm; npm when none). */
+export function detectPackageManager(dir: string): PackageManager {
+  if (exists(dir, "pnpm-lock.yaml") || exists(dir, "pnpm-workspace.yaml")) return "pnpm";
+  if (exists(dir, "yarn.lock")) return "yarn";
+  if (exists(dir, "bun.lockb") || exists(dir, "bun.lock")) return "bun";
+  return "npm";
+}
+
+export function readScripts(dir: string): Record<string, string> {
+  const pkg = readPackageJson(dir);
+  const scripts = pkg && typeof pkg.scripts === "object" && pkg.scripts !== null ? (pkg.scripts as Record<string, unknown>) : {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(scripts)) if (typeof v === "string") out[k] = v;
+  return out;
+}
+
+/** Script names tried, in order, for a type-check step. */
+export const TYPECHECK_SCRIPT_NAMES = ["typecheck", "type-check", "check:types", "types:check", "tsc", "check", "tip", "types"];
+
+export function pickScript(scripts: Record<string, string>, names: readonly string[]): string | null {
+  for (const n of names) if (typeof scripts[n] === "string") return n;
+  return null;
+}
+
+/**
+ * Command that runs `script` from package.json in `subdir` (repo-relative, "" = root).
+ * npm: `npm run` / `npm --prefix <dir> run`; pnpm: `pnpm run` / `pnpm --dir <dir> run`;
+ * yarn: `yarn run` / `yarn --cwd <dir> run`; bun: `bun run` / `bun --cwd <dir> run`.
+ */
+export function scriptCommand(pm: PackageManager, script: string, subdir = ""): string {
+  const quoted = /[\s"'&|<>^]/.test(script) ? `"${script}"` : script;
+  if (!subdir) return `${pm} run ${quoted}`;
+  switch (pm) {
+    case "npm":
+      return `npm --prefix ${subdir} run ${quoted}`;
+    case "pnpm":
+      return `pnpm --dir ${subdir} run ${quoted}`;
+    case "yarn":
+      return `yarn --cwd ${subdir} run ${quoted}`;
+    case "bun":
+      return `bun --cwd ${subdir} run ${quoted}`;
+  }
+}
+
+/** Typecheck command for the repo root: a real package.json script if one exists, else local tsc. */
+export function detectTypecheckCommand(cwd: string): string {
+  const pm = detectPackageManager(cwd);
+  const script = pickScript(readScripts(cwd), TYPECHECK_SCRIPT_NAMES);
+  if (script) return scriptCommand(pm, script);
+  return "npx --no-install tsc --noEmit";
+}
+
 export function slugifyProjectId(raw: string): string {
   const stripped = raw.replace(/^@[^/]+\//, "").trim().toLowerCase();
   const slug = stripped

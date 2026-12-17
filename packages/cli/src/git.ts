@@ -578,6 +578,76 @@ export async function fetchRebaseAndPushMain(
   return { landedSha };
 }
 
+export interface IsolatedCommit {
+  worktreePath: string;
+  /** null when the files are already identical on the upstream ref (nothing to commit). */
+  commitSha: string | null;
+  upstreamSha: string;
+  push(hooks?: LandingGitHooks): Promise<{ landedSha: string }>;
+  cleanup(): void;
+}
+
+/**
+ * Builds a commit containing ONLY `files` (repo-relative, copied byte-for-byte with their exec bit
+ * from the current working tree) on top of `upstreamRef`, inside a temporary detached worktree.
+ * The user's branch, index and working tree are never touched, so nothing else can be pushed.
+ */
+export function buildIsolatedCommit(
+  root: string,
+  upstreamRef: string,
+  files: string[],
+  message: string
+): IsolatedCommit {
+  const upstreamSha = runGit(["rev-parse", "--verify", `${upstreamRef}^{commit}`], root);
+  const worktreePath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-brain-skeleton-"));
+  fs.rmSync(worktreePath, { recursive: true, force: true });
+  runGitRaw(["worktree", "add", "--detach", worktreePath, upstreamSha], root);
+  const cleanup = () => {
+    try {
+      runGitRaw(["worktree", "remove", "--force", worktreePath], root);
+    } catch {
+      fs.rmSync(worktreePath, { recursive: true, force: true });
+      tryRunGit(["worktree", "prune"], root);
+    }
+  };
+  try {
+    for (const rel of files) {
+      const src = path.join(root, rel);
+      const dst = path.join(worktreePath, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, fs.statSync(src).mode & 0o777);
+    }
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+    runGitRaw(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], worktreePath, {
+      env,
+      input: files.join("\0") + "\0"
+    });
+    const staged = splitNul(runGitRaw(["diff", "--cached", "--name-only", "-z"], worktreePath));
+    let commitSha: string | null = null;
+    if (staged.length > 0) {
+      runGitRaw(["commit", "-m", message], worktreePath);
+      commitSha = getHeadSha(worktreePath);
+    }
+    return {
+      worktreePath,
+      commitSha,
+      upstreamSha,
+      async push(hooks: LandingGitHooks = {}) {
+        if (!commitSha) return { landedSha: upstreamSha };
+        const branch = upstreamRef.replace(/^origin\//, "");
+        if (hooks.beforePush) await hooks.beforePush();
+        await runGitAsync(["push", "origin", `${commitSha}:refs/heads/${branch}`], worktreePath);
+        return { landedSha: commitSha };
+      },
+      cleanup
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 /** How much of a command's output is kept in memory for error reports (the rest is only streamed). */
 export const SHELL_OUTPUT_TAIL_BYTES = 64 * 1024;
 

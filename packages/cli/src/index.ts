@@ -19,12 +19,14 @@ import {
 import { runClaudeChannelBridge } from "./channel.js";
 import { BrainClient } from "./client.js";
 import { attemptLanding, deriveTaskIdFromBranch } from "./land.js";
-import { detectProjectLanes, inferProjectSlug } from "./detect.js";
+import { detectProjectLanes, detectTypecheckCommand, inferProjectSlug } from "./detect.js";
 import { scanProjectCodeGraph } from "./indexer.js";
 import { mergeClaudeSettings, mergeMcpJson, readExistingJsonObject } from "./claude-config.js";
 import {
+  GitCommandError,
   WipCommitError,
   applyPatchText,
+  buildIsolatedCommit,
   captureHandoffPatch,
   commitAndPushWipBranch,
   createTaskWorktree,
@@ -49,6 +51,9 @@ import {
 } from "./profile.js";
 
 const DEFAULT_WORKER_URL = "https://agent-brain-worker.<your-subdomain>.workers.dev";
+
+/** Directory the user ran the command in (user-supplied relative paths resolve against it). */
+let invocationCwd = process.cwd();
 
 function parseArgs(argv: string[]): {
   command: string;
@@ -717,7 +722,7 @@ async function cmdHandoff(
   }
 
   if (typeof flags.profile === "string" && flags.profile.trim()) {
-    const profileDir = path.resolve(flags.profile.trim());
+    const profileDir = path.resolve(invocationCwd, flags.profile.trim());
     const prompt = `AgentBrain MCP üzerinden resume_task(task_id="${taskId}") aracını çağır ve tam kaldığımız yerden devam et.`;
     console.log(`[agent-brain] Hedef profil başlatılıyor (CLAUDE_CONFIG_DIR=${profileDir})...`);
     const spawned = spawnSync("claude", [prompt], {
@@ -934,7 +939,7 @@ function discoverLocalMemoryFiles(cwd: string, explicitFrom?: string): string[] 
   };
 
   if (explicitFrom) {
-    const resolved = path.resolve(cwd, explicitFrom);
+    const resolved = path.resolve(invocationCwd, explicitFrom);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Belirtilen kaynak bulunamadı: ${resolved}`);
     }
@@ -1125,8 +1130,8 @@ async function cmdPublishSkeleton(
   flags: Record<string, string | boolean>
 ): Promise<void> {
   const contractId = positionals[0];
-  const files = positionals.slice(1);
-  if (!contractId || files.length === 0) {
+  const rawFiles = positionals.slice(1);
+  if (!contractId || rawFiles.length === 0) {
     throw new Error("Kullanım: agent-brain publish-skeleton <contract-id> <dosya1> [dosya2...]");
   }
 
@@ -1134,20 +1139,22 @@ async function cmdPublishSkeleton(
   const config = loadProjectConfig(cwd);
   const client = createClientFromEnv(config, flags);
 
-  for (const f of files) {
-    const abs = path.resolve(cwd, f);
-    if (!fs.existsSync(abs)) {
+  // Paths are given relative to where the user typed the command; store them repo-relative.
+  const files = rawFiles.map((f) => {
+    const abs = path.resolve(invocationCwd, f);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
       throw new Error(`İskelet dosyası bulunamadı: ${f}`);
     }
-  }
+    const rel = path.relative(cwd, abs).split(path.sep).join("/");
+    if (rel.startsWith("../") || path.isAbsolute(rel)) {
+      throw new Error(`İskelet dosyası depo dışında: ${f}`);
+    }
+    return rel;
+  });
 
   // Run typecheck before landing skeleton files
   const typecheckCmd =
-    typeof flags.typecheck === "string"
-      ? flags.typecheck
-      : fs.existsSync(path.join(cwd, "pnpm-lock.yaml"))
-        ? "pnpm typecheck"
-        : "npx tsc --noEmit";
+    typeof flags.typecheck === "string" ? flags.typecheck : detectTypecheckCommand(cwd);
   if (!flags["skip-typecheck"]) {
     console.log(`[agent-brain] İskelet tip kontrolü çalıştırılıyor: ${typecheckCmd}`);
     const tc = await runShellCommand(typecheckCmd, cwd);
@@ -1156,31 +1163,77 @@ async function cmdPublishSkeleton(
     }
   }
 
-  // Stage ONLY the specified skeleton files and commit
-  runGit(["add", "--", ...files], cwd);
-  const staged = tryRunGit(["diff", "--cached", "--name-only"], cwd) ?? "";
-  if (staged.length > 0) {
-    runGit(["commit", "-m", `chore(skeleton): publish contract ${contractId} types`], cwd);
+  if (!hasOriginRemote(cwd)) {
+    throw new Error("publish-skeleton için 'origin' uzak deposu gerekli (iskelet origin/main üzerine ayrı commit olarak iner).");
   }
 
-  let skeletonSha = runGit(["rev-parse", "HEAD"], cwd);
-  if (hasOriginRemote(cwd) && !flags["no-push"]) {
+  const message = `chore(skeleton): publish contract ${contractId} types`;
+  const sessionId = defaultSessionId(flags);
+  const classification = classifyChangedFiles(config, files);
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Build the commit on top of the freshest origin/<default>, with ONLY the named files,
+    // in a temporary worktree: the rest of the current branch is never pushed.
     runGit(["fetch", "origin", config.defaultBranch], cwd);
-    runGit(["rebase", `origin/${config.defaultBranch}`], cwd);
-    runGit(["push", "origin", `HEAD:${config.defaultBranch}`], cwd);
-    skeletonSha = runGit(["rev-parse", "HEAD"], cwd);
+    const isolated = buildIsolatedCommit(cwd, `origin/${config.defaultBranch}`, files, message);
+    try {
+      console.log(
+        `[agent-brain] İskelet commit'i ${isolated.commitSha ? isolated.commitSha.slice(0, 8) : "(değişiklik yok, zaten main'de)"} ← origin/${config.defaultBranch} ${isolated.upstreamSha.slice(0, 8)} | dosyalar: ${files.join(", ")}`
+      );
+      if (flags["no-push"]) {
+        console.log("[agent-brain] --no-push: commit oluşturuldu ama itilmedi, sunucu bilgilendirilmedi.");
+        return;
+      }
+
+      let landedSha: string;
+      if (!isolated.commitSha) {
+        landedSha = isolated.upstreamSha;
+      } else {
+        let result: Awaited<ReturnType<typeof attemptLanding>>;
+        try {
+          result = await attemptLanding({
+            api: client,
+            cwd,
+            defaultBranch: config.defaultBranch,
+            sessionId,
+            laneId: classification.primaryLane.id,
+            baseSha: isolated.upstreamSha,
+            originMainSha: isolated.upstreamSha,
+            changedFiles: files,
+            tokenTtlSeconds: config.landingTokenTtlSeconds,
+            push: (hooks) => isolated.push(hooks)
+          });
+        } catch (err) {
+          // main moved between fetch and push: rebuild on the new tip and try again
+          if (err instanceof GitCommandError && /rejected|fetch first|non-fast-forward/i.test(err.stderr) && attempt < maxAttempts) {
+            console.warn("[agent-brain] main ilerlemiş; iskelet commit'i yeni uç üzerine yeniden kuruluyor...");
+            continue;
+          }
+          throw err;
+        }
+        if (result.kind === "reverify") {
+          console.warn(`[agent-brain] Yeniden doğrulama: ${result.reason}; iskelet yeniden kuruluyor...`);
+          continue;
+        }
+        if (result.kind !== "landed") return;
+        landedSha = result.landedSha;
+      }
+
+      const res = await client.markContractSkeletonLanded({
+        contract_id: contractId,
+        skeleton_sha: landedSha,
+        files,
+        session_id: sessionId
+      });
+      console.log(
+        `[agent-brain] İskelet '${res.contract.contract_id}' main'e indi (${landedSha.slice(0, 8)}). Bildirilen aboneler: ${res.notified_tasks.join(", ") || "yok"}`
+      );
+      return;
+    } finally {
+      isolated.cleanup();
+    }
   }
-
-  const res = await client.markContractSkeletonLanded({
-    contract_id: contractId,
-    skeleton_sha: skeletonSha,
-    files,
-    session_id: defaultSessionId(flags)
-  });
-
-  console.log(
-    `[agent-brain] İskelet '${res.contract.contract_id}' main'e indi (${skeletonSha.slice(0, 8)}). Bildirilen aboneler: ${res.notified_tasks.join(", ") || "yok"}`
-  );
+  throw new Error(`İskelet ${maxAttempts} denemede main'e indirilemedi.`);
 }
 
 async function cmdDaemon(flags: Record<string, string | boolean>): Promise<void> {
@@ -1528,8 +1581,20 @@ Ortam Değişkenleri:
 `);
 }
 
+/** Commands that do not operate on a repository (they never change directory). */
+const NON_REPO_COMMANDS = new Set(["setup", "help", "--help", "-h"]);
+
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+  // #44: every repo command works from the repository root (`git rev-parse --show-toplevel`),
+  // whatever subdirectory it was started in. Outside git the current directory is used.
+  invocationCwd = process.cwd();
+  if (!NON_REPO_COMMANDS.has(command)) {
+    const root = tryRunGit(["rev-parse", "--show-toplevel"], invocationCwd);
+    if (root && path.resolve(root) !== path.resolve(invocationCwd)) {
+      process.chdir(root);
+    }
+  }
   switch (command) {
     case "setup":
       await cmdSetup(flags);

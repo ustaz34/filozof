@@ -10,7 +10,7 @@
 
 import type { AcquireLandingResult, LandingQueueEntry } from "@agent-brain/shared";
 import { AgentBrainApiError } from "./client.js";
-import { fetchRebaseAndPushMain } from "./git.js";
+import { type LandingGitHooks, fetchRebaseAndPushMain } from "./git.js";
 
 export interface LandingApi {
   acquireLandingToken(input: {
@@ -129,6 +129,8 @@ export interface LandingAttemptInput {
   maxWaitMs?: number;
   log?: (msg: string) => void;
   sleep?: (ms: number) => Promise<void>;
+  /** Replaces fetch+rebase+push of the current branch (publish-skeleton pushes an isolated commit). */
+  push?: (hooks: LandingGitHooks) => Promise<{ landedSha: string }>;
   /** Registered so a Ctrl+C can release the queue entry. */
   onQueueEntry?: (release: ((reason: string) => Promise<void>) | null) => void;
 }
@@ -213,11 +215,14 @@ export async function attemptLanding(input: LandingAttemptInput): Promise<Landin
     keeper = new LandingTokenKeeper(input.api, ticket.queue_id, input.sessionId, intervalMs);
     keeper.start();
     const activeKeeper = keeper;
-    const { landedSha } = await fetchRebaseAndPushMain(input.defaultBranch, input.cwd, {
+    const hooks: LandingGitHooks = {
       beforePush: async () => {
         await activeKeeper.ensureValid();
       }
-    });
+    };
+    const { landedSha } = input.push
+      ? await input.push(hooks)
+      : await fetchRebaseAndPushMain(input.defaultBranch, input.cwd, hooks);
     pushed = true;
     keeper.stop();
 
