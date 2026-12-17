@@ -120,10 +120,51 @@ export function upsertShellEnvExport(existingContent: string, apiKey: string): s
   return `${trimmed}\n\n${block}\n`;
 }
 
+/** Owner-only file that holds the key on macOS/Linux (sourced by the shell rc file). */
+export function getKeyEnvFilePath(homeDir: string = os.homedir()): string {
+  return path.join(homeDir, ".agent-brain", "env");
+}
+
+/**
+ * rc-file block that only SOURCES ~/.agent-brain/env: the key itself is not in .bashrc/.zshrc
+ * (those are commonly world-readable, synced as dotfiles or pasted into issues). An older block
+ * that exported the key inline is replaced, which removes the key from the rc file.
+ */
+export function upsertShellEnvSource(existingContent: string): string {
+  const block = `${SHELL_ENV_START}\n[ -f "$HOME/.agent-brain/env" ] && . "$HOME/.agent-brain/env"\n${SHELL_ENV_END}`;
+  const startIdx = existingContent.indexOf(SHELL_ENV_START);
+  const endIdx = existingContent.indexOf(SHELL_ENV_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const merged = existingContent.slice(0, startIdx) + block + existingContent.slice(endIdx + SHELL_ENV_END.length);
+    return merged.endsWith("\n") ? merged : `${merged}\n`;
+  }
+  const trimmed = existingContent.trimEnd();
+  if (!trimmed) return `${block}\n`;
+  return `${trimmed}\n\n${block}\n`;
+}
+
+export interface PersistedKey {
+  /** Where the key is stored. */
+  target: string;
+  /** Always true: neither the Windows user environment nor the env file is encrypted. */
+  plaintext: true;
+  /** Who can read it, in plain words (Turkish, shown to the user). */
+  protection: string;
+  /** rc file that loads the key file (macOS/Linux), if any. */
+  rcPath?: string;
+}
+
+/**
+ * #47: stores BRAIN_API_KEY so new terminals / Claude Code sessions see it, and says truthfully how.
+ * The key is stored in PLAIN TEXT in both cases (no OS keychain is used):
+ *   - Windows: user environment variable (registry HKCU\Environment), readable by processes of this user.
+ *   - macOS/Linux: ~/.agent-brain/env with mode 0600 (dir 0700), enforced with chmod even if the file
+ *     existed; the shell rc file only sources it.
+ */
 export function persistBrainApiKeyToOsEnv(
   apiKey: string,
   options?: { platform?: NodeJS.Platform; homeDir?: string; shellPath?: string }
-): { target: string } {
+): PersistedKey {
   const platform = options?.platform ?? process.platform;
   const homeDir = options?.homeDir ?? os.homedir();
 
@@ -150,14 +191,31 @@ export function persistBrainApiKeyToOsEnv(
         `Windows kullanıcı ortam değişkeni yazılamadı: ${(res.stderr ?? res.stdout ?? "").trim()}`
       );
     }
-    return { target: "Windows User Environment (HKCU\\Environment\\BRAIN_API_KEY)" };
+    return {
+      target: "Windows User Environment (HKCU\\Environment\\BRAIN_API_KEY)",
+      plaintext: true,
+      protection: "şifresiz; bu Windows kullanıcısıyla çalışan her program okuyabilir"
+    };
   }
+
+  const envPath = getKeyEnvFilePath(homeDir);
+  fs.mkdirSync(path.dirname(envPath), { recursive: true, mode: 0o700 });
+  fs.chmodSync(path.dirname(envPath), 0o700);
+  const escaped = apiKey.replace(/(["\\$`])/g, "\\$1");
+  fs.writeFileSync(envPath, `export BRAIN_API_KEY="${escaped}"\n`, { encoding: "utf8", mode: 0o600 });
+  // writeFileSync's mode only applies when the file is created; enforce it for an existing file too.
+  fs.chmodSync(envPath, 0o600);
 
   const shell = options?.shellPath ?? process.env.SHELL ?? "";
   const rcFile = shell.includes("zsh") ? ".zshrc" : ".bashrc";
   const rcPath = path.join(homeDir, rcFile);
   const existing = fs.existsSync(rcPath) ? fs.readFileSync(rcPath, "utf8") : "";
-  const next = upsertShellEnvExport(existing, apiKey);
-  fs.writeFileSync(rcPath, next, { encoding: "utf8", mode: 0o600 });
-  return { target: rcPath };
+  const next = upsertShellEnvSource(existing);
+  if (next !== existing) fs.writeFileSync(rcPath, next, "utf8");
+  return {
+    target: envPath,
+    plaintext: true,
+    protection: "şifresiz; dosya izni 600 (yalnız siz ve root okuyabilir)",
+    rcPath
+  };
 }
