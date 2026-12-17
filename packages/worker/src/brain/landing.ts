@@ -11,6 +11,7 @@ import {
   evaluateMissingDependencies,
   evaluateReverifyRequirement
 } from "../landing/lanes.js";
+import { landingPromoteFreshnessMs, landingWaitLeaseMs } from "./settings.js";
 
 export class BrainLanding extends BrainEvolution {
   /**
@@ -94,6 +95,130 @@ export class BrainLanding extends BrainEvolution {
     return { commits: allCommits, known: false };
   }
 
+  // ---------------------------------------------------------------------------
+  // 6A. Queue row helpers: liveness (#20), grant sequence + monotonic main (#21)
+  // ---------------------------------------------------------------------------
+
+  private nextGrantSeq(now: number): number {
+    const next = Number(this.getMeta("landing_grant_seq") ?? "0") + 1;
+    this.setMeta("landing_grant_seq", String(next), now);
+    return next;
+  }
+
+  /**
+   * Ends tokens whose TTL ran out and waiting entries whose holder stopped polling/renewing.
+   * A dead entry is never promoted: it is closed here before any promotion runs.
+   */
+  protected expireDeadLandingEntries(now: number): number {
+    const expiredTokens = this.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM landing_queue
+         WHERE status = 'token_granted' AND token_expires_at IS NOT NULL AND token_expires_at <= ?`,
+        now
+      )
+      .one().cnt;
+    if (expiredTokens > 0) {
+      this.ctx.storage.sql.exec(
+        `UPDATE landing_queue
+         SET status = 'aborted', end_reason = 'token_expired', updated_at = ?
+         WHERE status = 'token_granted' AND token_expires_at IS NOT NULL AND token_expires_at <= ?`,
+        now,
+        now
+      );
+    }
+    const deadWaiting = this.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM landing_queue
+         WHERE status = 'waiting' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+        now
+      )
+      .one().cnt;
+    if (deadWaiting > 0) {
+      this.ctx.storage.sql.exec(
+        `UPDATE landing_queue
+         SET status = 'aborted', end_reason = 'wait_lease_expired', updated_at = ?
+         WHERE status = 'waiting' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+        now,
+        now
+      );
+    }
+    return expiredTokens + deadWaiting;
+  }
+
+  private getActiveTokenHolder(now: number): LandingQueueEntry | undefined {
+    return this.ctx.storage.sql
+      .exec<LandingQueueEntry>(
+        `SELECT * FROM landing_queue
+         WHERE status = 'token_granted' AND token_expires_at > ?
+         ORDER BY created_at ASC LIMIT 1`,
+        now
+      )
+      .toArray()[0];
+  }
+
+  private grantRow(id: string, now: number): number {
+    const expiresAt = now + this.getLandingTokenTtlMs();
+    this.ctx.storage.sql.exec(
+      `UPDATE landing_queue
+       SET status = 'token_granted', token_expires_at = ?, grant_seq = ?, lease_expires_at = NULL,
+           last_seen_at = ?, updated_at = ?
+       WHERE id = ?`,
+      expiresAt,
+      this.nextGrantSeq(now),
+      now,
+      now,
+      id
+    );
+    return expiresAt;
+  }
+
+  /** Walks recorded first-landing parents from `fromSha`; true if `ancestorSha` is reached. */
+  private isRecordedAncestor(ancestorSha: string, fromSha: string): boolean {
+    let cursor: string | null = fromSha;
+    for (let steps = 0; cursor && steps < 1000; steps++) {
+      if (cursor === ancestorSha) return true;
+      cursor =
+        this.ctx.storage.sql
+          .exec<{ parent_base_sha: string }>(
+            "SELECT parent_base_sha FROM landed_commits WHERE sha = ?",
+            cursor
+          )
+          .toArray()[0]?.parent_base_sha ?? null;
+    }
+    return false;
+  }
+
+  /**
+   * Decides whether a completed landing may move `latest_main_sha` (#21). Pushes to main are
+   * fast-forward only, so the newest push descends from every earlier one. A completion that
+   * arrives late (its token expired, another landing pushed after it) must not move main back.
+   *  1. `onto_sha` (origin/main the CLI rebased onto right before pushing) equal to, or
+   *     descending from, the current main => this commit descends from it => advance.
+   *  2. The current main descends from this commit (recorded chain) => stale => keep.
+   *  3. Otherwise fall back to token grant order, which is push order while tokens are
+   *     honoured: advance only if this landing was granted after the one that set main.
+   */
+  private shouldAdvanceMain(params: {
+    current: string | null;
+    landedSha: string;
+    ontoSha: string | null;
+    grantSeq: number | null;
+  }): boolean {
+    const { current, landedSha, ontoSha, grantSeq } = params;
+    if (!current) return true;
+    if (current === landedSha) return false;
+    if (ontoSha && (ontoSha === current || this.isRecordedAncestor(current, ontoSha))) return true;
+    if (this.isRecordedAncestor(landedSha, current)) return false;
+    const currentSeqRaw = this.getMeta("latest_main_grant_seq");
+    const currentSeq = currentSeqRaw === null ? null : Number(currentSeqRaw);
+    if (currentSeq === null || !Number.isFinite(currentSeq)) return true;
+    return grantSeq !== null && grantSeq > currentSeq;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6B. Acquire / renew / abort / complete
+  // ---------------------------------------------------------------------------
+
   async acquireLandingToken(input: {
     projectId: string;
     session_id: string;
@@ -113,21 +238,101 @@ export class BrainLanding extends BrainEvolution {
       input.changed_files
     );
     const laneCfg = cfg?.lanes.find((l) => l.id === input.lane_id);
+    const waitLeaseMs = landingWaitLeaseMs(this.env);
 
-    // Expire any stale granted tokens right away before checking queue state
-    this.ctx.storage.sql.exec(
-      `UPDATE landing_queue
-       SET status = 'aborted'
-       WHERE status = 'token_granted' AND token_expires_at IS NOT NULL AND token_expires_at <= ?`,
-      now
-    );
+    // Close dead tokens/waiters first, then let live waiters ahead of us get the token (FIFO).
+    this.expireDeadLandingEntries(now);
+    if (!this.getActiveTokenHolder(now)) {
+      this.promoteNextWaitingLanding(now);
+    }
 
     const latestMainSha = this.getMeta("latest_main_sha");
-    const queueId = `lnd_${crypto.randomUUID().slice(0, 12)}`;
 
     // Dependency-Gated Landing Check: block token if any depends_on task/contract is not 'landed'
     // unless caller explicitly invokes the logged escape hatch via override_reason.
     const effectiveTaskId = this.resolveLandingTaskId(input.session_id, input.task_id);
+
+    // Retry dedupe (#20): a session (or another session of the same task) that already has a
+    // live entry reuses it instead of inserting a duplicate that would later be promoted dead.
+    const ownLive = this.ctx.storage.sql
+      .exec<LandingQueueEntry>(
+        `SELECT * FROM landing_queue
+         WHERE status IN ('waiting', 'token_granted')
+           AND (session_id = ? OR (? IS NOT NULL AND task_id = ?))
+         ORDER BY CASE status WHEN 'token_granted' THEN 0 ELSE 1 END, created_at ASC`,
+        input.session_id,
+        effectiveTaskId,
+        effectiveTaskId
+      )
+      .toArray();
+    const ownToken = ownLive.find(
+      (e) => e.status === "token_granted" && e.session_id === input.session_id
+    );
+    if (ownToken) {
+      // Idempotent retry by the holder
+      return {
+        queue_id: ownToken.id,
+        status: "token_granted",
+        lane_id: ownToken.lane_id,
+        effective_lock_key: effectiveLockKey,
+        token_expires_at: ownToken.token_expires_at,
+        reverify_required: false,
+        latest_main_sha: latestMainSha
+      };
+    }
+    const reusable = ownLive.find((e) => e.status === "waiting");
+    // Any further duplicates of this session/task are superseded by the reused (or new) row.
+    for (const dup of ownLive) {
+      if (dup.status === "waiting" && dup.id !== reusable?.id) {
+        this.ctx.storage.sql.exec(
+          "UPDATE landing_queue SET status = 'aborted', end_reason = 'superseded', updated_at = ? WHERE id = ?",
+          now,
+          dup.id
+        );
+      }
+    }
+    const queueId = reusable?.id ?? `lnd_${crypto.randomUUID().slice(0, 12)}`;
+
+    const writeRow = (
+      status: "waiting" | "waiting_dependency" | "reverify_required" | "token_granted",
+      leaseExpiresAt: number | null
+    ): void => {
+      if (reusable) {
+        this.ctx.storage.sql.exec(
+          `UPDATE landing_queue
+           SET session_id = ?, task_id = ?, lane_id = ?, base_sha = ?, changed_files_json = ?,
+               status = ?, token_expires_at = NULL, lease_expires_at = ?, last_seen_at = ?, updated_at = ?
+           WHERE id = ?`,
+          input.session_id,
+          effectiveTaskId,
+          input.lane_id,
+          input.base_sha,
+          JSON.stringify(normalizedFiles),
+          status,
+          leaseExpiresAt,
+          now,
+          now,
+          queueId
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status,
+             token_expires_at, landed_sha, created_at, lease_expires_at, last_seen_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+          queueId,
+          input.session_id,
+          effectiveTaskId,
+          input.lane_id,
+          input.base_sha,
+          JSON.stringify(normalizedFiles),
+          status,
+          now,
+          leaseExpiresAt,
+          now,
+          now
+        );
+      }
+    };
 
     const missingDeps = this.getTaskMissingDependencies(effectiveTaskId);
     if (missingDeps.length > 0) {
@@ -146,17 +351,7 @@ export class BrainLanding extends BrainEvolution {
           }
         });
       } else {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'waiting_dependency', NULL, NULL, ?)`,
-          queueId,
-          input.session_id,
-          effectiveTaskId,
-          input.lane_id,
-          input.base_sha,
-          JSON.stringify(normalizedFiles),
-          now
-        );
+        writeRow("waiting_dependency", null);
 
         this.broadcastWs({
           type: "STATE_CHANGED",
@@ -197,17 +392,7 @@ export class BrainLanding extends BrainEvolution {
     });
 
     if (evalResult.reverifyRequired) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'reverify_required', NULL, NULL, ?)`,
-        queueId,
-        input.session_id,
-        effectiveTaskId,
-        input.lane_id,
-        input.base_sha,
-        JSON.stringify(normalizedFiles),
-        now
-      );
+      writeRow("reverify_required", null);
 
       this.broadcastWs({
         type: "STATE_CHANGED",
@@ -228,27 +413,10 @@ export class BrainLanding extends BrainEvolution {
     }
 
     // Check if another session currently holds an active atomic push token (`token_granted`)
-    const activeTokenHolder = this.ctx.storage.sql
-      .exec<LandingQueueEntry>(
-        `SELECT * FROM landing_queue
-         WHERE status = 'token_granted' AND token_expires_at > ?
-         ORDER BY created_at ASC LIMIT 1`,
-        now
-      )
-      .toArray()[0];
+    const activeTokenHolder = this.getActiveTokenHolder(now);
 
-    if (activeTokenHolder && activeTokenHolder.session_id !== input.session_id) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'waiting', NULL, NULL, ?)`,
-        queueId,
-        input.session_id,
-        effectiveTaskId,
-        input.lane_id,
-        input.base_sha,
-        JSON.stringify(normalizedFiles),
-        now
-      );
+    if (activeTokenHolder) {
+      writeRow("waiting", now + waitLeaseMs);
 
       await this.ensureAlarmScheduled();
       this.broadcastWs({
@@ -264,37 +432,13 @@ export class BrainLanding extends BrainEvolution {
         effective_lock_key: effectiveLockKey,
         token_expires_at: null,
         reverify_required: false,
-        reason: `Şu anda '${activeTokenHolder.session_id}' oturumu (${activeTokenHolder.lane_id} şeridi) push biletini tutuyor; kuyruğa alındı.`,
+        reason: `Şu anda '${activeTokenHolder.session_id}' oturumu (${activeTokenHolder.lane_id} şeridi) push biletini tutuyor; kuyruğa alındı. Kayıt ${Math.round(waitLeaseMs / 1000)} sn içinde yoklanmaz/yenilenmezse düşer.`,
         latest_main_sha: latestMainSha
       };
     }
 
-    // Reuse existing active token if the same session calls retry idempotently
-    if (activeTokenHolder && activeTokenHolder.session_id === input.session_id) {
-      return {
-        queue_id: activeTokenHolder.id,
-        status: "token_granted",
-        lane_id: activeTokenHolder.lane_id,
-        effective_lock_key: effectiveLockKey,
-        token_expires_at: activeTokenHolder.token_expires_at,
-        reverify_required: false,
-        latest_main_sha: latestMainSha
-      };
-    }
-
-    const tokenExpiresAt = now + this.getLandingTokenTtlMs();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO landing_queue (id, session_id, task_id, lane_id, base_sha, changed_files_json, status, token_expires_at, landed_sha, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'token_granted', ?, NULL, ?)`,
-      queueId,
-      input.session_id,
-      effectiveTaskId,
-      input.lane_id,
-      input.base_sha,
-      JSON.stringify(normalizedFiles),
-      tokenExpiresAt,
-      now
-    );
+    writeRow("waiting", null);
+    const tokenExpiresAt = this.grantRow(queueId, now);
 
     await this.ensureAlarmScheduled();
     this.broadcastWs({
@@ -314,28 +458,32 @@ export class BrainLanding extends BrainEvolution {
     };
   }
 
-  private promoteNextWaitingLanding(now: number): LandingQueueEntry | null {
-    const activeToken = this.ctx.storage.sql
-      .exec<LandingQueueEntry>(
-        "SELECT * FROM landing_queue WHERE status = 'token_granted' AND token_expires_at > ? LIMIT 1",
-        now
-      )
-      .toArray()[0];
-
-    if (activeToken) {
+  protected promoteNextWaitingLanding(now: number): LandingQueueEntry | null {
+    if (this.getActiveTokenHolder(now)) {
       return null;
     }
 
+    // Only live (lease not run out) and recently seen entries are candidates (#20).
     const waitingEntries = this.ctx.storage.sql
-      .exec<LandingQueueEntry>(
-        "SELECT * FROM landing_queue WHERE status = 'waiting' ORDER BY created_at ASC"
+      .exec<LandingQueueEntry & { last_seen_at: number | null; lease_expires_at: number | null }>(
+        `SELECT * FROM landing_queue
+         WHERE status = 'waiting'
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+         ORDER BY created_at ASC`,
+        now
       )
       .toArray();
 
     const cfg = this.getStoredConfig();
     const latestMainSha = this.getMeta("latest_main_sha");
+    const freshnessMs = landingPromoteFreshnessMs(this.env);
 
     for (const candidate of waitingEntries) {
+      const lastSeen = candidate.last_seen_at ?? candidate.created_at;
+      if (lastSeen < now - freshnessMs) {
+        // Possibly abandoned: skip until its owner polls/renews again (that re-runs promotion).
+        continue;
+      }
       let files: string[] = [];
       try {
         files = JSON.parse(candidate.changed_files_json) as string[];
@@ -362,19 +510,14 @@ export class BrainLanding extends BrainEvolution {
 
       if (check.reverifyRequired) {
         this.ctx.storage.sql.exec(
-          "UPDATE landing_queue SET status = 'reverify_required', token_expires_at = NULL WHERE id = ?",
+          "UPDATE landing_queue SET status = 'reverify_required', token_expires_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+          now,
           candidate.id
         );
         continue;
       }
 
-      const expiresAt = now + this.getLandingTokenTtlMs();
-      this.ctx.storage.sql.exec(
-        "UPDATE landing_queue SET status = 'token_granted', token_expires_at = ? WHERE id = ?",
-        expiresAt,
-        candidate.id
-      );
-
+      const expiresAt = this.grantRow(candidate.id, now);
       return {
         ...candidate,
         status: "token_granted",
@@ -385,196 +528,342 @@ export class BrainLanding extends BrainEvolution {
     return null;
   }
 
-  async completeLanding(input: {
+  /**
+   * Heartbeat for a live queue entry (#20/#21): extends a waiting entry's lease or the holder's
+   * token. Fails (`expired`) once the lease/token already ran out; a dead entry is never revived.
+   */
+  async renewLanding(input: {
     projectId: string;
     queue_id: string;
-    landed_sha?: string;
-    status: "landed" | "aborted";
-  }): Promise<{
-    entry: LandingQueueEntry;
-    promoted_next: LandingQueueEntry | null;
-  }> {
+    session_id: string;
+  }): Promise<
+    | { ok: true; status: "waiting" | "token_granted"; expires_at: number }
+    | { ok: false; code: "not_found" | "not_holder" | "expired" | "not_active"; error: string; status?: string }
+  > {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const entry = this.ctx.storage.sql
+      .exec<LandingQueueEntry & { lease_expires_at: number | null; end_reason: string | null }>(
+        "SELECT * FROM landing_queue WHERE id = ?",
+        input.queue_id
+      )
+      .toArray()[0];
+    if (!entry) {
+      return { ok: false, code: "not_found", error: `İniş kuyruğu kaydı bulunamadı: '${input.queue_id}'` };
+    }
+    if (entry.session_id !== input.session_id) {
+      return {
+        ok: false,
+        code: "not_holder",
+        status: entry.status,
+        error: `Kayıt '${input.queue_id}' bu oturuma ait değil (sahibi: '${entry.session_id}').`
+      };
+    }
+    const expired =
+      (entry.status === "token_granted" && (entry.token_expires_at ?? 0) <= now) ||
+      (entry.status === "waiting" && entry.lease_expires_at !== null && entry.lease_expires_at <= now) ||
+      (entry.status === "aborted" &&
+        (entry.end_reason === "token_expired" || entry.end_reason === "wait_lease_expired"));
+    if (expired) {
+      this.expireDeadLandingEntries(now);
+      return {
+        ok: false,
+        code: "expired",
+        status: "aborted",
+        error: `Kayıt '${input.queue_id}' süresi dolduğu için düştü; yeniden 'acquire' edin.`
+      };
+    }
+    if (entry.status === "token_granted") {
+      const expiresAt = now + this.getLandingTokenTtlMs();
+      this.ctx.storage.sql.exec(
+        "UPDATE landing_queue SET token_expires_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
+        expiresAt,
+        now,
+        now,
+        entry.id
+      );
+      await this.ensureAlarmScheduled();
+      return { ok: true, status: "token_granted", expires_at: expiresAt };
+    }
+    if (entry.status === "waiting") {
+      const expiresAt = now + landingWaitLeaseMs(this.env);
+      this.ctx.storage.sql.exec(
+        "UPDATE landing_queue SET lease_expires_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
+        expiresAt,
+        now,
+        now,
+        entry.id
+      );
+      // A renewed waiter may be next in line while nobody holds the token.
+      this.expireDeadLandingEntries(now);
+      const promoted = this.promoteNextWaitingLanding(now);
+      if (promoted?.id === entry.id && promoted.token_expires_at !== null) {
+        this.broadcastWs({ type: "STATE_CHANGED", reason: "landing_token_granted", timestamp: now });
+        return { ok: true, status: "token_granted", expires_at: promoted.token_expires_at };
+      }
+      await this.ensureAlarmScheduled();
+      return { ok: true, status: "waiting", expires_at: expiresAt };
+    }
+    return {
+      ok: false,
+      code: "not_active",
+      status: entry.status,
+      error: `Kayıt '${input.queue_id}' artık etkin değil (status=${entry.status}).`
+    };
+  }
+
+  /**
+   * Poll used by `GET /api/:projectId/landing/:id`. Polling a waiting entry counts as its
+   * heartbeat (older CLIs only poll), and runs promotion so a freed token is handed over
+   * without waiting for the alarm.
+   */
+  async pollLandingEntry(queueId: string): Promise<LandingQueueEntry | null> {
+    const now = Date.now();
+    const entry = this.ctx.storage.sql
+      .exec<LandingQueueEntry & { lease_expires_at: number | null }>(
+        "SELECT * FROM landing_queue WHERE id = ?",
+        queueId
+      )
+      .toArray()[0];
+    if (!entry) return null;
+    if (entry.status === "waiting" && (entry.lease_expires_at === null || entry.lease_expires_at > now)) {
+      this.ctx.storage.sql.exec(
+        "UPDATE landing_queue SET lease_expires_at = ?, last_seen_at = ? WHERE id = ?",
+        now + landingWaitLeaseMs(this.env),
+        now,
+        queueId
+      );
+    }
+    if (this.expireDeadLandingEntries(now) > 0 || entry.status === "waiting") {
+      this.promoteNextWaitingLanding(now);
+    }
+    return this.getLandingEntry(queueId);
+  }
+
+  /** Gives up a queue entry (waiting or holding the token) and hands the token on (#20/#21). */
+  async abortLanding(input: {
+    projectId: string;
+    queue_id: string;
+    session_id: string;
+    reason?: string;
+  }): Promise<
+    | { ok: true; entry: LandingQueueEntry; promoted_next: LandingQueueEntry | null }
+    | { ok: false; code: "not_found" | "not_holder" | "already_landed"; error: string }
+  > {
+    this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const entry = this.ctx.storage.sql
+      .exec<LandingQueueEntry>("SELECT * FROM landing_queue WHERE id = ?", input.queue_id)
+      .toArray()[0];
+    if (!entry) {
+      return { ok: false, code: "not_found", error: `İniş kuyruğu kaydı bulunamadı: '${input.queue_id}'` };
+    }
+    if (entry.session_id !== input.session_id) {
+      return {
+        ok: false,
+        code: "not_holder",
+        error: `Kayıt '${input.queue_id}' bu oturuma ait değil (sahibi: '${entry.session_id}').`
+      };
+    }
+    if (entry.status === "landed") {
+      return { ok: false, code: "already_landed", error: `Kayıt '${input.queue_id}' zaten indi.` };
+    }
+    if (entry.status !== "aborted") {
+      this.ctx.storage.sql.exec(
+        `UPDATE landing_queue
+         SET status = 'aborted', token_expires_at = NULL, lease_expires_at = NULL, end_reason = ?, updated_at = ?
+         WHERE id = ?`,
+        (input.reason?.trim() || "aborted_by_client").slice(0, 200),
+        now,
+        entry.id
+      );
+    }
+    this.expireDeadLandingEntries(now);
+    const promotedNext = this.promoteNextWaitingLanding(now);
+    this.broadcastWs({ type: "STATE_CHANGED", reason: "landing_aborted", timestamp: now });
+    return {
+      ok: true,
+      entry: this.ctx.storage.sql
+        .exec<LandingQueueEntry>("SELECT * FROM landing_queue WHERE id = ?", entry.id)
+        .one(),
+      promoted_next: promotedNext
+    };
+  }
+
+  /** Throwing variant kept for RPC/MCP callers; REST uses completeLandingChecked (409 on conflict). */
+  async completeLanding(input: CompleteLandingInput): Promise<CompleteLandingOk> {
+    const res = await this.completeLandingChecked(input);
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    return res;
+  }
+
+  async completeLandingChecked(
+    input: CompleteLandingInput
+  ): Promise<CompleteLandingOk | CompleteLandingConflict> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
 
     const entry = this.ctx.storage.sql
-      .exec<LandingQueueEntry>("SELECT * FROM landing_queue WHERE id = ?", input.queue_id)
+      .exec<LandingQueueEntry & { grant_seq: number | null; end_reason: string | null }>(
+        "SELECT * FROM landing_queue WHERE id = ?",
+        input.queue_id
+      )
       .toArray()[0];
 
     if (!entry) {
       throw new Error(`İniş kuyruğu kaydı bulunamadı: '${input.queue_id}'`);
     }
 
-    if (input.status === "landed") {
-      if (!input.landed_sha) {
-        throw new Error("status='landed' için landed_sha zorunludur.");
+    const callerSession = input.session_id?.trim() || null;
+    const overrideReason = input.override_reason?.trim() || null;
+
+    if (input.status === "aborted") {
+      if (callerSession && callerSession !== entry.session_id) {
+        return {
+          ok: false,
+          code: "not_holder",
+          error: `Kayıt '${input.queue_id}' bu oturuma ait değil (sahibi: '${entry.session_id}').`
+        };
       }
-
-      const cfg = this.getStoredConfig();
-      let files: string[] = [];
-      try {
-        files = JSON.parse(entry.changed_files_json) as string[];
-      } catch {
-        files = [];
+      if (entry.status === "landed") {
+        return { ok: false, code: "already_landed", error: `Kayıt '${input.queue_id}' zaten indi.` };
       }
-      const { effectiveLockKey, invalidatesAll, normalizedFiles } = computeEffectiveLandingRules(
-        cfg,
-        entry.lane_id,
-        files
-      );
-
-      const previousMainSha = this.getMeta("latest_main_sha") ?? entry.base_sha;
-
-      this.ctx.storage.sql.exec(
-        `UPDATE landing_queue
-         SET status = 'landed', landed_sha = ?, token_expires_at = NULL
-         WHERE id = ?`,
-        input.landed_sha,
-        input.queue_id
-      );
-
-      this.ctx.storage.sql.exec(
-        `INSERT INTO landed_commits (sha, parent_base_sha, lane_id, lock_key, invalidates_all, changed_files_json, session_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(sha) DO NOTHING`,
-        input.landed_sha,
-        previousMainSha,
-        entry.lane_id,
-        effectiveLockKey,
-        invalidatesAll ? 1 : 0,
-        JSON.stringify(normalizedFiles),
-        entry.session_id,
-        now
-      );
-
-      this.setMeta("latest_main_sha", input.landed_sha, now);
-
-      // Release claims owned by this session/task on landed files, mark task & its contracts landed,
-      // and unlock dependent tasks whose dependencies are now all 'landed'
-      const unblockedTaskIds: string[] = [];
-      const landedContractIds: string[] = [];
-
-      // Rows queued before #8 (or by a session bound to a task later) carry no task_id.
-      if (!entry.task_id) {
-        const derived = this.resolveLandingTaskId(entry.session_id, null);
-        if (derived) {
-          entry.task_id = derived;
-          this.ctx.storage.sql.exec(
-            "UPDATE landing_queue SET task_id = ? WHERE id = ?",
-            derived,
-            entry.id
-          );
-        }
-      }
-
-      if (entry.task_id) {
-        this.ctx.storage.sql.exec(
-          "UPDATE tasks SET status = 'landed', updated_at = ? WHERE task_id = ?",
-          now,
-          entry.task_id
-        );
-
-        const ownedContracts = this.ctx.storage.sql
-          .exec<{ contract_id: string }>(
-            "SELECT contract_id FROM contracts WHERE owner_task_id = ?",
-            entry.task_id
-          )
-          .toArray();
-        for (const c of ownedContracts) {
-          landedContractIds.push(c.contract_id);
-        }
-        if (landedContractIds.length > 0) {
-          this.ctx.storage.sql.exec(
-            "UPDATE contracts SET status = 'landed', updated_at = ? WHERE owner_task_id = ?",
-            now,
-            entry.task_id
-          );
-        }
-
-        const candidateTasks = this.ctx.storage.sql
-          .exec<TaskRecord>(
-            "SELECT * FROM tasks WHERE status != 'landed' AND depends_on_json IS NOT NULL"
-          )
-          .toArray();
-
-        const newlyLandedSet = new Set<string>([entry.task_id, ...landedContractIds]);
-
-        for (const candidate of candidateTasks) {
-          let deps: string[] = [];
-          try {
-            deps = JSON.parse(candidate.depends_on_json ?? "[]") as string[];
-          } catch {
-            continue;
-          }
-          if (!deps.some((d) => newlyLandedSet.has(d))) {
-            continue;
-          }
-          const remainingMissing = this.getTaskMissingDependencies(candidate.task_id);
-          if (remainingMissing.length === 0) {
-            this.ctx.storage.sql.exec(
-              "UPDATE tasks SET status = 'ready_to_land', updated_at = ? WHERE task_id = ?",
-              now,
-              candidate.task_id
-            );
-            unblockedTaskIds.push(candidate.task_id);
-            await this.postEvent({
-              projectId,
-              from_session: entry.session_id,
-              event_type: "DEPENDENCY_READY",
-              target_scope: candidate.task_id,
-              summary: `Görev '${candidate.task_id}' için tüm bağımlılıklar main'e indi ('ready_to_land').`,
-              payload: {
-                task_id: candidate.task_id,
-                unlocked_by_task: entry.task_id,
-                landed_contracts: landedContractIds,
-                landed_sha: input.landed_sha
-              }
-            });
-            await this.dispatchWake({
-              projectId,
-              event_type: "DEPENDENCY_READY",
-              task_id: candidate.task_id,
-              summary: `Görev '${candidate.task_id}' için bağımlılıklar tamamlandı (ready_to_land).`,
-              payload: {
-                task_id: candidate.task_id,
-                unlocked_by_task: entry.task_id,
-                landed_sha: input.landed_sha
-              }
-            });
-          }
-        }
-      }
-      // Memory Decay: flag active memories referencing any file touched in this landing
-      this.markStaleMemoriesForFiles(
-        normalizedFiles,
-        `İlgili dosya(lar) main dalına inen commit (${input.landed_sha.slice(0, 8)}) ile değişti.`
-      );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM symbol_claims WHERE session_id = ?",
-        entry.session_id
-      );
-
-      await this.postEvent({
+      const aborted = await this.abortLanding({
         projectId,
-        from_session: entry.session_id,
-        event_type: "LANDED",
-        target_scope: "all",
-        summary: `Şerit '${entry.lane_id}' main dalına indi (${input.landed_sha.slice(0, 8)})${invalidatesAll ? " [TÜM ŞERİTLERİ GEÇERSİZ KILAR]" : ""}.`,
-        payload: {
-          queue_id: entry.id,
-          lane_id: entry.lane_id,
-          landed_sha: input.landed_sha,
-          invalidates_all: invalidatesAll,
-          changed_files: normalizedFiles
-        }
+        queue_id: entry.id,
+        session_id: entry.session_id,
+        reason: "aborted_by_client"
       });
-    } else {
-      this.ctx.storage.sql.exec(
-        "UPDATE landing_queue SET status = 'aborted', token_expires_at = NULL WHERE id = ?",
-        input.queue_id
-      );
+      if (!aborted.ok) {
+        return { ok: false, code: aborted.code, error: aborted.error };
+      }
+      return { ok: true, entry: aborted.entry, promoted_next: aborted.promoted_next, main_advanced: false, latest_main_sha: this.getMeta("latest_main_sha") };
     }
 
+    if (!input.landed_sha) {
+      throw new Error("status='landed' için landed_sha zorunludur.");
+    }
+
+    if (entry.status === "landed") {
+      if (entry.landed_sha === input.landed_sha) {
+        // Idempotent retry of a completion that already went through.
+        return { ok: true, entry, promoted_next: null, main_advanced: false, latest_main_sha: this.getMeta("latest_main_sha") };
+      }
+      return {
+        ok: false,
+        code: "already_landed",
+        error: `Kayıt '${input.queue_id}' zaten '${entry.landed_sha ?? "?"}' olarak indi.`
+      };
+    }
+
+    // Only the current, unexpired token holder may complete (#21).
+    let conflict: CompleteLandingConflict | null = null;
+    if (callerSession && callerSession !== entry.session_id) {
+      conflict = {
+        ok: false,
+        code: "not_holder",
+        error: `İniş jetonu reddedildi: kayıt '${input.queue_id}' '${entry.session_id}' oturumuna ait.`
+      };
+    } else if (
+      (entry.status === "token_granted" && (entry.token_expires_at ?? 0) <= now) ||
+      (entry.status === "aborted" && entry.end_reason === "token_expired")
+    ) {
+      conflict = {
+        ok: false,
+        code: "expired",
+        error: `İniş jetonu reddedildi: '${input.queue_id}' jetonunun süresi doldu (yenilenmedi). Push gerçekten yapıldıysa override_reason ile kaydı tamamlayın.`
+      };
+    } else if (entry.status !== "token_granted") {
+      conflict = {
+        ok: false,
+        code: "not_holder",
+        error: `İniş jetonu reddedildi: kayıt '${input.queue_id}' jeton tutmuyor (status=${entry.status}).`
+      };
+    }
+
+    if (conflict) {
+      if (!overrideReason) {
+        return conflict;
+      }
+      await this.postEvent({
+        projectId,
+        from_session: callerSession ?? entry.session_id,
+        event_type: "OVERRIDE_USED",
+        target_scope: "all",
+        summary: `[KAÇIŞ KAPISI] '${input.queue_id}' inişi jeton kontrolü (${conflict.code}) aşılarak tamamlandı. Gerekçe: ${overrideReason}`,
+        payload: {
+          queue_id: input.queue_id,
+          landed_sha: input.landed_sha,
+          rejected_code: conflict.code,
+          entry_status: entry.status,
+          override_reason: overrideReason
+        }
+      });
+    }
+
+    const cfg = this.getStoredConfig();
+    let files: string[] = [];
+    try {
+      files = JSON.parse(entry.changed_files_json) as string[];
+    } catch {
+      files = [];
+    }
+    const { effectiveLockKey, invalidatesAll, normalizedFiles } = computeEffectiveLandingRules(
+      cfg,
+      entry.lane_id,
+      files
+    );
+
+    const currentMain = this.getMeta("latest_main_sha");
+    const ontoSha = input.onto_sha?.trim() || null;
+    const mainAdvances = this.shouldAdvanceMain({
+      current: currentMain,
+      landedSha: input.landed_sha,
+      ontoSha,
+      grantSeq: entry.grant_seq ?? null
+    });
+
+    this.ctx.storage.sql.exec(
+      `UPDATE landing_queue
+       SET status = 'landed', landed_sha = ?, token_expires_at = NULL, onto_sha = ?, updated_at = ?
+       WHERE id = ?`,
+      input.landed_sha,
+      ontoSha,
+      now,
+      input.queue_id
+    );
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO landed_commits (sha, parent_base_sha, lane_id, lock_key, invalidates_all, changed_files_json, session_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(sha) DO NOTHING`,
+      input.landed_sha,
+      ontoSha ?? currentMain ?? entry.base_sha,
+      entry.lane_id,
+      effectiveLockKey,
+      invalidatesAll ? 1 : 0,
+      JSON.stringify(normalizedFiles),
+      entry.session_id,
+      now
+    );
+
+    if (mainAdvances) {
+      this.setMeta("latest_main_sha", input.landed_sha, now);
+      this.setMeta("latest_main_grant_seq", String(entry.grant_seq ?? this.nextGrantSeq(now)), now);
+    }
+
+    await this.finishLandedTask({
+      projectId,
+      entry,
+      landedSha: input.landed_sha,
+      normalizedFiles,
+      invalidatesAll,
+      now
+    });
+
+    this.expireDeadLandingEntries(now);
     const promotedNext = this.promoteNextWaitingLanding(now);
     const updatedEntry = this.ctx.storage.sql
       .exec<LandingQueueEntry>("SELECT * FROM landing_queue WHERE id = ?", input.queue_id)
@@ -582,14 +871,140 @@ export class BrainLanding extends BrainEvolution {
 
     this.broadcastWs({
       type: "STATE_CHANGED",
-      reason: `landing_${input.status}`,
+      reason: "landing_landed",
       timestamp: now
     });
 
     return {
+      ok: true,
       entry: updatedEntry,
-      promoted_next: promotedNext
+      promoted_next: promotedNext,
+      main_advanced: mainAdvances,
+      latest_main_sha: this.getMeta("latest_main_sha")
     };
+  }
+
+  private async finishLandedTask(params: {
+    projectId: string;
+    entry: LandingQueueEntry;
+    landedSha: string;
+    normalizedFiles: string[];
+    invalidatesAll: boolean;
+    now: number;
+  }): Promise<void> {
+    const { projectId, entry, landedSha, normalizedFiles, invalidatesAll, now } = params;
+    // Release claims owned by this session/task on landed files, mark task & its contracts landed,
+    // and unlock dependent tasks whose dependencies are now all 'landed'
+    const unblockedTaskIds: string[] = [];
+    const landedContractIds: string[] = [];
+
+    // Rows queued before #8 (or by a session bound to a task later) carry no task_id.
+    if (!entry.task_id) {
+      const derived = this.resolveLandingTaskId(entry.session_id, null);
+      if (derived) {
+        entry.task_id = derived;
+        this.ctx.storage.sql.exec("UPDATE landing_queue SET task_id = ? WHERE id = ?", derived, entry.id);
+      }
+    }
+
+    if (entry.task_id) {
+      this.ctx.storage.sql.exec(
+        "UPDATE tasks SET status = 'landed', updated_at = ? WHERE task_id = ?",
+        now,
+        entry.task_id
+      );
+
+      const ownedContracts = this.ctx.storage.sql
+        .exec<{ contract_id: string }>(
+          "SELECT contract_id FROM contracts WHERE owner_task_id = ?",
+          entry.task_id
+        )
+        .toArray();
+      for (const c of ownedContracts) {
+        landedContractIds.push(c.contract_id);
+      }
+      if (landedContractIds.length > 0) {
+        this.ctx.storage.sql.exec(
+          "UPDATE contracts SET status = 'landed', updated_at = ? WHERE owner_task_id = ?",
+          now,
+          entry.task_id
+        );
+      }
+
+      const candidateTasks = this.ctx.storage.sql
+        .exec<TaskRecord>(
+          "SELECT * FROM tasks WHERE status != 'landed' AND depends_on_json IS NOT NULL"
+        )
+        .toArray();
+
+      const newlyLandedSet = new Set<string>([entry.task_id, ...landedContractIds]);
+
+      for (const candidate of candidateTasks) {
+        let deps: string[] = [];
+        try {
+          deps = JSON.parse(candidate.depends_on_json ?? "[]") as string[];
+        } catch {
+          continue;
+        }
+        if (!deps.some((d) => newlyLandedSet.has(d))) {
+          continue;
+        }
+        const remainingMissing = this.getTaskMissingDependencies(candidate.task_id);
+        if (remainingMissing.length === 0) {
+          this.ctx.storage.sql.exec(
+            "UPDATE tasks SET status = 'ready_to_land', updated_at = ? WHERE task_id = ?",
+            now,
+            candidate.task_id
+          );
+          unblockedTaskIds.push(candidate.task_id);
+          await this.postEvent({
+            projectId,
+            from_session: entry.session_id,
+            event_type: "DEPENDENCY_READY",
+            target_scope: candidate.task_id,
+            summary: `Görev '${candidate.task_id}' için tüm bağımlılıklar main'e indi ('ready_to_land').`,
+            payload: {
+              task_id: candidate.task_id,
+              unlocked_by_task: entry.task_id,
+              landed_contracts: landedContractIds,
+              landed_sha: landedSha
+            }
+          });
+          await this.dispatchWake({
+            projectId,
+            event_type: "DEPENDENCY_READY",
+            task_id: candidate.task_id,
+            summary: `Görev '${candidate.task_id}' için bağımlılıklar tamamlandı (ready_to_land).`,
+            payload: {
+              task_id: candidate.task_id,
+              unlocked_by_task: entry.task_id,
+              landed_sha: landedSha
+            }
+          });
+        }
+      }
+    }
+    // Memory Decay: flag active memories referencing any file touched in this landing
+    this.markStaleMemoriesForFiles(
+      normalizedFiles,
+      `İlgili dosya(lar) main dalına inen commit (${landedSha.slice(0, 8)}) ile değişti.`
+    );
+    this.ctx.storage.sql.exec("DELETE FROM symbol_claims WHERE session_id = ?", entry.session_id);
+
+    await this.postEvent({
+      projectId,
+      from_session: entry.session_id,
+      event_type: "LANDED",
+      target_scope: "all",
+      summary: `Şerit '${entry.lane_id}' main dalına indi (${landedSha.slice(0, 8)})${invalidatesAll ? " [TÜM ŞERİTLERİ GEÇERSİZ KILAR]" : ""}.`,
+      payload: {
+        queue_id: entry.id,
+        lane_id: entry.lane_id,
+        landed_sha: landedSha,
+        invalidates_all: invalidatesAll,
+        changed_files: normalizedFiles
+      }
+    });
   }
 
   async getLandingEntry(queueId: string): Promise<LandingQueueEntry | null> {
@@ -620,25 +1035,9 @@ export class BrainLanding extends BrainEvolution {
       this.ctx.storage.sql.exec("DELETE FROM symbol_claims WHERE expires_at <= ?", now);
     }
 
-    const expiredTokensCount =
-      this.ctx.storage.sql
-        .exec<{ cnt: number }>(
-          `SELECT COUNT(*) as cnt FROM landing_queue
-           WHERE status = 'token_granted' AND token_expires_at IS NOT NULL AND token_expires_at <= ?`,
-          now
-        )
-        .one().cnt ?? 0;
-
-    let promoted: LandingQueueEntry | null = null;
-    if (expiredTokensCount > 0) {
-      this.ctx.storage.sql.exec(
-        `UPDATE landing_queue
-         SET status = 'aborted', token_expires_at = NULL
-         WHERE status = 'token_granted' AND token_expires_at IS NOT NULL AND token_expires_at <= ?`,
-        now
-      );
-      promoted = this.promoteNextWaitingLanding(now);
-    }
+    // Dead tokens and dead waiters are closed before promotion, so a dead entry never gets it.
+    const expiredLandingCount = this.expireDeadLandingEntries(now);
+    const promoted = this.promoteNextWaitingLanding(now);
 
     const staleSessionsCount =
       this.ctx.storage.sql
@@ -655,7 +1054,7 @@ export class BrainLanding extends BrainEvolution {
       );
     }
 
-    if (expiredClaimsCount > 0 || expiredTokensCount > 0 || staleSessionsCount > 0 || promoted) {
+    if (expiredClaimsCount > 0 || expiredLandingCount > 0 || staleSessionsCount > 0 || promoted) {
       this.broadcastWs({
         type: "STATE_CHANGED",
         reason: "alarm_cleanup",
@@ -681,4 +1080,31 @@ export class BrainLanding extends BrainEvolution {
       await this.ctx.storage.setAlarm(now + DEFAULT_ALARM_INTERVAL_MS);
     }
   }
+}
+
+export interface CompleteLandingInput {
+  projectId: string;
+  queue_id: string;
+  landed_sha?: string;
+  status: "landed" | "aborted";
+  /** Caller's session; when given it must be the holder's. */
+  session_id?: string;
+  /** origin/<default> sha the CLI rebased onto right before the push (fast-forward base). */
+  onto_sha?: string;
+  /** Logged escape hatch for completing with an expired/foreign token (push already happened). */
+  override_reason?: string;
+}
+
+export interface CompleteLandingOk {
+  ok: true;
+  entry: LandingQueueEntry;
+  promoted_next: LandingQueueEntry | null;
+  main_advanced: boolean;
+  latest_main_sha: string | null;
+}
+
+export interface CompleteLandingConflict {
+  ok: false;
+  code: "not_holder" | "expired" | "already_landed" | "not_found";
+  error: string;
 }

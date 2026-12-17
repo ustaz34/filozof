@@ -35,6 +35,16 @@ export class BrainBase extends DurableObject<Env> {
       ensureCol("contracts", "skeleton_sha", "TEXT");
       // Agent-written protocols/playbooks need human review before other agents see them.
       ensureCol("dynamic_extensions", "review_status", "TEXT NOT NULL DEFAULT 'pending'");
+      // --- Landing queue liveness, renew/abort and monotonic main (#20, #21) ---
+      ensureCol("landing_queue", "lease_expires_at", "INTEGER");
+      ensureCol("landing_queue", "last_seen_at", "INTEGER");
+      ensureCol("landing_queue", "grant_seq", "INTEGER");
+      ensureCol("landing_queue", "onto_sha", "TEXT");
+      ensureCol("landing_queue", "end_reason", "TEXT");
+      ensureCol("landing_queue", "updated_at", "INTEGER");
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_landing_queue_session ON landing_queue(session_id, status)"
+      );
       // kv_state is plain shared state, not instructions: it never waits for review.
       this.ctx.storage.sql.exec(
         "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"

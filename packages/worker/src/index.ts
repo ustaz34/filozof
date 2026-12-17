@@ -527,7 +527,8 @@ async function handleRestApi(
 
     if (request.method === "GET" && subPath.startsWith("landing/")) {
       const queueId = subPath.slice("landing/".length);
-      const entry = await stub.getLandingEntry(queueId);
+      // Polling a waiting entry is its heartbeat (#20); see pollLandingEntry.
+      const entry = await stub.pollLandingEntry(queueId);
       if (!entry) {
         return jsonResponse({ ok: false, error: "Queue entry not found" }, 404);
       }
@@ -539,10 +540,35 @@ async function handleRestApi(
         .object({
           queue_id: z.string().min(1),
           landed_sha: z.string().optional(),
-          status: z.enum(["landed", "aborted"])
+          status: z.enum(["landed", "aborted"]),
+          session_id: z.string().min(1).optional(),
+          onto_sha: z.string().min(1).optional(),
+          override_reason: z.string().optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.completeLanding({ projectId, ...body }));
+      const res = await stub.completeLandingChecked({ projectId, ...body });
+      // 409: caller is not the current, unexpired token holder (or entry already landed)
+      return jsonResponse(res, res.ok ? 200 : 409);
+    }
+
+    if (request.method === "POST" && subPath === "landing/renew") {
+      const body = z
+        .object({ queue_id: z.string().min(1), session_id: z.string().min(1) })
+        .parse(await request.json());
+      const res = await stub.renewLanding({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
+    }
+
+    if (request.method === "POST" && subPath === "landing/abort") {
+      const body = z
+        .object({
+          queue_id: z.string().min(1),
+          session_id: z.string().min(1),
+          reason: z.string().max(200).optional()
+        })
+        .parse(await request.json());
+      const res = await stub.abortLanding({ projectId, ...body });
+      return jsonResponse(res, res.ok ? 200 : res.code === "not_found" ? 404 : 409);
     }
 
     return jsonResponse({ ok: false, error: `Unknown API route: ${subPath}` }, 404);
