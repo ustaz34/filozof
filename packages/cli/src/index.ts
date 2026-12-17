@@ -502,8 +502,17 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
     process.env.BRAIN_API_KEY;
   if (apiKey && !workerUrl.includes("<your-subdomain>")) {
     const client = new BrainClient({ baseUrl: workerUrl, projectId, apiKey });
-    await client.syncConfig(config);
-    console.log(`[agent-brain] Yapılandırma Worker'a senkronize edildi (${workerUrl}).`);
+    let configSynced = true;
+    try {
+      await client.syncConfig(config);
+    } catch (err) {
+      if (!(err instanceof AgentBrainApiError && err.status === 403)) throw err;
+      configSynced = false;
+      console.warn(
+        "[agent-brain] Uyarı: .agent-brain.json yerelde yazıldı ama Worker'daki ayar değiştirilemedi: ajan anahtarı mevcut ayarı değiştiremez (DASHBOARD_TOKEN gerekir). Proje sahibi: BRAIN_API_KEY=<DASHBOARD_TOKEN> agent-brain config-sync"
+      );
+    }
+    if (configSynced) console.log(`[agent-brain] Yapılandırma Worker'a senkronize edildi (${workerUrl}).`);
 
     const routineUrl =
       (typeof flags["routine-url"] === "string" ? flags["routine-url"].trim() : undefined) ??
