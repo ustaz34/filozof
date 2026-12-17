@@ -40,10 +40,24 @@ export function makeCodeMapVectorId(projectId: string, nodeId: string): string {
 //   truncates instead of erroring. The docs do NOT state a maximum array length, so batches are
 //   kept small (EMBED_BATCH_SIZE) and each text is capped (EMBED_TEXT_MAX_CHARS).
 //   https://developers.cloudflare.com/workers-ai/models/bge-m3/
+//   (`text: string | string[]` is also the type in @cloudflare/workers-types Ai_Cf_Baai_Bge_M3_Input_Embedding.)
+// - Workers AI: Text Embeddings rate limit 3000 requests/minute; no batch-size limit stated.
+//   https://developers.cloudflare.com/workers-ai/platform/limits/
+// - Workers AI Free: 10,000 neurons/day, requests fail with an error past it (reset 00:00 UTC);
+//   bge-m3 costs 1,075 neurons per M input tokens (~9.3M tokens/day free). Failures go through
+//   the retry/backoff queue (vector-queue.ts), never lost. https://developers.cloudflare.com/workers-ai/platform/pricing/
+// - Vectorize queried dimensions: (stored vectors + queries) x dims per month; Free 30M/month,
+//   i.e. with a full Free index (4,882 x 1024) roughly 24k searches/month remain.
+//   https://developers.cloudflare.com/vectorize/platform/pricing/
+// - Max 10 metadata indexes per Vectorize index; only the first 64 bytes of an indexed string are
+//   indexed (projectId/status/kind stay well below). https://developers.cloudflare.com/vectorize/platform/limits/
+// - deleteByIds: no maximum is documented (client-api and limits pages checked 2026-12-17), so
+//   deletes use a small conservative chunk (VECTORIZE_DELETE_BATCH).
 // ---------------------------------------------------------------------------
 export const VECTORIZE_TOPK_MAX_INDEXED_METADATA = 100;
 export const VECTORIZE_TOPK_MAX_ALL_METADATA = 50;
 export const VECTORIZE_UPSERT_MAX_BATCH = 1000;
+export const VECTORIZE_DELETE_BATCH = 100;
 export const EMBED_BATCH_SIZE = 32;
 export const EMBED_TEXT_MAX_CHARS = 2000;
 
@@ -183,8 +197,8 @@ export async function deleteVectorIds(
   if (!index) return { ok: false, error: "MEMORY_INDEX binding yok" };
   if (ids.length === 0) return { ok: true };
   try {
-    for (let start = 0; start < ids.length; start += VECTORIZE_UPSERT_MAX_BATCH) {
-      await index.deleteByIds(ids.slice(start, start + VECTORIZE_UPSERT_MAX_BATCH));
+    for (let start = 0; start < ids.length; start += VECTORIZE_DELETE_BATCH) {
+      await index.deleteByIds(ids.slice(start, start + VECTORIZE_DELETE_BATCH));
     }
     return { ok: true };
   } catch (err) {
