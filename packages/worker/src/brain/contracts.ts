@@ -7,7 +7,26 @@ import type {
   TaskRecord
 } from "@agent-brain/shared";
 
+export type PublishContractResult =
+  | { ok: true; contract: ContractRecord; notified_tasks: string[]; status_reset?: boolean }
+  | {
+      ok: false;
+      error: string;
+      code: "not_owner" | "version_conflict";
+      current_version: number;
+      owner_task_id: string;
+    };
+
 export class BrainContracts extends BrainHandoff {
+  /**
+   * Publishes a new contract version (#40):
+   * - Only the current owner task may publish a new version. Another task must pass
+   *   `takeover_reason`; the takeover is logged (contracts.takeover_log_json + an INFO event).
+   * - `expected_version` (optimistic concurrency): when given and the stored version differs, the
+   *   write is refused with code version_conflict instead of last-writer-wins.
+   * - Changing the spec of a 'landed' contract puts it back to 'locked' (or the explicit non-landed
+   *   status given) and clears skeleton_landed: the landed code no longer matches the spec.
+   */
   async publishContract(input: {
     projectId: string;
     contract_id: string;
@@ -15,32 +34,103 @@ export class BrainContracts extends BrainHandoff {
     spec_json: string;
     status?: ContractStatus;
     session_id?: string;
-  }): Promise<{ contract: ContractRecord; notified_tasks: string[] }> {
+    expected_version?: number;
+    takeover_reason?: string;
+  }): Promise<PublishContractResult> {
     const projectId = this.ensureProjectId(input.projectId);
     const now = Date.now();
     const existing = this.ctx.storage.sql
-      .exec<ContractRecord>("SELECT * FROM contracts WHERE contract_id = ?", input.contract_id)
+      .exec<ContractRecord & { takeover_log_json: string | null }>(
+        "SELECT * FROM contracts WHERE contract_id = ?",
+        input.contract_id
+      )
       .toArray()[0];
 
+    if (existing && input.expected_version !== undefined && existing.version !== input.expected_version) {
+      return {
+        ok: false,
+        code: "version_conflict",
+        error: `Sözleşme '${input.contract_id}' şu an v${existing.version}; siz v${input.expected_version} üzerine yazmaya çalıştınız. Güncel spec'i okuyup expected_version=${existing.version} ile tekrar deneyin.`,
+        current_version: existing.version,
+        owner_task_id: existing.owner_task_id
+      };
+    }
+    const takeoverReason = input.takeover_reason?.trim() || "";
+    const isTakeover = !!existing && existing.owner_task_id !== input.owner_task_id;
+    if (isTakeover && !takeoverReason) {
+      return {
+        ok: false,
+        code: "not_owner",
+        error: `Sözleşme '${input.contract_id}' '${existing.owner_task_id}' görevine ait. Sahipliği devralmak için takeover_reason verin (kayda geçer).`,
+        current_version: existing.version,
+        owner_task_id: existing.owner_task_id
+      };
+    }
+
     const nextVersion = existing ? existing.version + 1 : 1;
-    const nextStatus: ContractStatus = input.status ?? existing?.status ?? "proposed";
+    const specChanged = !!existing && existing.spec_json !== input.spec_json;
+    const statusReset = !!existing && existing.status === "landed" && specChanged;
+    const nextStatus: ContractStatus = statusReset
+      ? input.status && input.status !== "landed"
+        ? input.status
+        : "locked"
+      : (input.status ?? existing?.status ?? "proposed");
+    let takeoverLog: unknown[] = [];
+    if (existing?.takeover_log_json) {
+      try {
+        const parsed = JSON.parse(existing.takeover_log_json) as unknown;
+        if (Array.isArray(parsed)) takeoverLog = parsed;
+      } catch {
+        takeoverLog = [];
+      }
+    }
+    if (isTakeover) {
+      takeoverLog.push({
+        at: now,
+        from_owner: existing.owner_task_id,
+        to_owner: input.owner_task_id,
+        by_session: input.session_id ?? null,
+        reason: takeoverReason,
+        version: nextVersion
+      });
+    }
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO contracts (contract_id, owner_task_id, version, status, spec_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO contracts (contract_id, owner_task_id, version, status, spec_json, updated_at, takeover_log_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(contract_id) DO UPDATE SET
          owner_task_id = excluded.owner_task_id,
          version = excluded.version,
          status = excluded.status,
          spec_json = excluded.spec_json,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         takeover_log_json = excluded.takeover_log_json,
+         skeleton_landed = CASE WHEN ? THEN 0 ELSE skeleton_landed END`,
       input.contract_id,
       input.owner_task_id,
       nextVersion,
       nextStatus,
       input.spec_json,
-      now
+      now,
+      takeoverLog.length > 0 ? JSON.stringify(takeoverLog) : null,
+      statusReset ? 1 : 0
     );
+    if (isTakeover) {
+      await this.postEvent({
+        projectId,
+        from_session: input.session_id ?? input.owner_task_id,
+        event_type: "INFO",
+        target_scope: existing.owner_task_id,
+        summary: `Sözleşme '${input.contract_id}' sahipliği '${existing.owner_task_id}' → '${input.owner_task_id}' devralındı: ${takeoverReason}`,
+        payload: {
+          kind: "contract_takeover",
+          contract_id: input.contract_id,
+          from_owner: existing.owner_task_id,
+          to_owner: input.owner_task_id,
+          reason: takeoverReason
+        }
+      });
+    }
 
     const contract = this.ctx.storage.sql
       .exec<ContractRecord>("SELECT * FROM contracts WHERE contract_id = ?", input.contract_id)
@@ -99,7 +189,7 @@ export class BrainContracts extends BrainHandoff {
       timestamp: now
     });
 
-    return { contract, notified_tasks: notifiedTasks };
+    return { ok: true, contract, notified_tasks: notifiedTasks, ...(statusReset ? { status_reset: true } : {}) };
   }
 
   async subscribeContract(input: {

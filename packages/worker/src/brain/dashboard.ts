@@ -22,7 +22,19 @@ import type {
 import {
   type WsAttachment
 } from "./codec.js";
-import { verifyDashboardTokenValue } from "../security/auth.js";
+import { VECTOR_MAX_ITEMS_PER_RUN } from "../memory/vector-queue.js";
+import type { ImpactRadiusResultBounded } from "./code-graph.js";
+
+/** Everything the Claude Code pre-edit hook needs, from ONE Durable Object RPC (#50). */
+export interface PreEditBundle {
+  contract_updates: Awaited<ReturnType<ProjectBrainDO["consumeUnseenContractUpdates"]>>;
+  agent_messages: Awaited<ReturnType<ProjectBrainDO["consumePendingAgentMessages"]>>;
+  /** null when no file_path was given (nothing to check). */
+  decision: Awaited<ReturnType<ProjectBrainDO["checkPreEdit"]>> | null;
+  config: Awaited<ReturnType<ProjectBrainDO["getProjectConfig"]>>;
+  impact: ImpactRadiusResultBounded | null;
+  dead_ends: DeadEndRecord[];
+}
 
 export class ProjectBrainDO extends BrainLanding {
   /**
@@ -48,7 +60,9 @@ export class ProjectBrainDO extends BrainLanding {
     const deadEnds = input.session_id
       ? await this.consumeRelevantDeadEnds({
           projectId,
-          session_id: input.session_id
+          session_id: input.session_id,
+          // Only the 3 shown are marked seen; the rest come in later envelopes (#41).
+          limit: 3
         })
       : [];
 
@@ -72,7 +86,7 @@ export class ProjectBrainDO extends BrainLanding {
       }));
     }
     if (deadEnds.length > 0) {
-      alerts.dead_ends = deadEnds.slice(0, 3).map((d) => ({
+      alerts.dead_ends = deadEnds.map((d) => ({
         id: d.id,
         symptom: d.symptom,
         tried_approach: d.tried_approach,
@@ -83,11 +97,85 @@ export class ProjectBrainDO extends BrainLanding {
     return Object.keys(alerts).length > 0 ? alerts : null;
   }
 
+  /**
+   * Pre-edit hook bundle (#50). The hook (packages/worker/src/hooks/handler.ts, pre-edit) used
+   * to make 6 DO RPCs per edit with a file path (consumeUnseenContractUpdates,
+   * consumePendingAgentMessages, checkPreEdit, getProjectConfig, getImpactRadius depth 2,
+   * consumeRelevantDeadEnds), and consumeRelevantDeadEnds ran a second impact BFS internally.
+   * This does the same work in one RPC and one BFS: the depth-2 impact's direct neighbours feed
+   * the dead-end match. Order matches the hook: consume contract updates/messages, then check.
+   */
+  async preEditBundle(input: {
+    projectId: string;
+    session_id?: string;
+    task_id?: string;
+    file_path?: string;
+    symbol_name?: string;
+    override_reason?: string;
+    impact_depth?: number;
+  }): Promise<PreEditBundle> {
+    const projectId = this.ensureProjectId(input.projectId);
+    const contract_updates = await this.consumeUnseenContractUpdates({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const agent_messages = await this.consumePendingAgentMessages({
+      projectId,
+      session_id: input.session_id,
+      task_id: input.task_id
+    });
+    const config = await this.getProjectConfig(projectId);
+    const filePath = input.file_path?.trim();
+    if (!filePath) {
+      return { contract_updates, agent_messages, decision: null, config, impact: null, dead_ends: [] };
+    }
+    const decision = await this.checkPreEdit({
+      projectId,
+      session_id: input.session_id,
+      file_path: filePath,
+      symbol_name: input.symbol_name,
+      override_reason: input.override_reason
+    });
+    const impact = await this.getImpactRadius({ projectId, file_path: filePath, depth: input.impact_depth ?? 2 });
+    const dead_ends = input.session_id
+      ? await this.consumeRelevantDeadEnds({
+          projectId,
+          session_id: input.session_id,
+          file_path: filePath,
+          neighbor_paths: impact.direct_neighbors
+        })
+      : [];
+    return { contract_updates, agent_messages, decision, config, impact, dead_ends };
+  }
+
+  /**
+   * Alarm: the landing/session cleanup in BrainLanding.alarm() first, then one bounded pass of
+   * the vector queue (#16/#17); the alarm is re-armed while vector work is due. Also prunes
+   * dead ends / dead_end_seen / agent_messages and orphan non-file code nodes (#48). Superseded-memory vectors are deleted by
+   * the vector queue itself.
+   */
+  override async alarm(): Promise<void> {
+    await super.alarm();
+    this.pruneImmunityTables();
+    this.pruneOrphanCodeNodes();
+    await this.runVectorQueue({ maxItems: VECTOR_MAX_ITEMS_PER_RUN });
+    await this.scheduleVectorWork();
+  }
+
   // ---------------------------------------------------------------------------
   // 8. Dashboard Snapshot & WebSocket Hibernation API
   // ---------------------------------------------------------------------------
 
-  async getDashboardSnapshot(projectId?: string): Promise<DashboardSnapshot> {
+  /**
+   * `include_unreviewed` (#32): only a caller proven to hold DASHBOARD_TOKEN (the human reviewer)
+   * sees pending/rejected protocol and playbook bodies; everyone else (BRAIN_API_KEY = agents)
+   * gets the agent view: approved bodies and kv_state only.
+   */
+  async getDashboardSnapshot(
+    projectId?: string,
+    opts: { include_unreviewed?: boolean } = {}
+  ): Promise<DashboardSnapshot> {
     const pid = this.ensureProjectId(projectId);
     const now = Date.now();
 
@@ -147,9 +235,7 @@ export class ProjectBrainDO extends BrainLanding {
       upgrade_proposals: this.ctx.storage.sql
         .exec<UpgradeProposalRecord>("SELECT * FROM upgrade_proposals ORDER BY created_at DESC LIMIT 30")
         .toArray(),
-      dynamic_extensions: this.ctx.storage.sql
-        .exec<DynamicExtensionRecord>("SELECT * FROM dynamic_extensions ORDER BY updated_at DESC LIMIT 50")
-        .toArray(),
+      dynamic_extensions: (await this.queryExtensions({ include_unreviewed: opts.include_unreviewed === true })).slice(0, 50),
       wake_targets: this.ctx.storage.sql
         .exec<WakeTargetRecord>("SELECT * FROM wake_targets WHERE active = 1 ORDER BY created_at DESC LIMIT 30")
         .toArray(),
@@ -160,28 +246,35 @@ export class ProjectBrainDO extends BrainLanding {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const projectId = url.searchParams.get("projectId") ?? undefined;
-    if (projectId) {
-      this.ensureProjectId(projectId);
-    }
 
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      const preAuthed = request.headers.get("X-Brain-Ws-Authenticated") === "1";
+      // The Worker authenticates before it contacts this DO (#35): an upgrade without its
+      // marker never gets a socket, so no unauthenticated socket can sit open here.
+      if (request.headers.get("X-Brain-Ws-Authenticated") !== "1") {
+        return new Response("Unauthorized WebSocket", { status: 401 });
+      }
+      if (projectId) {
+        this.ensureProjectId(projectId);
+      }
+      const human = request.headers.get("X-Brain-Ws-Human") === "1";
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server, ["dashboard"]);
       server.serializeAttachment({
-        authenticated: preAuthed,
-        projectId
+        authenticated: true,
+        projectId,
+        human
       } satisfies WsAttachment);
 
-      if (preAuthed) {
-        const snapshot = await this.getDashboardSnapshot(projectId);
-        server.send(JSON.stringify({ type: "SNAPSHOT", data: snapshot } satisfies WsMessage));
-      }
+      const snapshot = await this.getDashboardSnapshot(projectId, { include_unreviewed: human });
+      server.send(JSON.stringify({ type: "SNAPSHOT", data: snapshot } satisfies WsMessage));
 
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    if (projectId) {
+      this.ensureProjectId(projectId);
+    }
     return Response.json(await this.getDashboardSnapshot(projectId));
   }
 
@@ -195,22 +288,8 @@ export class ProjectBrainDO extends BrainLanding {
       const parsed = JSON.parse(text) as { type?: string; token?: string };
 
       if (!att.authenticated) {
-        if (parsed.type === "AUTH" && typeof parsed.token === "string") {
-          const ok = await verifyDashboardTokenValue(
-            parsed.token,
-            this.env.DASHBOARD_TOKEN,
-            this.env.BRAIN_API_KEY
-          );
-          if (ok) {
-            ws.serializeAttachment({
-              authenticated: true,
-              projectId: att.projectId
-            } satisfies WsAttachment);
-            const snap = await this.getDashboardSnapshot(att.projectId);
-            ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
-            return;
-          }
-        }
+        // Not reachable for sockets accepted by fetch() above (#35); kept as a guard for
+        // sockets from an older deployment that hibernated before the upgrade.
         ws.close(1008, "Unauthorized");
         return;
       }
@@ -218,7 +297,7 @@ export class ProjectBrainDO extends BrainLanding {
       if (parsed.type === "PING") {
         ws.send(JSON.stringify({ type: "PONG", timestamp: Date.now() } satisfies WsMessage));
       } else if (parsed.type === "REQUEST_SNAPSHOT") {
-        const snap = await this.getDashboardSnapshot(att.projectId);
+        const snap = await this.getDashboardSnapshot(att.projectId, { include_unreviewed: att.human === true });
         ws.send(JSON.stringify({ type: "SNAPSHOT", data: snap } satisfies WsMessage));
       }
     } catch {

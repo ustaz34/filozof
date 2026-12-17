@@ -18,7 +18,9 @@ export default defineConfig({
           BRAIN_API_KEY: "test-brain-secret-key",
           DASHBOARD_TOKEN: "test-dashboard-secret-token",
           WAKE_WEBHOOK_ALLOWED_HOSTS: "hooks.allowed.test, *.wildcard.test",
-          WAKE_ALLOWED_SECRET: "wake-hmac-test-secret"
+          WAKE_ALLOWED_SECRET: "wake-hmac-test-secret",
+          // Short AUTH-frame deadline so the #35 timeout test runs fast
+          WS_AUTH_TIMEOUT_MS: "1500"
         }
       }
     })

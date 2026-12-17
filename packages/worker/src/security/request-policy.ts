@@ -1,0 +1,133 @@
+import { z } from "zod";
+import type { Env } from "../env.js";
+
+/** An error with an HTTP status whose message is safe to show to the caller (#49). */
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string
+  ) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+/** decodeURIComponent that turns a malformed `%` escape into a 400 instead of an uncaught URIError (#49). */
+export function decodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Yol parametresi geçersiz yüzde (%) kodlaması içeriyor.", "bad_path_encoding");
+  }
+}
+
+/** Request body as JSON; a missing/malformed body is a 400 with a plain message (#49). */
+export async function readJson(request: Request, fallback?: unknown): Promise<unknown> {
+  const text = await request.text();
+  if (!text.trim()) {
+    if (fallback !== undefined) return fallback;
+    throw new HttpError(400, "İstek gövdesi boş; JSON bekleniyordu.", "invalid_json");
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new HttpError(400, "İstek gövdesi geçerli JSON değil.", "invalid_json");
+  }
+}
+
+export function validateProjectId(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw).trim();
+  } catch {
+    return null; // malformed % escape (#49)
+  }
+  return /^[a-zA-Z0-9._-]{1,128}$/.test(decoded) ? decoded : null;
+}
+
+/**
+ * Optional project allowlist (#35). With one shared BRAIN_API_KEY every key holder can name any
+ * project; `BRAIN_ALLOWED_PROJECTS` limits which project ids get a Durable Object at all.
+ */
+export function isProjectAllowed(env: Env, projectId: string): boolean {
+  const raw = typeof env.BRAIN_ALLOWED_PROJECTS === "string" ? env.BRAIN_ALLOWED_PROJECTS : "";
+  const allowed = raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return allowed.length === 0 || allowed.includes(projectId);
+}
+
+/** Zod issues as one readable line ("path: message; ..."), without the raw JSON dump (#49). */
+export function formatZodIssues(issues: ReadonlyArray<{ path?: ReadonlyArray<PropertyKey>; message?: string }>): string {
+  return issues
+    .slice(0, 10)
+    .map((i) => {
+      const where = (i.path ?? []).map(String).join(".");
+      return where ? `${where}: ${i.message ?? "geçersiz"}` : (i.message ?? "geçersiz");
+    })
+    .join("; ");
+}
+
+// Errors from a Durable Object RPC keep `name` and `message`, not their class or stack
+// (https://developers.cloudflare.com/workers/runtime-apis/rpc/error-handling/), so they are
+// classified by name. DO methods throw plain `Error` with a Turkish message for bad input
+// (unknown task, missing landed_sha, dependency cycle...): that is a 400. Anything else, or a
+// plain Error that is really a storage/runtime failure, is a 500 with a generic message (#49).
+const INTERNAL_ERROR_MESSAGE =
+  /SQLITE|constraint failed|no such (table|column)|syntax error|internal error|Network connection lost|Durable Object/i;
+
+export interface ClassifiedError {
+  status: number;
+  body: { ok: false; code: string; error: string };
+  /** true: an unexpected failure; log details server-side, never return them. */
+  log: boolean;
+  requestId?: string;
+}
+
+export function classifyError(err: unknown): ClassifiedError {
+  const e = typeof err === "object" && err !== null ? (err as Error & Record<string, unknown>) : null;
+  const name = typeof e?.name === "string" ? e.name : "";
+  const message = typeof e?.message === "string" ? e.message : String(err);
+
+  if (err instanceof HttpError) {
+    return { status: err.status, body: { ok: false, code: err.code ?? "bad_request", error: err.message }, log: false };
+  }
+  if (err instanceof z.ZodError) {
+    return {
+      status: 400,
+      body: { ok: false, code: "validation_error", error: `Geçersiz istek: ${formatZodIssues(err.issues)}` },
+      log: false
+    };
+  }
+  if (name === "ZodError") {
+    // Thrown inside the DO: the message is the JSON issue list.
+    let detail = "alanlar şemaya uymuyor";
+    try {
+      const issues = JSON.parse(message) as unknown;
+      if (Array.isArray(issues)) detail = formatZodIssues(issues as Array<{ path?: PropertyKey[]; message?: string }>);
+    } catch {
+      // keep generic detail
+    }
+    return { status: 400, body: { ok: false, code: "validation_error", error: `Geçersiz istek: ${detail}` }, log: false };
+  }
+  const unavailable = Boolean(e?.overloaded || e?.retryable);
+  if (name === "Error" && !unavailable && !INTERNAL_ERROR_MESSAGE.test(message)) {
+    return { status: 400, body: { ok: false, code: "bad_request", error: message.slice(0, 1000) }, log: false };
+  }
+  const requestId = crypto.randomUUID();
+  return {
+    status: unavailable ? 503 : 500,
+    body: {
+      ok: false,
+      code: unavailable ? "unavailable" : "internal_error",
+      error: unavailable
+        ? `Sunucu geçici olarak meşgul; biraz sonra tekrar deneyin (istek: ${requestId}).`
+        : `Beklenmeyen sunucu hatası; ayrıntı Worker günlüğünde (istek: ${requestId}).`
+    },
+    log: true,
+    requestId
+  };
+}

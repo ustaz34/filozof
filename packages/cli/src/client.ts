@@ -17,11 +17,23 @@ import type {
   WakeTargetKind,
   WakeTargetRecord
 } from "@agent-brain/shared";
+import type { HandoffPatchChunkResponse } from "./handoff-patch.js";
 
 export interface BrainClientOptions {
   baseUrl: string;
   projectId: string;
   apiKey: string;
+}
+
+/** API error with the HTTP status, so callers can tell retryable failures from permanent ones. */
+export class AgentBrainApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | null
+  ) {
+    super(message);
+    this.name = "AgentBrainApiError";
+  }
 }
 
 export class BrainClient {
@@ -35,18 +47,35 @@ export class BrainClient {
     this.apiKey = options.apiKey;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { timeoutMs?: number } = {}
+  ): Promise<T> {
     const url = `${this.baseUrl}/api/${encodeURIComponent(this.projectId)}/${path.replace(/^\/+/, "")}`;
-    const res = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {})
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    });
-
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {})
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {})
+      });
+      text = await res.text();
+    } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        throw new AgentBrainApiError(
+          `AgentBrain API hatası (${method} ${path}): ${options.timeoutMs} ms içinde yanıt gelmedi (zaman aşımı).`,
+          null
+        );
+      }
+      throw err;
+    }
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : {};
@@ -59,7 +88,7 @@ export class BrainClient {
         typeof parsed === "object" && parsed !== null && "error" in parsed
           ? String((parsed as { error: unknown }).error)
           : `HTTP ${res.status}: ${text.slice(0, 300)}`;
-      throw new Error(`AgentBrain API hatası (${method} ${path}): ${errMsg}`);
+      throw new AgentBrainApiError(`AgentBrain API hatası (${method} ${path}): ${errMsg}`, res.status);
     }
 
     return parsed as T;
@@ -109,6 +138,11 @@ export class BrainClient {
     return this.request("POST", "resume", input);
   }
 
+  /** #18: one page of a stored handoff patch (worker route GET /api/:projectId/handoff/:task_id/patch). */
+  getHandoffPatchChunk(taskId: string, offset: number, limit = 256 * 1024): Promise<HandoffPatchChunkResponse> {
+    return this.request("GET", `handoff/${encodeURIComponent(taskId)}/patch?offset=${offset}&limit=${limit}`);
+  }
+
   acquireLandingToken(input: {
     session_id: string;
     task_id?: string;
@@ -121,6 +155,7 @@ export class BrainClient {
     return this.request("POST", "landing/acquire", input);
   }
 
+  /** One POST /graph/sync. Large scans go through sendGraphSyncChunks (indexer.ts) in chunks. */
   syncCodeGraph(input: {
     nodes: Array<{
       node_id: string;
@@ -137,7 +172,11 @@ export class BrainClient {
       metadata_json?: string | null;
     }>;
     deleted_paths?: string[];
-  }): Promise<{
+    /** Who changed the files and when (#39): the worker keeps their own memories fresh. */
+    session_id?: string;
+    task_id?: string;
+    changed_at?: number;
+  }, options: { timeoutMs?: number } = {}): Promise<{
     upserted_nodes: number;
     skipped_unchanged: number;
     upserted_edges: number;
@@ -145,7 +184,7 @@ export class BrainClient {
     stale_memories_marked: number;
     vector_indexed: number;
   }> {
-    return this.request("POST", "graph/sync", input);
+    return this.request("POST", "graph/sync", input, { timeoutMs: options.timeoutMs });
   }
 
   getImpactRadius(filePath: string, depth = 2): Promise<ImpactRadiusResult> {
@@ -177,6 +216,27 @@ export class BrainClient {
 
   getLandingEntry(queueId: string): Promise<{ ok: true; entry: LandingQueueEntry }> {
     return this.request("GET", `landing/${encodeURIComponent(queueId)}`);
+  }
+
+  /** Extends the held landing token. 409 = not the holder / already expired (caller must not push). */
+  renewLanding(input: { queue_id: string; session_id: string }): Promise<{ ok: boolean; expires_at: number }> {
+    return this.request("POST", "landing/renew", input);
+  }
+
+  /**
+   * Drops a queue entry (waiting or granted) so the queue moves on. Falls back to
+   * `landing/complete {status:"aborted"}` on workers that predate the abort route.
+   */
+  async abortLanding(input: { queue_id: string; session_id: string; reason?: string }): Promise<{ ok: boolean }> {
+    try {
+      return await this.request<{ ok: boolean }>("POST", "landing/abort", input);
+    } catch (err) {
+      if (err instanceof AgentBrainApiError && err.status === 404 && /Unknown API route/.test(err.message)) {
+        await this.completeLanding({ queue_id: input.queue_id, status: "aborted" });
+        return { ok: true };
+      }
+      throw err;
+    }
   }
 
   completeLanding(input: {

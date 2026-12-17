@@ -211,7 +211,8 @@ describe("Agent-authored content is delivered as untrusted data (issue 2)", () =
     listed = await callMcpTool(projectId, "sess-a", "query_extensions", {});
     expect(listed).toContain("playbook.deploy");
 
-    // Changing an approved playbook sends it back to review
+    // Changing an approved playbook sends the new text to review; agents keep getting the
+    // last approved text until a human approves the revision (#32)
     await stub.registerExtension({
       projectId,
       key: "playbook.deploy",
@@ -219,7 +220,8 @@ describe("Agent-authored content is delivered as untrusted data (issue 2)", () =
       schema_or_body: "Yeni metin"
     });
     listed = await callMcpTool(projectId, "sess-a", "query_extensions", {});
-    expect(listed).not.toContain("playbook.deploy");
+    expect(listed).not.toContain("Yeni metin");
+    expect(listed).toContain("pending_revision");
 
     const missing = await exports.default.fetch(
       `http://example.com/api/${projectId}/extensions/nope/review`,

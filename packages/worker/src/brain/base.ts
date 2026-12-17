@@ -8,6 +8,7 @@ import {
   DEFAULT_LEASE_TTL_SECONDS
 } from "@agent-brain/shared";
 import { BRAIN_SQLITE_SCHEMA } from "../db/schema.js";
+import { runSchemaMigrations } from "./migrations.js";
 import type { Env } from "../env.js";
 import {
   type WsAttachment
@@ -18,27 +19,11 @@ export class BrainBase extends DurableObject<Env> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(BRAIN_SQLITE_SCHEMA);
-      // Safe online migrations for existing live DO instances
-      const ensureCol = (table: string, col: string, ddlType: string) => {
-        const cols = this.ctx.storage.sql
-          .exec<{ name: string }>(`PRAGMA table_info(${table})`)
-          .toArray();
-        if (!cols.some((c) => c.name === col)) {
-          this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddlType}`);
-        }
-      };
-      ensureCol("tasks", "depends_on_json", "TEXT");
-      ensureCol("memory_items", "related_files_json", "TEXT");
-      ensureCol("memory_items", "staleness_status", "TEXT NOT NULL DEFAULT 'fresh'");
-      ensureCol("memory_items", "stale_reason", "TEXT");
-      ensureCol("contracts", "skeleton_landed", "INTEGER NOT NULL DEFAULT 0");
-      ensureCol("contracts", "skeleton_sha", "TEXT");
-      // Agent-written protocols/playbooks need human review before other agents see them.
-      ensureCol("dynamic_extensions", "review_status", "TEXT NOT NULL DEFAULT 'pending'");
-      // kv_state is plain shared state, not instructions: it never waits for review.
-      this.ctx.storage.sql.exec(
-        "UPDATE dynamic_extensions SET review_status = 'approved' WHERE kind = 'kv_state' AND review_status = 'pending'"
-      );
+      // Numbered, recorded, idempotent migrations (#48); see ./migrations.ts.
+      const { schema_version } = runSchemaMigrations(this.ctx.storage);
+      if (this.getMeta("schema_version") !== String(schema_version)) {
+        this.setMeta("schema_version", String(schema_version));
+      }
     });
   }
 
