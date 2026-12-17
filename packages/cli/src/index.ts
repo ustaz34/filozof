@@ -43,6 +43,7 @@ import {
   prepareMemoryMarkdown,
   readExistingJsonObject
 } from "./claude-config.js";
+import { fetchHandoffPatch } from "./handoff-patch.js";
 import { AGENT_BRAIN_HOOK_SCRIPT, HOOK_SCRIPT_REL_PATH, agentBrainHooksConfig } from "./hook-script.js";
 import { readBeyinCandidates } from "./beyin-import.js";
 import {
@@ -757,9 +758,17 @@ async function cmdResume(
     machine_label: os.hostname()
   });
 
+  const patchInfo = (bundle as { patch_info?: { inline?: boolean; total_bytes?: number } }).patch_info;
   if (flags["apply-patch"] && bundle.inline_patch) {
     applyPatchText(bundle.inline_patch, cwd);
     console.log("[agent-brain] Kayıtlı patch yerel çalışma dizinine uygulandı.");
+  } else if (flags["apply-patch"] && patchInfo && patchInfo.inline === false) {
+    // #18: the patch was too large to inline; page it and verify sha256 before applying.
+    const full = await fetchHandoffPatch((offset) => client.getHandoffPatchChunk(taskId, offset));
+    applyPatchText(full.text, cwd);
+    console.log(
+      `[agent-brain] Kayıtlı patch ${full.chunks} parçada indirildi (sha256 ${full.sha256.slice(0, 12)} doğrulandı) ve uygulandı.`
+    );
   }
 
   console.log(JSON.stringify(bundle, null, 2));

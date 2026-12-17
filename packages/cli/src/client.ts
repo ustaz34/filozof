@@ -17,6 +17,7 @@ import type {
   WakeTargetKind,
   WakeTargetRecord
 } from "@agent-brain/shared";
+import type { HandoffPatchChunkResponse } from "./handoff-patch.js";
 
 export interface BrainClientOptions {
   baseUrl: string;
@@ -135,6 +136,11 @@ export class BrainClient {
     machine_label?: string;
   }): Promise<ResumeTaskBundle> {
     return this.request("POST", "resume", input);
+  }
+
+  /** #18: one page of a stored handoff patch (worker route GET /api/:projectId/handoff/:task_id/patch). */
+  getHandoffPatchChunk(taskId: string, offset: number, limit = 256 * 1024): Promise<HandoffPatchChunkResponse> {
+    return this.request("GET", `handoff/${encodeURIComponent(taskId)}/patch?offset=${offset}&limit=${limit}`);
   }
 
   acquireLandingToken(input: {
