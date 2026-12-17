@@ -27,6 +27,10 @@ import {
 export const IMPACT_HUB_DEGREE_THRESHOLD = 30;
 export const IMPACT_MAX_NODES = 200;
 export const IMPACT_MAX_EDGES = 50;
+/** Orphan non-file code nodes deleted per alarm run (#48). */
+export const ORPHAN_NODE_PRUNE_BATCH = 2000;
+/** Orphans younger than this are kept: a graph sync may still be writing their edges (#48). */
+export const ORPHAN_NODE_GRACE_MS = 10 * 60 * 1000;
 const IMPACT_SQL_IN_CHUNK = 90; // DO SQLite: at most 100 bound parameters per statement
 
 export type ImpactRadiusResultBounded = ImpactRadiusResult & {
@@ -457,5 +461,43 @@ export class BrainCodeGraph extends BrainWake {
       search_mode: res.search_mode,
       ...(res.search_reason ? { search_reason: res.search_reason } : {})
     }));
+  }
+
+  /**
+   * #48: non-file nodes (table, endpoint, flow, ...) exist only through their edges. When the
+   * files that referenced them are deleted or re-synced without the reference, they are left with
+   * no edge at all; the alarm removes them in bounded batches. Nodes touched within
+   * ORPHAN_NODE_GRACE_MS are kept so an in-flight chunked sync is never raced.
+   */
+  protected pruneOrphanCodeNodes(
+    now: number = Date.now(),
+    limit: number = ORPHAN_NODE_PRUNE_BATCH
+  ): number {
+    const orphans = this.ctx.storage.sql
+      .exec<{ node_id: string; vector_indexed: number }>(
+        `SELECT n.node_id, n.vector_indexed FROM code_nodes n
+         WHERE n.node_type != 'file' AND n.updated_at < ?
+           AND NOT EXISTS (SELECT 1 FROM code_edges e WHERE e.from_node = n.node_id)
+           AND NOT EXISTS (SELECT 1 FROM code_edges e WHERE e.to_node = n.node_id)
+         LIMIT ?`,
+        now - ORPHAN_NODE_GRACE_MS,
+        limit
+      )
+      .toArray();
+    if (orphans.length === 0) return 0;
+    for (const o of orphans) {
+      this.ctx.storage.sql.exec("DELETE FROM code_nodes WHERE node_id = ?", o.node_id);
+    }
+    // Non-file nodes normally have no vector (state 3); delete any a legacy deployment made.
+    const withVector = orphans.filter((o) => Number(o.vector_indexed) === 1);
+    if (withVector.length > 0) {
+      const projectId = this.getMeta("project_id") ?? "default";
+      enqueueVectorDeletions(
+        this.ctx.storage.sql,
+        withVector.map((o) => makeCodeMapVectorId(projectId, o.node_id)),
+        now
+      );
+    }
+    return orphans.length;
   }
 }

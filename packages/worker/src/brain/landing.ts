@@ -1021,9 +1021,12 @@ export class BrainLanding extends BrainEvolution {
       }
     }
     // Memory Decay: flag active memories referencing any file touched in this landing
+    // #39: memories written by the landing's own session/task, or after the landing started,
+    // already describe the new code and stay fresh.
     this.markStaleMemoriesForFiles(
       normalizedFiles,
-      `İlgili dosya(lar) main dalına inen commit (${landedSha.slice(0, 8)}) ile değişti.`
+      `İlgili dosya(lar) main dalına inen commit (${landedSha.slice(0, 8)}) ile değişti.`,
+      { changed_at: entry.created_at, actor_ids: [entry.session_id, entry.task_id] }
     );
     this.ctx.storage.sql.exec("DELETE FROM symbol_claims WHERE session_id = ?", entry.session_id);
 

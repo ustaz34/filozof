@@ -1,4 +1,4 @@
-import type { CodeNodeRecord, MemoryItem } from "@agent-brain/shared";
+import { foldForSearch, tokenizeForSearch, type CodeNodeRecord, type MemoryItem } from "@agent-brain/shared";
 import type { Env } from "../env.js";
 
 export const EMBEDDING_MODEL = "@cf/baai/bge-m3" as const;
@@ -349,26 +349,10 @@ export async function removeCodeMapVectors(
   return res.ok;
 }
 
-/**
- * Turkish-aware folding for lexical matching (#42). Local copy until the shared
- * `foldForSearch` lands in @agent-brain/shared; keep the same name and semantics so the
- * merge can switch imports without behaviour change.
- * - NFKC first (compatibility forms such as full-width letters),
- * - toLocaleLowerCase("tr") so `İ` -> `i` and `I` -> `ı` (plain toLowerCase turns `İ` into `i̇`),
- * - strip combining marks (ç ğ ö ş ü â î û -> c g o s u a i u, `i̇` -> `i`),
- * - fold dotless `ı` to `i` so "ISSUE", "issue", "ıssue" and "İşlem"/"islem" all meet.
- */
-export function foldForSearch(text: string): string {
-  return text
-    .normalize("NFKC")
-    .toLocaleLowerCase("tr")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\u0131/g, "i")
-    .normalize("NFC");
+/** Query tokens of 2+ characters, folded the same way as the haystack (#42, shared helper). */
+function queryTokens(query: string): string[] {
+  return tokenizeForSearch(query).filter((t) => t.length >= 2);
 }
-
-const LEXICAL_TOKEN_SPLIT = /[\s,.;:!?()[\]{}"'`/\\+-]+/;
 
 /**
  * Fast lexical fallback & zero-latency consistency merger for newly written items
@@ -383,7 +367,7 @@ export function rankMemoriesLexically(
   if (!normalizedQuery) {
     return items.slice(0, limit).map((item) => ({ ...item, score: 1 }));
   }
-  const tokens = normalizedQuery.split(LEXICAL_TOKEN_SPLIT).filter((t) => t.length >= 2);
+  const tokens = queryTokens(query);
 
   const scored = items
     .map((item) => {
@@ -415,7 +399,7 @@ export function rankCodeNodesLexically(
   if (!normalizedQuery) {
     return nodes.slice(0, limit).map((node) => ({ node, score: 1 }));
   }
-  const tokens = normalizedQuery.split(LEXICAL_TOKEN_SPLIT).filter((t) => t.length >= 2);
+  const tokens = queryTokens(query);
 
   const scored = nodes
     .map((node) => {
