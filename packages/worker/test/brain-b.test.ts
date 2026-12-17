@@ -411,4 +411,48 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     expect(noFile.decision).toBeNull();
     expect(noFile.impact).toBeNull();
   });
+  it("#40 contracts: owner-only or logged takeover, expected_version, landed spec change resets status", async () => {
+    const pid = "contract-guard-proj";
+    const stub = env.PROJECT_BRAIN.getByName(pid);
+    const v1 = await stub.publishContract({ projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-be", spec_json: '{"a":1}' });
+    expect(v1.ok && v1.contract.version).toBe(1);
+
+    // Another task cannot silently overwrite
+    const hijack = await stub.publishContract({ projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-fe", spec_json: '{"a":2}' });
+    expect(hijack.ok).toBe(false);
+    expect(!hijack.ok && hijack.code).toBe("not_owner");
+
+    // Stale writer is refused (optimistic concurrency) — via REST: 409
+    await stub.publishContract({ projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-be", spec_json: '{"a":3}', expected_version: 1 });
+    const stale = await exports.default.fetch(`http://example.com/api/${pid}/contracts`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-brain-secret-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ contract_id: "api.cargo.v1", owner_task_id: "task-be", spec_json: '{"a":4}', expected_version: 1 })
+    });
+    expect(stale.status).toBe(409);
+    expect((await stale.json<{ code: string; current_version: number }>()).current_version).toBe(2);
+
+    // Logged takeover
+    const take = await stub.publishContract({
+      projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-fe", spec_json: '{"a":3}',
+      expected_version: 2, takeover_reason: "task-be kapandı"
+    });
+    expect(take.ok && take.contract.owner_task_id).toBe("task-fe");
+    const log = await readRows<{ takeover_log_json: string }>(stub, "SELECT takeover_log_json FROM contracts WHERE contract_id = 'api.cargo.v1'");
+    expect(JSON.parse(log[0]!.takeover_log_json)).toMatchObject([{ from_owner: "task-be", to_owner: "task-fe", reason: "task-be kapandı" }]);
+    const ev = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM events WHERE summary LIKE '%devralındı%'");
+    expect(ev[0]?.cnt).toBe(1);
+
+    // Landed contract whose spec changes goes back to locked; same spec keeps landed
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE contracts SET status = 'landed', skeleton_landed = 1 WHERE contract_id = 'api.cargo.v1'");
+    });
+    const same = await stub.publishContract({ projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-fe", spec_json: '{"a":3}' });
+    expect(same.ok && same.contract.status).toBe("landed");
+    const changed = await stub.publishContract({ projectId: pid, contract_id: "api.cargo.v1", owner_task_id: "task-fe", spec_json: '{"a":5}' });
+    expect(changed.ok && changed.contract.status).toBe("locked");
+    expect(changed.ok && changed.status_reset).toBe(true);
+    const sk = await readRows<{ skeleton_landed: number }>(stub, "SELECT skeleton_landed FROM contracts WHERE contract_id = 'api.cargo.v1'");
+    expect(sk[0]?.skeleton_landed).toBe(0);
+  });
 });

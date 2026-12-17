@@ -58,6 +58,8 @@ export class BrainBase extends DurableObject<Env> {
       ensureCol("memory_items", "reviewed_at", "INTEGER");
       ensureCol("memory_items", "review_note", "TEXT");
       ensureCol("memory_items", "created_by_task", "TEXT");
+      // Contract ownership takeovers (#40)
+      ensureCol("contracts", "takeover_log_json", "TEXT");
       // Dead-end resolution (#41)
       ensureCol("dead_ends", "resolution", "TEXT");
       ensureCol("dead_ends", "resolved_at", "INTEGER");

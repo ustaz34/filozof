@@ -276,10 +276,13 @@ async function handleRestApi(
           owner_task_id: z.string().min(1),
           spec_json: z.string().min(1),
           status: ContractStatusSchema.optional(),
-          session_id: z.string().optional()
+          session_id: z.string().optional(),
+          expected_version: z.number().int().nonnegative().optional(),
+          takeover_reason: z.string().max(2000).optional()
         })
         .parse(await request.json());
-      return jsonResponse(await stub.publishContract({ projectId, ...body }));
+      const published = await stub.publishContract({ projectId, ...body });
+      return jsonResponse(published, published.ok ? 200 : 409);
     }
 
     if (request.method === "POST" && subPath === "contracts/subscribe") {
