@@ -395,6 +395,12 @@ export async function processVectorQueue(args: {
     }
   }
 
+  // A raised limit or a new UTC day lifts an earlier pause on the next queue touch (any sync or
+  // memory write), so held-back files resume without waiting for another midnight.
+  if (readDailyCodeEmbedLimit(env) - codeEmbedsUsedToday(sql, now) > 0) {
+    sql.exec("DELETE FROM project_meta WHERE key = ?", CODE_EMBED_PAUSE_KEY);
+  }
+
   if (args.maxItems <= 0) return result;
 
   // 2. Pending memory items.

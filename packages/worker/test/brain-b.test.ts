@@ -200,8 +200,9 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     // next UTC day: budget resets
     await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
       state.storage.sql.exec("UPDATE project_meta SET value = '{\"day\":\"2000-01-01\",\"count\":200}' WHERE key = 'code_embed_budget'");
-      state.storage.sql.exec("DELETE FROM project_meta WHERE key = 'code_embed_pause_until'");
     });
+    // the pause is lifted by the next queue touch (here: an empty incremental sync)
+    await stub.syncCodeGraph({ projectId: "daily-budget-proj", nodes: [], edges: [] });
     await drainAlarms(stub, 10);
     const day2 = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM code_nodes WHERE vector_indexed = 1");
     expect(day2[0]?.cnt).toBe(400);
