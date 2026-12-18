@@ -76,6 +76,7 @@ import {
   tryRunGit,
   wipBranchName
 } from "./git.js";
+import { judgeFailedLane, removeStaleReport } from "./baseline.js";
 import {
   getGlobalConfigPath,
   getKeyEnvFilePath,
@@ -895,12 +896,21 @@ async function cmdLand(flags: Record<string, string | boolean>): Promise<void> {
 
       // 1. Run lane test command(s) without holding the Landing Token (output streams live)
       for (const cmd of classification.testCommands) {
+        // A lane with `testReport` is judged against the base commit: only new failures block.
+        const report = classification.matchedLanes.find((l) => l.testCommand === cmd && l.testReport)?.testReport;
+        if (report) removeStaleReport(cwd, report);
         console.log(`[agent-brain] Şerit testi çalıştırılıyor: ${cmd}`);
         const res = await runShellCommand(cmd, cwd);
         if (!res.ok) {
-          throw new Error(
-            `Şerit testi başarısız oldu (exit=${res.exitCode}${res.signal ? `, sinyal=${res.signal}` : ""}): ${cmd}`
-          );
+          if (!report || res.signal) {
+            throw new Error(
+              `Şerit testi başarısız oldu (exit=${res.exitCode}${res.signal ? `, sinyal=${res.signal}` : ""}): ${cmd}`
+            );
+          }
+          const verdict = await judgeFailedLane({ cwd, baseSha, command: cmd, exitCode: res.exitCode, report });
+          if (!verdict.ok) throw new Error(verdict.message);
+          console.log(verdict.message);
+          continue;
         }
         console.log(`[agent-brain] Şerit testi geçti: ${cmd}`);
       }

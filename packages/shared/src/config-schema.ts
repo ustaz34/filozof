@@ -22,7 +22,21 @@ export const LaneConfigSchema = z.object({
    */
   sharedSubdirs: z.array(z.string().min(1)).optional(),
   /** Lock used for a change in a shared sub-directory: "lane" (default) or "global". */
-  sharedSubdirLock: z.enum(["lane", "global"]).optional()
+  sharedSubdirLock: z.enum(["lane", "global"]).optional(),
+  /**
+   * JUnit XML report the testCommand writes (path relative to the repo root). When the command
+   * fails, `agent-brain land` runs the same command on the base commit in a throwaway worktree and
+   * blocks only on tests that fail now but not at base (tests already red on main do not block).
+   * Without it, any non-zero exit blocks. `linkPaths` are untracked repo paths the test run needs
+   * (directories are linked, files copied), default ["node_modules"].
+   */
+  testReport: z
+    .object({
+      format: z.literal("junit"),
+      path: z.string().min(1),
+      linkPaths: z.array(z.string().min(1)).optional()
+    })
+    .optional()
 });
 export type LaneConfig = z.infer<typeof LaneConfigSchema>;
 
