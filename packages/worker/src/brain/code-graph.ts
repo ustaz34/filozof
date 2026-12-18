@@ -14,7 +14,7 @@ import {
   makeCodeMapVectorId,
   queryVectorsByKind
 } from "../memory/vector.js";
-import { RRF_K, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
+import { RRF_K, SEARCH_CANDIDATE_POOL, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
 import {
   type VectorCoverage,
   VECTOR_INLINE_MAX_ITEMS,
@@ -418,7 +418,9 @@ export class BrainCodeGraph extends BrainWake {
       return { items: [], search_mode: "lexical_fallback", search_reason: "empty_code_map", vector_coverage: coverage };
     }
 
-    const pool = Math.min(Math.max(limit * 4, 20), 50);
+    // Fixed candidate depth: the ranking of the top results must not depend on how many the
+    // caller asked for (limit 10 and limit 25 used to fuse different lists and disagree).
+    const pool = SEARCH_CANDIDATE_POOL;
     const lexHits = input.query.trim() ? searchLexical(sql, "code_fts", input.query, pool) : [];
     const phraseHits = input.query.trim() ? searchPhrase(sql, "code_fts", input.query, pool) : [];
     const outcome = input.query.trim()

@@ -109,6 +109,10 @@ describe("hybrid search: FTS5/BM25 + reciprocal rank fusion", () => {
       nodes: [{ ...nodes[2]!, content_hash: "3b", summary: "kanguru durum makinesi" }],
       edges: []
     });
+    // the top of the ranking does not depend on how many results were asked for
+    const top3 = await stub.searchCodeMapWithMode({ projectId: "code-q-proj", query: "escrow transition", limit: 3 });
+    const top25 = await stub.searchCodeMapWithMode({ projectId: "code-q-proj", query: "escrow transition", limit: 25 });
+    expect(top3.items.map((i) => i.path_or_name)).toEqual(top25.items.slice(0, 3).map((i) => i.path_or_name));
     const kanguru = await stub.searchCodeMapWithMode({ projectId: "code-q-proj", query: "kanguru", limit: 3 });
     expect(kanguru.items[0]?.path_or_name).toBe("src/lib/transition-helpers.ts");
     const fts = await readRows<{ n: number }>(stub, "SELECT COUNT(*) AS n FROM code_fts");

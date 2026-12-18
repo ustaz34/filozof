@@ -22,7 +22,7 @@ import {
   makeVectorId,
   queryVectorsByKind
 } from "../memory/vector.js";
-import { RRF_K, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
+import { RRF_K, SEARCH_CANDIDATE_POOL, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
 import {
   type VectorCoverage,
   type VectorQueueResult,
@@ -189,7 +189,9 @@ export class BrainMemory extends BrainSessions {
     }
 
     // Both halves return a candidate pool; reciprocal rank fusion orders the union (#hybrid).
-    const pool = Math.min(Math.max(limit * 4, 20), 50);
+    // Fixed candidate depth: the ranking of the top results must not depend on how many the
+    // caller asked for (limit 10 and limit 25 used to fuse different lists and disagree).
+    const pool = SEARCH_CANDIDATE_POOL;
     const lexHits = searchLexical(sql, "memory_fts", input.query, pool);
     const phraseHits = searchPhrase(sql, "memory_fts", input.query, pool);
     const outcome = await queryVectorsByKind(this.env, projectId, "memory", input.query, pool, coverage.indexed);

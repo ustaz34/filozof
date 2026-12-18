@@ -175,6 +175,8 @@ export function searchPhrase(
 
 /** Reciprocal-rank-fusion constant (Cormack et al. 2009 use 60). */
 export const RRF_K = 60;
+/** Candidates taken from each ranked list before fusion (Vectorize topK with full metadata is capped at 50). */
+export const SEARCH_CANDIDATE_POOL = 50;
 
 /**
  * Reciprocal rank fusion: score(d) = Σ over lists of 1 / (k + rank_in_list(d)).
