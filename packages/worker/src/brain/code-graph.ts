@@ -491,7 +491,10 @@ export class BrainCodeGraph extends BrainWake {
     const lexHits = input.query.trim() ? searchLexical(sql, "code_fts", input.query, pool) : [];
     const phraseHits = input.query.trim() ? searchPhrase(sql, "code_fts", input.query, pool) : [];
     const outcome = input.query.trim()
-      ? await queryVectorsByKind(this.env, projectId, "code_map", input.query, pool, coverage.indexed)
+      // Pending files keep the vector of their previous version until re-embedded (an upsert
+      // replaces it, nothing deletes it first), so a big re-index does not switch search to
+      // lexical-only for days while the daily embed budget works through the queue.
+      ? await queryVectorsByKind(this.env, projectId, "code_map", input.query, pool, coverage.indexed + coverage.pending)
       : { matches: [], search_mode: "lexical_fallback" as SearchMode, search_reason: "empty_query" };
     const vectorIds = outcome.matches
       .map((m) => (typeof m.metadata?.nodeId === "string" ? m.metadata.nodeId : null))
