@@ -26,6 +26,12 @@ import {
 } from "../memory/vector-queue.js";
 
 /**
+ * Highest code-map indexer version this worker knows (bump together with the CLI's INDEXER_VERSION).
+ * Versions above it are refused, so a client cannot raise the gate beyond real CLIs.
+ */
+export const MAX_KNOWN_INDEXER_VERSION = 5;
+
+/**
  * Keeps only the best-ranked file among versioned copies of the same name
  * (`migrations/20261018111157_olay_ayna_is.sql`, `migrations/20261024200322_olay_ayna_is.sql`):
  * generated migrations repeat one name dozens of times and would otherwise fill every result slot
@@ -102,8 +108,21 @@ export class BrainCodeGraph extends BrainWake {
     { ok: true; version: number } | { ok: false; code: "stale_indexer"; required: number; got: number; message: string }
   > {
     this.ensureProjectId(input.projectId);
-    const got = Number.parseInt(input.version ?? "0", 10) || 0;
-    const seen = Number.parseInt(this.getMeta("code_indexer_version") ?? "0", 10) || 0;
+    const raw = input.version ?? "0";
+    // The high-water mark is never taken from an unchecked client number: a version above what this
+    // worker knows would lock every real CLI out. Unknown versions are refused and not stored.
+    if (!/^\d{1,3}$/.test(raw) || Number(raw) > MAX_KNOWN_INDEXER_VERSION) {
+      return {
+        ok: false,
+        code: "stale_indexer",
+        required: MAX_KNOWN_INDEXER_VERSION,
+        got: Number.parseInt(raw, 10) || 0,
+        message: `Bilinmeyen dizinleyici sürümü (${raw.slice(0, 16)}); bu Worker en çok ${MAX_KNOWN_INDEXER_VERSION} tanıyor. Worker güncel mi?`
+      };
+    }
+    const got = Number(raw);
+    // Capped too, so a value stored by an earlier worker build can never exceed what is known now.
+    const seen = Math.min(Number.parseInt(this.getMeta("code_indexer_version") ?? "0", 10) || 0, MAX_KNOWN_INDEXER_VERSION);
     if (got < seen) {
       return {
         ok: false,

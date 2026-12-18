@@ -49,7 +49,10 @@ describe("hybrid search: FTS5/BM25 + reciprocal rank fusion", () => {
     expect(old.ok).toBe(false);
     if (!old.ok) expect(old.required).toBe(5);
     expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj" })).ok).toBe(false);
-    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "6" })).ok).toBe(true);
+    // a version above what the worker knows is refused and does not raise the gate
+    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "999999" })).ok).toBe(false);
+    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "6" })).ok).toBe(false);
+    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "5" })).ok).toBe(true);
   });
 
   it("versioned copies of one name collapse to one result key", () => {
