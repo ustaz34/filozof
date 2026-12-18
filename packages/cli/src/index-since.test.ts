@@ -97,7 +97,7 @@ describe("index --since-brain (kod haritası CI olmadan güncel)", () => {
       try {
         const first = await runCli(repo, ["index", "--since-brain"]);
         assert.equal(first.code, 0, first.out);
-        assert.deepEqual(fileNodes(calls), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+        assert.deepEqual(fileNodes(calls), [".agent-brain.json", "src/a.ts", "src/b.ts", "src/c.ts"] /* JSON is indexed as data since glossary v4 */);
         assert.equal(state.code_map_sha, head(repo));
 
         // a new commit on main changes b, deletes c, adds d; the local cache is gone (fresh cloud clone)

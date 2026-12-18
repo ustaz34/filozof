@@ -35,3 +35,17 @@ describe("extractFileDescription (code node summaries carry what the file is for
     assert.ok(extractFileDescription("a.ts", long).length <= DESCRIPTION_MAX_CHARS);
   });
 });
+
+describe("JSON data files", () => {
+  it("uses the description field and skips lockfiles", async () => {
+    const { isIndexable } = await import("./indexer.js");
+    assert.equal(
+      extractFileDescription("scripts/is-sicili/sicil.json", '{"_aciklama": "Cron işlerinin tek sicili", "isler": []}'),
+      "Cron işlerinin tek sicili"
+    );
+    assert.equal(extractFileDescription("package.json", '{"name": "x", "version": "1"}'), "");
+    assert.equal(isIndexable("package-lock.json"), false);
+    assert.equal(isIndexable("apps/web/pnpm-lock.json"), false);
+    assert.equal(isIndexable("scripts/is-sicili/sicil.json"), true);
+  });
+});

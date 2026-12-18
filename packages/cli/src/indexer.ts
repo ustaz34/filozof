@@ -26,7 +26,13 @@ const IGNORED_DIRS = new Set([
   ".agent-brain-local"
 ]);
 
-const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql"]);
+const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql", ".json"]);
+/**
+ * JSON files are indexed as data (registries, configs, catalogues: a cron registry, a feature-flag
+ * list), not parsed as modules. Lockfiles and large generated dumps carry nothing to search for.
+ */
+const JSON_LOCKFILE_RE = /(^|\/)(package-lock|npm-shrinkwrap|composer|deno)\.json$|-lock\.json$/i;
+export const JSON_MAX_BYTES = 256 * 1024;
 
 /**
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
@@ -160,7 +166,9 @@ export function listRepoFiles(cwd: string): RepoFileList {
 }
 
 export function isIndexable(rel: string): boolean {
-  return INDEXABLE_EXTS.has(path.posix.extname(rel).toLowerCase());
+  const ext = path.posix.extname(rel).toLowerCase();
+  if (ext === ".json" && JSON_LOCKFILE_RE.test(rel)) return false;
+  return INDEXABLE_EXTS.has(ext);
 }
 
 function sha256Short(text: string): string {
@@ -967,6 +975,19 @@ export function extractFileDescription(relPath: string, content: string): string
   const enough = () => blocks.length >= 3 || blocks.join(" ").length >= DESCRIPTION_MAX_CHARS;
   const useful = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, "").length >= 12 && !DIRECTIVE.test(text.trim());
 
+  if (ext === ".json") {
+    // Data has no comments: use its own description field, if it has one.
+    const m = /"(?:description|_aciklama|aciklama|\$comment|_comment|title)"\s*:\s*"((?:[^"\\]|\\.){12,})"/.exec(content.slice(0, 16_000));
+    if (!m) return "";
+    let text = m[1]!;
+    try {
+      text = JSON.parse(`"${m[1]}"`) as string;
+    } catch {
+      // keep the raw escaped text
+    }
+    return clean(text);
+  }
+
   if (ext === ".md" || ext === ".mdx") {
     let title = "";
     const para: string[] = [];
@@ -1078,7 +1099,7 @@ function analyzeFileContent(
   const edgeFn = edgeFunctionNameForPath(relPath);
   if (edgeFn) addEndpoint(`functions/${edgeFn}`, "implements");
 
-  if (ext !== ".sql") {
+  if (ext !== ".sql" && ext !== ".json") {
     let m: RegExpExecArray | null;
     // 3. Supabase / ORM table references: .from('table'), .rpc('fn')
     //    (storage.from('bucket') is a Storage bucket; Array/Buffer.from are not tables)
@@ -1244,10 +1265,13 @@ export function scanProjectCodeGraph(options: {
     } catch {
       return;
     }
+    // A JSON file over JSON_MAX_BYTES is a generated dump, not something written to be read.
+    if (path.posix.extname(relPath).toLowerCase() === ".json" && read.size > JSON_MAX_BYTES) return;
     if (read.size > LARGE_FILE_BYTES) largeFiles.push(relPath);
     if (read.truncated) truncatedFiles.push(relPath);
     const content = read.head;
-    const isSql = path.posix.extname(relPath).toLowerCase() === ".sql";
+    // SQL and JSON are not JS/TS modules: no AST, no import specifiers.
+    const isSql = [".sql", ".json"].includes(path.posix.extname(relPath).toLowerCase());
     const cached = previousCache[relPath];
 
     let facts: ModuleFacts | null = null;
