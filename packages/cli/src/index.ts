@@ -84,6 +84,7 @@ import {
   readLocalCredentialsHint,
   writeGlobalProfile
 } from "./profile.js";
+import { bilinmeyenBayraklar, bilinmeyenBayrakMesaji, yardimIstendi } from "./flags.js";
 
 const DEFAULT_WORKER_URL = "https://agent-brain-worker.<your-subdomain>.workers.dev";
 
@@ -1968,6 +1969,13 @@ const NON_REPO_COMMANDS = new Set(["setup", "help", "--help", "-h"]);
 
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
+  // Yardım ve bilinmeyen bayrak, komut hiçbir şey yapmadan ÖNCE (land --help gerçek iniş başlatıyordu).
+  if (yardimIstendi(command, positionals, flags)) {
+    printHelp();
+    return;
+  }
+  const bilinmeyen = bilinmeyenBayraklar(command, flags);
+  if (bilinmeyen.length) throw new Error(bilinmeyenBayrakMesaji(command, bilinmeyen));
   // #44: every repo command works from the repository root (`git rev-parse --show-toplevel`),
   // whatever subdirectory it was started in. Outside git the current directory is used.
   invocationCwd = process.cwd();
