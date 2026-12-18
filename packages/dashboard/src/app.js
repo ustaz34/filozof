@@ -340,7 +340,7 @@ function renderLiveGraph(snap) {
       const y1 = a.y + a.h / 2;
       const x2 = b.x;
       const y2 = b.y + b.h / 2;
-      const stroke = e.danger ? "#f87171" : "rgba(255,255,255,0.18)";
+      const stroke = e.danger ? "#e27874" : "rgba(236,232,223,0.18)";
       return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="1.3" />`;
     })
     .join("");
@@ -351,23 +351,23 @@ function renderLiveGraph(snap) {
       if (!p) return "";
       const stroke =
         n.kind === "danger"
-          ? "#f87171"
+          ? "#e27874"
           : n.kind === "contract"
-            ? "#ff6719"
+            ? "#d97757"
             : n.kind === "session"
-              ? "#22c55e"
-              : "rgba(255,255,255,0.16)";
+              ? "#79b887"
+              : "rgba(236,232,223,0.16)";
       const fill =
         n.kind === "danger"
-          ? "#251316"
+          ? "#382726"
           : n.kind === "contract"
-            ? "#241610"
-            : "#141419";
+            ? "#392c26"
+            : "#30302e";
       const label = n.label.length > 28 ? `${n.label.slice(0, 27)}…` : n.label;
       return `<g class="graph-node" data-node-id="${esc(n.id)}">
-        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.3" />
-        <text x="${p.x + 10}" y="${p.y + 16}" fill="#71717a" font-size="9" font-family="Plus Jakarta Sans, sans-serif" font-weight="600">${esc(n.kind.toUpperCase())}</text>
-        <text x="${p.x + 10}" y="${p.y + 32}" fill="#f4f4f5" font-size="11.5" font-family="JetBrains Mono, monospace">${esc(label)}</text>
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="10" fill="${fill}" stroke="${stroke}" stroke-width="1.3" />
+        <text x="${p.x + 10}" y="${p.y + 16}" fill="#847e74" font-size="9" font-family="Plus Jakarta Sans, sans-serif" font-weight="600">${esc(n.kind.toUpperCase())}</text>
+        <text x="${p.x + 10}" y="${p.y + 32}" fill="#ece8df" font-size="11.5" font-family="JetBrains Mono, monospace">${esc(label)}</text>
       </g>`;
     })
     .join("");
