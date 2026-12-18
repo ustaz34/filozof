@@ -26,6 +26,28 @@ import {
 } from "../memory/vector-queue.js";
 
 /**
+ * Keeps only the best-ranked file among versioned copies of the same name
+ * (`migrations/20261018111157_olay_ayna_is.sql`, `migrations/20261024200322_olay_ayna_is.sql`):
+ * generated migrations repeat one name dozens of times and would otherwise fill every result slot
+ * with near-identical files. A query naming one version still gets it, as it ranks first.
+ */
+export function versionedNameKey(path: string): string | null {
+  const m = /^(.*\/)?\d{8,14}[_-](.+)$/.exec(path);
+  return m ? `${m[1] ?? ""}${m[2]}` : null;
+}
+
+function firstOfVersionedName(): (x: { node: CodeNodeRecord }) => boolean {
+  const seen = new Set<string>();
+  return ({ node }) => {
+    const key = versionedNameKey(node.path_or_name);
+    if (key === null) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
+}
+
+/**
  * Ranking prior for code search: when nobody asked for tests or migrations/docs, the source file
  * should come before its test and before the migration that mentions the same words (the test
  * for "shopify webhook" otherwise beat the handler itself). A soft multiplier, not a filter: a test
@@ -469,6 +491,7 @@ export class BrainCodeGraph extends BrainWake {
         return { node, score: Math.round((s / best) * pathPrior(node, input.query) * 1000) / 1000 };
       })
       .sort((a, b) => b.score - a.score || b.node.updated_at - a.node.updated_at)
+      .filter(firstOfVersionedName())
       .slice(0, limit)
       .map(({ node, score }) => {
         let exportsList: string[] = [];

@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { buildFtsPhrase, buildFtsQuery, reciprocalRankFusion } from "../src/memory/lexical.js";
-import { pathPrior } from "../src/brain/code-graph.js";
+import { pathPrior, versionedNameKey } from "../src/brain/code-graph.js";
 import { FakeAi, FakeVectorize, injectVectorBindings, readRows } from "./helpers/fake-vector.js";
 
 function testConfig(projectId: string) {
@@ -38,6 +38,14 @@ describe("hybrid search: FTS5/BM25 + reciprocal rank fusion", () => {
     expect(pathPrior(f("supabase/migrations/20261204_x.sql"), "hesap silme")).toBe(0.9);
     expect(pathPrior(f("supabase/migrations/20261204_x.sql"), "hesap silme göçü")).toBe(1);
     expect(pathPrior({ node_type: "flow", path_or_name: "veri-yasami" }, "x")).toBe(1);
+  });
+
+  it("versioned copies of one name collapse to one result key", () => {
+    expect(versionedNameKey("supabase/migrations/20261018111157_olay_ayna_is.sql")).toBe("supabase/migrations/olay_ayna_is.sql");
+    expect(versionedNameKey("supabase/migrations/20261024200322_olay_ayna_is.sql")).toBe("supabase/migrations/olay_ayna_is.sql");
+    expect(versionedNameKey("20261018_x.sql")).toBe("x.sql");
+    expect(versionedNameKey("src/pages/ProjectRoom.tsx")).toBeNull();
+    expect(versionedNameKey("src/v2/2024_report.ts")).toBeNull();
   });
 
   it("fuses by rank: found by both lists beats found by one", () => {
