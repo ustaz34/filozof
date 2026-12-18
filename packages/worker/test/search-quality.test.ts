@@ -40,6 +40,18 @@ describe("hybrid search: FTS5/BM25 + reciprocal rank fusion", () => {
     expect(pathPrior({ node_type: "flow", path_or_name: "veri-yasami" }, "x")).toBe(1);
   });
 
+  it("indexer version gate: an older CLI cannot overwrite a newer code map", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("indexer-gate-proj");
+    await stub.configureProject({ projectId: "indexer-gate-proj", config: testConfig("indexer-gate-proj") });
+    expect(await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj" })).toEqual({ ok: true, version: 0 });
+    expect(await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "5" })).toEqual({ ok: true, version: 5 });
+    const old = await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "4" });
+    expect(old.ok).toBe(false);
+    if (!old.ok) expect(old.required).toBe(5);
+    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj" })).ok).toBe(false);
+    expect((await stub.acceptIndexerVersion({ projectId: "indexer-gate-proj", version: "6" })).ok).toBe(true);
+  });
+
   it("versioned copies of one name collapse to one result key", () => {
     expect(versionedNameKey("supabase/migrations/20261018111157_olay_ayna_is.sql")).toBe("supabase/migrations/olay_ayna_is.sql");
     expect(versionedNameKey("supabase/migrations/20261024200322_olay_ayna_is.sql")).toBe("supabase/migrations/olay_ayna_is.sql");

@@ -91,6 +91,32 @@ export class BrainCodeGraph extends BrainWake {
     return { ok: true, code_map_sha: input.sha };
   }
 
+  /**
+   * Indexer version gate. The CLI sends its INDEXER_VERSION with every code-graph sync; the highest
+   * version seen is remembered and syncs from an older indexer are refused, because an outdated
+   * CLI (a cloud VM built from an old clone, another machine that has not pulled) rewrites every
+   * summary in its old format and re-queues every file embedding. A sync without a version counts
+   * as version 0 (CLIs older than the gate).
+   */
+  async acceptIndexerVersion(input: { projectId: string; version?: string }): Promise<
+    { ok: true; version: number } | { ok: false; code: "stale_indexer"; required: number; got: number; message: string }
+  > {
+    this.ensureProjectId(input.projectId);
+    const got = Number.parseInt(input.version ?? "0", 10) || 0;
+    const seen = Number.parseInt(this.getMeta("code_indexer_version") ?? "0", 10) || 0;
+    if (got < seen) {
+      return {
+        ok: false,
+        code: "stale_indexer",
+        required: seen,
+        got,
+        message: `Kod haritası dizinleyici sürümü ${got}, projede en az ${seen} kullanılıyor. agent-brain CLI eski; güncelleyin (git pull + pnpm build) ve yeniden deneyin. Bu eşitleme yazılmadı.`
+      };
+    }
+    if (got > seen) this.setMeta("code_indexer_version", String(got));
+    return { ok: true, version: got };
+  }
+
   async syncCodeGraph(input: {
     projectId: string;
     nodes: Array<{

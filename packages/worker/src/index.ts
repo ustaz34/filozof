@@ -556,10 +556,15 @@ async function handleRestApi(
           deleted_paths: z.array(z.string()).optional(),
           changed_at: z.number().int().positive().optional(),
           session_id: z.string().optional(),
-          task_id: z.string().optional()
+          task_id: z.string().optional(),
+          indexer_version: z.string().max(16).optional()
         })
         .parse(await readJson(request));
-      return jsonResponse(await stub.syncCodeGraph({ projectId, ...body }));
+      // An older CLI writes old-format summaries over newer ones (and re-queues every embedding).
+      const gate = await stub.acceptIndexerVersion({ projectId, version: body.indexer_version });
+      if (!gate.ok) return jsonResponse(gate, 409);
+      const { indexer_version: _iv, ...syncBody } = body;
+      return jsonResponse(await stub.syncCodeGraph({ projectId, ...syncBody }));
     }
 
     if (request.method === "PUT" && subPath === "graph/head") {

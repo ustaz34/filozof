@@ -37,8 +37,11 @@ const JSON_LOCKFILE_RE = /(^|\/)(package-lock|npm-shrinkwrap|composer|deno)\.jso
 /**
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
  * an upgrade each file is re-sent (and re-embedded) exactly once, then stays stable again.
+ * It is also sent with every /graph/sync: the worker then refuses syncs from older CLIs, which
+ * would otherwise rewrite summaries in their old format (v5: file description, glossary and flow
+ * keywords in summaries).
  */
-export const INDEXER_VERSION = "4";
+export const INDEXER_VERSION = "5";
 
 /** Files larger than this are still indexed (node + hash), but only this head is analysed. */
 export const ANALYZE_HEAD_BYTES = 4 * 1024 * 1024;

@@ -18,6 +18,7 @@ import type {
   WakeTargetRecord
 } from "@agent-brain/shared";
 import type { HandoffPatchChunkResponse } from "./handoff-patch.js";
+import { INDEXER_VERSION } from "./indexer.js";
 
 export interface BrainClientOptions {
   baseUrl: string;
@@ -165,6 +166,7 @@ export class BrainClient {
 
   /** One POST /graph/sync. Large scans go through sendGraphSyncChunks (indexer.ts) in chunks. */
   syncCodeGraph(input: {
+    indexer_version?: string;
     nodes: Array<{
       node_id: string;
       node_type: CodeNodeType;
@@ -192,7 +194,8 @@ export class BrainClient {
     stale_memories_marked: number;
     vector_indexed: number;
   }> {
-    return this.request("POST", "graph/sync", input, { timeoutMs: options.timeoutMs });
+    // The worker refuses syncs from an older indexer than the project already uses (409 stale_indexer).
+    return this.request("POST", "graph/sync", { indexer_version: INDEXER_VERSION, ...input }, { timeoutMs: options.timeoutMs });
   }
 
   getImpactRadius(filePath: string, depth = 2): Promise<ImpactRadiusResult> {
