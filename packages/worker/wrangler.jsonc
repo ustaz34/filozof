@@ -43,10 +43,11 @@
       "binding": "MEMORY_INDEX",
       "index_name": "agent-brain-memory"
     }
+  ],
+  // Devir yamaları (handoff) R2'de durur. Depo önce oluşturulmalı:
+  //   wrangler r2 bucket create agent-brain-artifacts
+  // R2'si olmayan hesapta bu bloğu silin: ProjectBrainDO gzip'li SQLite yedeğine düşer.
+  "r2_buckets": [
+    { "binding": "ARTIFACTS_BUCKET", "bucket_name": "agent-brain-artifacts" }
   ]
-  // Opsiyonel: Hesabınızda R2 aktifleştirilmişse aşağıdaki bloğu açabilirsiniz.
-  // Açık değilse ProjectBrainDO otomatik olarak sıkıştırılmış (gzip) SQLite fallback kullanır.
-  // "r2_buckets": [
-  //   { "binding": "ARTIFACTS_BUCKET", "bucket_name": "agent-brain-artifacts" }
-  // ]
 }
