@@ -11,6 +11,8 @@
  * remove an entry that has shipped.
  */
 
+import { createLexicalIndexes } from "../memory/lexical.js";
+
 export interface MigrationContext {
   sql: SqlStorage;
   /** ALTER TABLE ... ADD COLUMN only when the column is missing. */
@@ -191,6 +193,13 @@ export const SCHEMA_MIGRATIONS: SchemaMigration[] = [
       sql.exec("CREATE INDEX IF NOT EXISTS idx_agent_messages_from_session ON agent_messages(from_session_id, status)");
       sql.exec("CREATE INDEX IF NOT EXISTS idx_events_scope_created ON events(target_scope, created_at)");
     }
+  },
+  {
+    version: 14,
+    name: "lexical_fts5_indexes",
+    // Lexical half of hybrid search moves from a JS scan over every row (no length normalisation,
+    // every row billed as read) to FTS5/BM25 tables kept in sync by triggers; backfilled here.
+    up: ({ sql }) => createLexicalIndexes(sql)
   }
 ];
 

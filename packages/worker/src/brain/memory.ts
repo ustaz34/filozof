@@ -20,9 +20,9 @@ export interface StaleMarkOptions {
 import {
   type SearchMode,
   makeVectorId,
-  queryVectorsByKind,
-  rankMemoriesLexically
+  queryVectorsByKind
 } from "../memory/vector.js";
+import { RRF_K, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
 import {
   type VectorCoverage,
   type VectorQueueResult,
@@ -30,6 +30,12 @@ import {
   nextVectorDueAt,
   processVectorQueue
 } from "../memory/vector-queue.js";
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
 
 export type MemorySaveResult =
   | { ok: true; item: MemoryItem; vector_indexed: boolean }
@@ -163,52 +169,73 @@ export class BrainMemory extends BrainSessions {
   }): Promise<MemorySearchOutcome> {
     const projectId = this.ensureProjectId(input.projectId);
     const limit = Math.min(Math.max(input.limit ?? 5, 1), 25);
+    const sql = this.ctx.storage.sql;
+    const inScope = (row: MemoryItem) =>
+      input.scope ? row.scope === "global" || row.scope === input.scope : true;
 
-    const activeRows = this.ctx.storage.sql
-      .exec<MemoryItem & { vector_indexed: number }>(
-        "SELECT * FROM memory_items WHERE status = 'active' ORDER BY created_at DESC"
-      )
-      .toArray()
-      .filter((row) =>
-        input.scope ? row.scope === "global" || row.scope === input.scope : true
+    const coverage = memoryVectorCoverage(sql);
+    const anyActive = sql.exec("SELECT 1 FROM memory_items WHERE status = 'active' LIMIT 1").toArray().length > 0;
+    if (!anyActive) {
+      return { items: [], search_mode: "lexical_fallback", search_reason: "no_active_memories", vector_coverage: coverage };
+    }
+    if (!input.query.trim()) {
+      const recent = sql
+        .exec<MemoryItem>("SELECT * FROM memory_items WHERE status = 'active' ORDER BY created_at DESC LIMIT ?", limit * 4)
+        .toArray()
+        .filter(inScope)
+        .slice(0, limit)
+        .map((row) => ({ ...row, score: 1 }));
+      return { items: recent, search_mode: "lexical_fallback", search_reason: "empty_query", vector_coverage: coverage };
+    }
+
+    // Both halves return a candidate pool; reciprocal rank fusion orders the union (#hybrid).
+    const pool = Math.min(Math.max(limit * 4, 20), 50);
+    const lexHits = searchLexical(sql, "memory_fts", input.query, pool);
+    const phraseHits = searchPhrase(sql, "memory_fts", input.query, pool);
+    const outcome = await queryVectorsByKind(this.env, projectId, "memory", input.query, pool, coverage.indexed);
+    const vectorIds = outcome.matches
+      .filter((m) => m.metadata?.kind !== "code_map" && !m.id.startsWith("cm:"))
+      .map((m) =>
+        typeof m.metadata?.memoryId === "string" ? m.metadata.memoryId : m.id.split(":").slice(1).join(":")
       );
 
-    const coverage = memoryVectorCoverage(this.ctx.storage.sql);
-    if (activeRows.length === 0) {
-      return {
-        items: [],
-        search_mode: "lexical_fallback",
-        search_reason: "no_active_memories",
-        vector_coverage: coverage
-      };
+    const rows = new Map<string, MemoryItem>();
+    const byRowid = new Map<number, string>();
+    for (const part of chunk([...new Set([...lexHits, ...phraseHits].map((h) => h.rowid))], 90)) {
+      for (const row of sql
+        .exec<MemoryItem & { _rowid: number }>(
+          `SELECT rowid AS _rowid, * FROM memory_items WHERE rowid IN (${part.map(() => "?").join(",")}) AND status = 'active'`,
+          ...part
+        )
+        .toArray()) {
+        const { _rowid, ...item } = row;
+        byRowid.set(Number(_rowid), item.id);
+        rows.set(item.id, item as MemoryItem);
+      }
     }
-
-    const byVectorId = new Map(activeRows.map((r) => [makeVectorId(projectId, r.id), r]));
-    const outcome = await queryVectorsByKind(
-      this.env,
-      projectId,
-      "memory",
-      input.query,
-      Math.max(limit * 3, 10),
-      coverage.indexed
-    );
-    const lexicalMatches = rankMemoriesLexically(activeRows, input.query, limit);
-
-    const merged = new Map<string, MemoryItem & { score: number }>();
-    for (const vm of outcome.matches) {
-      const row = byVectorId.get(vm.id);
-      if (row) merged.set(row.id, { ...row, score: vm.score });
-    }
-    for (const lm of lexicalMatches) {
-      const existing = merged.get(lm.id);
-      if (existing) {
-        existing.score = Math.max(existing.score, lm.score);
-      } else {
-        merged.set(lm.id, lm);
+    const missing = vectorIds.filter((id) => !rows.has(id));
+    for (const part of chunk(missing, 90)) {
+      for (const row of sql
+        .exec<MemoryItem>(
+          `SELECT * FROM memory_items WHERE id IN (${part.map(() => "?").join(",")}) AND status = 'active'`,
+          ...part
+        )
+        .toArray()) {
+        rows.set(row.id, row);
       }
     }
 
-    const items = Array.from(merged.values())
+    const keep = (id: string | undefined): id is string => !!id && rows.has(id) && inScope(rows.get(id)!);
+    const lexicalList = lexHits.map((h) => byRowid.get(h.rowid)).filter(keep);
+    const vectorList = vectorIds.filter(keep);
+    const phraseList = phraseHits.map((h) => byRowid.get(h.rowid)).filter(keep);
+    const lists = [vectorList, lexicalList, phraseList].filter((l) => l.length > 0);
+    const fused = reciprocalRankFusion(lists);
+    // Normalised so a document ranked first by every non-empty list scores 1.0.
+    const best = Math.max(lists.length, 1) / (RRF_K + 1);
+
+    const items = Array.from(fused.entries())
+      .map(([id, s]) => ({ ...rows.get(id)!, score: Math.round((s / best) * 1000) / 1000 }))
       .sort((a, b) => b.score - a.score || b.created_at - a.created_at)
       .slice(0, limit);
     return {

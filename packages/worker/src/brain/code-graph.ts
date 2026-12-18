@@ -12,9 +12,9 @@ import {
 import {
   type SearchMode,
   makeCodeMapVectorId,
-  queryVectorsByKind,
-  rankCodeNodesLexically
+  queryVectorsByKind
 } from "../memory/vector.js";
+import { RRF_K, reciprocalRankFusion, searchLexical, searchPhrase } from "../memory/lexical.js";
 import {
   type VectorCoverage,
   VECTOR_INLINE_MAX_ITEMS,
@@ -395,42 +395,59 @@ export class BrainCodeGraph extends BrainWake {
   }> {
     const projectId = this.ensureProjectId(input.projectId);
     const limit = Math.min(Math.max(input.limit ?? 8, 1), 25);
+    const sql = this.ctx.storage.sql;
 
-    const nodes = this.ctx.storage.sql
-      .exec<CodeNodeRecord & { vector_indexed: number }>("SELECT * FROM code_nodes ORDER BY updated_at DESC")
-      .toArray();
-    const coverage = codeMapVectorCoverage(this.ctx.storage.sql);
-    if (nodes.length === 0) {
+    const coverage = codeMapVectorCoverage(sql);
+    if (sql.exec("SELECT 1 FROM code_nodes LIMIT 1").toArray().length === 0) {
       return { items: [], search_mode: "lexical_fallback", search_reason: "empty_code_map", vector_coverage: coverage };
     }
 
-    const byVectorId = new Map<string, CodeNodeRecord>();
-    for (const n of nodes) {
-      if (n.vector_indexed === 1) byVectorId.set(makeCodeMapVectorId(projectId, n.node_id), n);
-    }
-    const outcome = await queryVectorsByKind(
-      this.env,
-      projectId,
-      "code_map",
-      input.query,
-      Math.max(limit * 2, 10),
-      coverage.indexed
-    );
-    const lexMatches = rankCodeNodesLexically(nodes, input.query, limit);
+    const pool = Math.min(Math.max(limit * 4, 20), 50);
+    const lexHits = input.query.trim() ? searchLexical(sql, "code_fts", input.query, pool) : [];
+    const phraseHits = input.query.trim() ? searchPhrase(sql, "code_fts", input.query, pool) : [];
+    const outcome = input.query.trim()
+      ? await queryVectorsByKind(this.env, projectId, "code_map", input.query, pool, coverage.indexed)
+      : { matches: [], search_mode: "lexical_fallback" as SearchMode, search_reason: "empty_query" };
+    const vectorIds = outcome.matches
+      .map((m) => (typeof m.metadata?.nodeId === "string" ? m.metadata.nodeId : null))
+      .filter((id): id is string => id !== null);
 
-    const merged = new Map<string, { node: CodeNodeRecord; score: number }>();
-    for (const vm of outcome.matches) {
-      const node = byVectorId.get(vm.id);
-      if (node) merged.set(node.node_id, { node, score: vm.score });
+    const rows = new Map<string, CodeNodeRecord>();
+    const byRowid = new Map<number, string>();
+    const lexRowids = [...new Set([...lexHits, ...phraseHits].map((h) => h.rowid))];
+    for (let i = 0; i < lexRowids.length; i += 90) {
+      const part = lexRowids.slice(i, i + 90);
+      for (const row of sql
+        .exec<CodeNodeRecord & { _rowid: number }>(
+          `SELECT rowid AS _rowid, * FROM code_nodes WHERE rowid IN (${part.map(() => "?").join(",")})`,
+          ...part
+        )
+        .toArray()) {
+        const { _rowid, ...node } = row;
+        byRowid.set(Number(_rowid), node.node_id);
+        rows.set(node.node_id, node as CodeNodeRecord);
+      }
     }
-    for (const lm of lexMatches) {
-      const existing = merged.get(lm.node.node_id);
-      if (existing) existing.score = Math.max(existing.score, lm.score);
-      else merged.set(lm.node.node_id, lm);
+    const missing = vectorIds.filter((id) => !rows.has(id));
+    for (let i = 0; i < missing.length; i += 90) {
+      const part = missing.slice(i, i + 90);
+      for (const row of sql
+        .exec<CodeNodeRecord>(`SELECT * FROM code_nodes WHERE node_id IN (${part.map(() => "?").join(",")})`, ...part)
+        .toArray()) {
+        rows.set(row.node_id, row);
+      }
     }
 
-    const items = Array.from(merged.values())
-      .sort((a, b) => b.score - a.score)
+    const lexicalList = lexHits.map((h) => byRowid.get(h.rowid)).filter((id): id is string => !!id && rows.has(id));
+    const vectorList = vectorIds.filter((id) => rows.has(id));
+    const phraseList = phraseHits.map((h) => byRowid.get(h.rowid)).filter((id): id is string => !!id && rows.has(id));
+    const lists = [vectorList, lexicalList, phraseList].filter((l) => l.length > 0);
+    const fused = reciprocalRankFusion(lists);
+    const best = Math.max(lists.length, 1) / (RRF_K + 1);
+
+    const items = Array.from(fused.entries())
+      .map(([id, s]) => ({ node: rows.get(id)!, score: Math.round((s / best) * 1000) / 1000 }))
+      .sort((a, b) => b.score - a.score || b.node.updated_at - a.node.updated_at)
       .slice(0, limit)
       .map(({ node, score }) => {
         let exportsList: string[] = [];

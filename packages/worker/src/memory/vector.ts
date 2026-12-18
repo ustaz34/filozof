@@ -230,7 +230,7 @@ export async function removeSupersededVector(
 }
 
 /**
- * Kind-filtered vector query. Uses returnMetadata "indexed" so topK may go up to 100; callers
+ * Kind-filtered vector query. Uses returnMetadata "all" (topK <= 50) so each match carries memoryId / nodeId; callers
  * map vector ids back to SQLite rows. `indexedCount` = how many vectors of this kind SQLite
  * believes are indexed; when the kind filter returns nothing despite indexedCount > 0 we assume
  * the `kind` metadata index is missing (index created by an older setup) and run one unfiltered
@@ -254,13 +254,15 @@ export async function queryVectorsByKind(
   if (!embedding) {
     return { matches: [], search_mode: "lexical_fallback", search_reason: "embedding_failed: sorgu için Workers AI vektör üretemedi" };
   }
-  const k = Math.min(Math.max(Math.trunc(topK), 1), VECTORIZE_TOPK_MAX_INDEXED_METADATA);
+  // returnMetadata "all" (topK <= 50) so callers get memoryId / nodeId back without scanning the
+  // whole table to map vector ids to rows (long code-map ids are hashed and cannot be reversed).
+  const k = Math.min(Math.max(Math.trunc(topK), 1), VECTORIZE_TOPK_MAX_ALL_METADATA);
   let filtered: VectorizeMatches;
   try {
     filtered = await env.MEMORY_INDEX.query(embedding, {
       topK: k,
       filter: { projectId, status: "active", kind },
-      returnMetadata: "indexed"
+      returnMetadata: "all"
     });
   } catch (err) {
     console.warn(JSON.stringify({ level: "warn", msg: "Vectorize query failed", kind, error: errText(err) }));
@@ -278,9 +280,9 @@ export async function queryVectorsByKind(
   // `kind` metadata index yet (or the re-tag upserts are still queued). Try once without it.
   try {
     const unfiltered = await env.MEMORY_INDEX.query(embedding, {
-      topK: VECTORIZE_TOPK_MAX_INDEXED_METADATA,
+      topK: VECTORIZE_TOPK_MAX_ALL_METADATA,
       filter: { projectId, status: "active" },
-      returnMetadata: "indexed"
+      returnMetadata: "all"
     });
     return {
       matches: (unfiltered.matches ?? []).map((m) => ({

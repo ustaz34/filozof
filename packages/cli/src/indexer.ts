@@ -31,7 +31,7 @@ const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
  * an upgrade each file is re-sent (and re-embedded) exactly once, then stays stable again.
  */
-export const INDEXER_VERSION = "3";
+export const INDEXER_VERSION = "4";
 
 /** Files larger than this are still indexed (node + hash), but only this head is analysed. */
 export const ANALYZE_HEAD_BYTES = 4 * 1024 * 1024;
@@ -934,6 +934,99 @@ export function edgeFunctionNameForPath(relPath: string): string | null {
   return m[1]!;
 }
 
+/** Longest file description kept in a code node summary (it is embedded and lexically indexed). */
+export const DESCRIPTION_MAX_CHARS = 400;
+
+const DIRECTIVE = /^(eslint|@ts-|ts-|prettier|jshint|istanbul|c8 |biome-|deno-|@vitest|@jest|#region|#endregion|global |copyright|license|spdx)/i;
+
+/**
+ * What the file is for, in its author's words: the first real comment block near the top
+ * (JSDoc / block / line comments for TS-JS, `--` for SQL, `#` for shell/Python/YAML/TOML) or, for
+ * Markdown, the first heading and paragraph. Without it a code node is only a path and a list of
+ * export names, so a question asked in plain language ("the gate that changes escrow status")
+ * has nothing to match in either the vector or the lexical index.
+ * Directives (eslint, @ts-, license headers) are skipped. Returns "" when nothing useful exists.
+ */
+export function extractFileDescription(relPath: string, content: string): string {
+  const ext = path.extname(relPath).toLowerCase();
+  const head = content.slice(0, 16_000).replace(/\r\n?/g, "\n").split("\n").slice(0, 120);
+  const clean = (text: string) => {
+    const t = text.replace(/\s+/g, " ").trim();
+    return t.length > DESCRIPTION_MAX_CHARS ? `${t.slice(0, DESCRIPTION_MAX_CHARS - 1)}…` : t;
+  };
+  // Separator rules (─── X ───, ═══, ----) carry no meaning; drop them before judging.
+  const strip = (text: string) => text.replace(/[─═━▬~=*#-]{2,}/g, " ");
+  const blocks: string[] = [];
+  const take = (text: string) => {
+    const t = strip(text).replace(/\s+/g, " ").trim();
+    if (useful(t) && !blocks.includes(t)) blocks.push(t);
+  };
+  // Up to three blocks, so a file without a header still says something about itself.
+  const enough = () => blocks.length >= 3 || blocks.join(" ").length >= DESCRIPTION_MAX_CHARS;
+  const useful = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, "").length >= 12 && !DIRECTIVE.test(text.trim());
+
+  if (ext === ".md" || ext === ".mdx") {
+    let title = "";
+    const para: string[] = [];
+    let inFront = head[0]?.trim() === "---";
+    for (let i = inFront ? 1 : 0; i < head.length; i++) {
+      const line = head[i]!.trim();
+      if (inFront) {
+        if (line === "---") inFront = false;
+        continue;
+      }
+      if (!title && /^#{1,3}\s+/.test(line)) {
+        title = line.replace(/^#+\s+/, "");
+        continue;
+      }
+      if (line === "" || line.startsWith("```") || line.startsWith("|")) {
+        if (para.length > 0) break;
+        continue;
+      }
+      if (!line.startsWith("#")) para.push(line.replace(/^[>*-]\s+/, ""));
+    }
+    return clean([title, para.join(" ")].filter(Boolean).join(" — "));
+  }
+
+  const lineMarker = ext === ".sql" ? "--" : [".sh", ".py", ".yml", ".yaml", ".toml", ".ps1", ".rb"].includes(ext) ? "#" : "//";
+  const blockComments = ![".sql", ".sh", ".py", ".yml", ".yaml", ".toml", ".ps1", ".rb"].includes(ext);
+  let i = 0;
+  while (i < head.length) {
+    const line = head[i]!.trim();
+    if (i === 0 && line.startsWith("#!")) {
+      i++;
+      continue;
+    }
+    if (blockComments && line.startsWith("/*")) {
+      const parts: string[] = [];
+      let j = i;
+      for (; j < head.length; j++) {
+        const raw = head[j]!;
+        const done = raw.includes("*/");
+        parts.push(raw.replace(/^\s*\/\*\*?/, "").replace(/\*\/.*$/, "").replace(/^\s*\*\s?/, ""));
+        if (done) break;
+      }
+      take(parts.filter((p) => !/^\s*@\w+/.test(p)).join(" "));
+      if (enough()) break;
+      i = j + 1;
+      continue;
+    }
+    if (line.startsWith(lineMarker)) {
+      const parts: string[] = [];
+      let j = i;
+      for (; j < head.length && head[j]!.trim().startsWith(lineMarker); j++) {
+        parts.push(head[j]!.trim().slice(lineMarker.length).replace(/^[-=*#\s]+$/, ""));
+      }
+      take(parts.filter((p) => !DIRECTIVE.test(p.trim())).join(" "));
+      if (enough()) break;
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return clean(blocks.join(" · "));
+}
+
 function analyzeFileContent(
   relPath: string,
   content: string,
@@ -1060,6 +1153,9 @@ function analyzeFileContent(
     .map((n) => n.path_or_name);
 
   const summaryParts: string[] = [];
+  // The author's own description first: it is what a plain-language question matches (v4).
+  const description = extractFileDescription(relPath, content);
+  if (description) summaryParts.push(description);
   if (exportsArr.length > 0) summaryParts.push(`exports(${exportsArr.slice(0, 6).join(", ")})`);
   if (tablesList.length > 0) summaryParts.push(`tables(${tablesList.slice(0, 5).join(", ")})`);
   if (endpointsList.length > 0) {

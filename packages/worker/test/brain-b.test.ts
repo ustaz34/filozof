@@ -84,8 +84,9 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     expect(res.items.map((i) => i.id)).toContain(mem.item.id);
     expect(index.violations).toEqual([]);
     for (const q of index.queries) {
-      expect(q.returnMetadata).toBe("indexed");
-      expect(q.topK).toBeLessThanOrEqual(100);
+      // "all" returns memoryId / nodeId with each match, so search never scans the table to map ids.
+      expect(q.returnMetadata).toBe("all");
+      expect(q.topK).toBeLessThanOrEqual(50);
     }
     expect(index.queries.at(-1)?.filter).toMatchObject({ projectId: "kind-proj", status: "active", kind: "memory" });
 
