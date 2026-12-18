@@ -216,6 +216,8 @@ export async function judgeFailedLane(opts: {
   exitCode: number;
   report: TestReportConfig;
   log?: (msg: string) => void;
+  /** Re-run once and block only on tests new in both runs (default true). */
+  retryNewFailures?: boolean;
 }): Promise<LaneVerdict> {
   let candidate: JunitResult;
   try {
@@ -238,17 +240,36 @@ export async function judgeFailedLane(opts: {
   } catch (err) {
     return { ok: false, message: `Şerit testi başarısız; ${err instanceof Error ? err.message : String(err)}` };
   }
-  const cmp = compareFailures(candidate.failed, base);
+  let cmp = compareFailures(candidate.failed, base);
+  // A test that only fails under load (timeouts) can pass at base and fail now. Before blocking, run the
+  // command once more: only tests new in BOTH runs block. Off with retryNewFailures: false.
+  let flaky: string[] = [];
+  if (cmp.newFailures.length > 0 && opts.retryNewFailures !== false) {
+    (opts.log ?? ((m: string) => console.log(m)))(
+      `[agent-brain] ${cmp.newFailures.length} yeni kırmızı; kararsız test olabilir diye komut bir kez daha koşuluyor...`
+    );
+    removeStaleReport(opts.cwd, opts.report);
+    await runShellCommand(opts.command, opts.cwd, { echo: false });
+    try {
+      const again = readReport(path.join(opts.cwd, opts.report.path));
+      const persistent = new Set(cmp.newFailures.filter((k) => again.failed.has(k)));
+      flaky = cmp.newFailures.filter((k) => !persistent.has(k));
+      cmp = { ...cmp, newFailures: [...persistent].sort() };
+    } catch {
+      /* second report unreadable: keep the first verdict (blocking) */
+    }
+  }
+  const flakyNote = flaky.length ? ` ${flaky.length} test ikinci koşuda geçti (kararsız): ${flaky.slice(0, 5).join(", ")}${flaky.length > 5 ? " …" : ""}.` : "";
   if (cmp.newFailures.length > 0) {
     const list = cmp.newFailures.slice(0, 20).map((k) => `  - ${k}`).join("\n");
     const more = cmp.newFailures.length > 20 ? `\n  … ve ${cmp.newFailures.length - 20} tane daha` : "";
     return {
       ok: false,
-      message: `Şerit testi: bu işle ${cmp.newFailures.length} YENİ kırmızı test (tabanda geçiyordu ya da yoktu); ${cmp.preexisting.length} tanesi main'de zaten kırmızı.\n${list}${more}\nKararsız bir test olduğunu düşünüyorsan yeniden koş.`
+      message: `Şerit testi: bu işle ${cmp.newFailures.length} YENİ kırmızı test (tabanda geçiyordu ya da yoktu, iki koşuda da kırmızı); ${cmp.preexisting.length} tanesi main'de zaten kırmızı.${flakyNote}\n${list}${more}`
     };
   }
   return {
     ok: true,
-    message: `[agent-brain] Şerit testi kırmızı ama hepsi main'de zaten kırmızı (${cmp.preexisting.length} test, ${opts.baseSha.slice(0, 8)}); yeni kırmızı yok${cmp.fixed.length ? `, ${cmp.fixed.length} eski kırmızı düzelmiş` : ""}. İniş sürüyor.`
+    message: `[agent-brain] Şerit testi kırmızı ama hepsi main'de zaten kırmızı (${cmp.preexisting.length} test, ${opts.baseSha.slice(0, 8)}); yeni kırmızı yok${cmp.fixed.length ? `, ${cmp.fixed.length} eski kırmızı düzelmiş` : ""}.${flakyNote} İniş sürüyor.`
   };
 }

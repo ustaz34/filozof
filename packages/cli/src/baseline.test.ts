@@ -48,6 +48,9 @@ function git(cwd: string, ...args: string[]): string {
 const RUNNER = `const fs=require("fs");
 const has=fs.existsSync("node_modules/marker/ok");
 const fails=fs.readFileSync("fails.txt","utf8").split(/\\r?\\n/).filter(Boolean);
+fs.mkdirSync("out",{recursive:true});
+const flaky=fs.existsSync("flaky.txt")?fs.readFileSync("flaky.txt","utf8").trim():"";
+if(flaky&&!fs.existsSync("out/ikinci")){fails.push(flaky);fs.writeFileSync("out/ikinci","1");}
 const all=["t1","t2","t3"];
 const cases=all.map(n=>fails.includes(n)||!has?'<testcase classname="x" name="'+n+'"><failure/></testcase>':'<testcase classname="x" name="'+n+'"/>').join("");
 fs.mkdirSync("out",{recursive:true});
@@ -110,6 +113,23 @@ describe("taban kıyası: geçici worktree'de koşu", () => {
       const v = await judgeFailedLane({ cwd: dir, baseSha: base, command: "node run.js", exitCode: 1, report, log: quiet });
       assert.equal(v.ok, false);
       assert.match(v.message, /kıyas yapılamadı/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("taban kıyası: kararsız test", () => {
+  it("yalnız ilk koşuda düşen test inişi durdurmaz, kararsız diye adı geçer", async () => {
+    const { dir, base } = makeRepo();
+    try {
+      fs.writeFileSync(path.join(dir, "flaky.txt"), "t2");
+      git(dir, "add", "flaky.txt");
+      git(dir, "commit", "-qm", "kararsız");
+      spawnSync(process.execPath, ["run.js"], { cwd: dir });
+      const v = await judgeFailedLane({ cwd: dir, baseSha: base, command: "node run.js", exitCode: 1, report, log: quiet });
+      assert.equal(v.ok, true, v.message);
+      assert.match(v.message, /1 test ikinci koşuda geçti \(kararsız\): x::t2/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
