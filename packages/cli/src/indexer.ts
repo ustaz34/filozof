@@ -29,10 +29,10 @@ const IGNORED_DIRS = new Set([
 const INDEXABLE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".sql", ".json"]);
 /**
  * JSON files are indexed as data (registries, configs, catalogues: a cron registry, a feature-flag
- * list), not parsed as modules. Lockfiles and large generated dumps carry nothing to search for.
+ * list), not parsed as modules. Lockfiles carry nothing to search for. A large JSON file is indexed
+ * from its head, like any large file (hand-written registries can be hundreds of KB).
  */
 const JSON_LOCKFILE_RE = /(^|\/)(package-lock|npm-shrinkwrap|composer|deno)\.json$|-lock\.json$/i;
-export const JSON_MAX_BYTES = 256 * 1024;
 
 /**
  * Bumped whenever extraction/resolution logic changes. It is part of every content_hash, so after
@@ -1265,8 +1265,6 @@ export function scanProjectCodeGraph(options: {
     } catch {
       return;
     }
-    // A JSON file over JSON_MAX_BYTES is a generated dump, not something written to be read.
-    if (path.posix.extname(relPath).toLowerCase() === ".json" && read.size > JSON_MAX_BYTES) return;
     if (read.size > LARGE_FILE_BYTES) largeFiles.push(relPath);
     if (read.truncated) truncatedFiles.push(relPath);
     const content = read.head;
