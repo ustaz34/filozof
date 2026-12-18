@@ -29,6 +29,8 @@ export function slugifyFlowId(raw: string): string {
  */
 
 export const ORTAK_BEYIN_DOMAIN_DIR = "docs/beyin/alanlar";
+/** Domain registry folders, first existing one wins (Loop moved docs/beyin/alanlar -> docs/alanlar). */
+export const DOMAIN_DIRS = ["docs/alanlar", ORTAK_BEYIN_DOMAIN_DIR];
 export const FEATURE_PARENTS = [
   "src/features",
   "src/modules",
@@ -61,18 +63,24 @@ function stringList(v: unknown): string[] {
 
 /** Reads `docs/beyin/alanlar/*.json`; returns [] when the folder does not exist. */
 export function readOrtakBeyinFlows(cwd: string): { flows: FlowConfig[]; warnings: string[] } {
-  const dir = path.join(cwd, ORTAK_BEYIN_DOMAIN_DIR);
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort();
-  } catch {
-    return { flows: [], warnings: [] };
+  let domainDir = "";
+  let names: string[] = [];
+  for (const candidate of DOMAIN_DIRS) {
+    try {
+      names = fs.readdirSync(path.join(cwd, candidate)).filter((n) => n.endsWith(".json")).sort();
+      domainDir = candidate;
+      break;
+    } catch {
+      // try the next location
+    }
   }
+  if (!domainDir) return { flows: [], warnings: [] };
+  const dir = path.join(cwd, domainDir);
   const flows: FlowConfig[] = [];
   const warnings: string[] = [];
   const seen = new Set<string>();
   for (const name of names) {
-    const rel = `${ORTAK_BEYIN_DOMAIN_DIR}/${name}`;
+    const rel = `${domainDir}/${name}`;
     let raw: unknown;
     try {
       raw = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8").replace(/^\uFEFF/, ""));
@@ -101,7 +109,11 @@ export function readOrtakBeyinFlows(cwd: string): { flows: FlowConfig[]; warning
       ...(typeof o.ad === "string" && o.ad.trim() ? { description: o.ad.trim() } : {}),
       paths,
       ...(exclude.length > 0 ? { exclude } : {}),
-      ...(typeof o.skill === "string" && o.skill.trim() ? { skill: o.skill.trim() } : {})
+      ...(typeof o.skill === "string" && o.skill.trim() ? { skill: o.skill.trim() } : {}),
+      ...(typeof o.ozet === "string" && o.ozet.trim() ? { summary: o.ozet.trim().slice(0, 1200) } : {}),
+      ...(stringList(o.anahtar_sozcukler).length > 0
+        ? { keywords: stringList(o.anahtar_sozcukler).filter((k) => k.length <= 120).slice(0, 80) }
+        : {})
     };
     const parsed = FlowConfigSchema.safeParse(candidate);
     if (!parsed.success) {

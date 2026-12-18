@@ -173,6 +173,40 @@ describe("brain-b: memory / vectors / graph / contracts / immunity / evolution",
     expect(index.deleted.some((id) => id.endsWith(saved.item.id))).toBe(true);
   });
 
+  it("daily code-map embed budget spreads a big re-index over UTC days (free quota guard)", async () => {
+    const stub = env.PROJECT_BRAIN.getByName("daily-budget-proj");
+    const ai = new FakeAi();
+    const index = new FakeVectorize();
+    await injectVectorBindings(stub, ai, index, { VECTOR_CODE_MAP_MODE: "all", VECTOR_DAILY_CODE_EMBED_LIMIT: "200" });
+    await stub.configureProject({ projectId: "daily-budget-proj", config: testConfig("daily-budget-proj") });
+    const nodes = Array.from({ length: 500 }, (_, i) => ({
+      node_id: `file:src/d/f${i}.ts`,
+      node_type: "file" as const,
+      path_or_name: `src/d/f${i}.ts`,
+      content_hash: `d${i}`,
+      summary: `module ${i}`
+    }));
+    await stub.syncCodeGraph({ projectId: "daily-budget-proj", nodes, edges: [] });
+    await drainAlarms(stub, 10);
+    const day1 = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM code_nodes WHERE vector_indexed = 1");
+    expect(day1[0]?.cnt).toBe(200);
+    // the alarm waits for the next UTC day instead of spinning
+    const alarmAt = await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
+    const d = new Date();
+    expect(alarmAt).toBeGreaterThanOrEqual(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+    // memory writes are not held back by the code budget
+    const mem = await stub.memorySave({ projectId: "daily-budget-proj", category: "pitfall", content: "bütçe dolsa da hafıza gömülür" });
+    expect(mem.vector_indexed).toBe(true);
+    // next UTC day: budget resets
+    await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE project_meta SET value = '{\"day\":\"2000-01-01\",\"count\":200}' WHERE key = 'code_embed_budget'");
+      state.storage.sql.exec("DELETE FROM project_meta WHERE key = 'code_embed_pause_until'");
+    });
+    await drainAlarms(stub, 10);
+    const day2 = await readRows<{ cnt: number }>(stub, "SELECT COUNT(*) AS cnt FROM code_nodes WHERE vector_indexed = 1");
+    expect(day2[0]?.cnt).toBe(400);
+  });
+
   it("#17 big syncs defer embedding to batched alarm runs and respect the code-map vector budget", async () => {
     const stub = env.PROJECT_BRAIN.getByName("batch-proj");
     const ai = new FakeAi();

@@ -944,6 +944,31 @@ export function edgeFunctionNameForPath(relPath: string): string | null {
   return m[1]!;
 }
 
+/** Most characters of flow words added to one file. */
+export const FLOW_ADDITION_MAX_CHARS = 360;
+
+/**
+ * The domain words of every configured flow the file belongs to ("alan(Proje odası ve iş emri
+ * akışı: proje odası, iş emri, teslim, ...)"). Flows come from the team's domain registry, so this
+ * keeps every file reachable in the team's own vocabulary without a hand-written glossary entry
+ * per file. Part of the content hash: editing a flow re-sends only that flow's files.
+ */
+export function flowSummaryAddition(relPath: string, config: AgentBrainConfig | null): string {
+  const parts: string[] = [];
+  for (const flow of config?.flows ?? []) {
+    if (!flowMatchesFile(flow, relPath)) continue;
+    // Only flows that carry keywords add text: a flow without them would change every file hash of
+    // the domain (a paid full re-embed) while adding nothing a search could match.
+    const words = (flow.keywords ?? []).join(", ");
+    if (!words) continue;
+    const head = flow.description ?? flow.id;
+    let text = `${head}: ${words}`;
+    if (text.length > FLOW_ADDITION_MAX_CHARS) text = `${text.slice(0, FLOW_ADDITION_MAX_CHARS - 1)}…`;
+    parts.push(`alan(${text})`);
+  }
+  return parts.join(" | ");
+}
+
 /** Longest file description kept in a code node summary (it is embedded and lexically indexed). */
 export const DESCRIPTION_MAX_CHARS = 400;
 
@@ -1284,7 +1309,9 @@ export function scanProjectCodeGraph(options: {
     }
 
     const importTargets = resolveSpecifiers(resolver, relPath, specs, importStats);
-    const addition = glossarySummaryAddition(relPath, glossary);
+    const addition = [glossarySummaryAddition(relPath, glossary), flowSummaryAddition(relPath, config)]
+      .filter(Boolean)
+      .join(" | ");
     const hash = finalNodeHash(read.contentHash, importTargets, addition);
     nextCache[relPath] = { h: hash, c: read.contentHash, s: specs };
 
@@ -1332,7 +1359,8 @@ export function scanProjectCodeGraph(options: {
       const cached = previousCache[rel];
       if (!cached) continue;
       const targets = resolveSpecifiers(resolver, rel, cached.s, null);
-      if (finalNodeHash(cached.c, targets, glossarySummaryAddition(rel, glossary)) !== cached.h) processFile(rel);
+      const add = [glossarySummaryAddition(rel, glossary), flowSummaryAddition(rel, config)].filter(Boolean).join(" | ");
+      if (finalNodeHash(cached.c, targets, add) !== cached.h) processFile(rel);
     }
   } else {
     for (const prevPath of Object.keys(previousCache)) {

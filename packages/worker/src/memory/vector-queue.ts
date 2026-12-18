@@ -72,8 +72,68 @@ export function readCodeMapVectorPolicy(env: Env): CodeMapVectorPolicy {
   return { mode, budget };
 }
 
+/**
+ * Daily code-map embedding budget (free-quota guard). Workers AI includes 10,000 neurons per day
+ * on every plan (https://developers.cloudflare.com/workers-ai/platform/pricing/); a full re-embed of
+ * a ~17k-file repo measured ~21,500 neurons in one day (2026-12-18), i.e. ~1.2 neurons per file text.
+ * The default 6,000 file embeddings/day keeps code-map work, plus memory writes, inside the free
+ * allocation: a large re-index is spread over several days instead of being billed.
+ * VECTOR_DAILY_CODE_EMBED_LIMIT overrides it; "0" pauses code-map embedding, "off" removes the cap.
+ * Memory items are never held back by this budget (few, and they are what agents search first).
+ */
+export const DEFAULT_DAILY_CODE_EMBED_LIMIT = 6000;
+const CODE_EMBED_META_KEY = "code_embed_budget";
+const CODE_EMBED_PAUSE_KEY = "code_embed_pause_until";
+
+export function readDailyCodeEmbedLimit(env: Env): number {
+  const raw = typeof env.VECTOR_DAILY_CODE_EMBED_LIMIT === "string" ? env.VECTOR_DAILY_CODE_EMBED_LIMIT.trim() : "";
+  if (raw === "off") return Number.POSITIVE_INFINITY;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_DAILY_CODE_EMBED_LIMIT;
+}
+
+export function utcDayKey(now: number): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+export function nextUtcMidnight(now: number): number {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+/** Code-map embeddings already spent today (UTC day). */
+export function codeEmbedsUsedToday(sql: SqlStorage, now: number): number {
+  const row = sql
+    .exec<{ value: string }>("SELECT value FROM project_meta WHERE key = ?", CODE_EMBED_META_KEY)
+    .toArray()[0];
+  if (!row) return 0;
+  try {
+    const v = JSON.parse(row.value) as { day?: string; count?: number };
+    return v.day === utcDayKey(now) && typeof v.count === "number" ? v.count : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeMeta(sql: SqlStorage, key: string, value: string, now: number): void {
+  sql.exec(
+    `INSERT INTO project_meta (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    key,
+    value,
+    now
+  );
+}
+
+function recordCodeEmbeds(sql: SqlStorage, now: number, n: number): void {
+  const count = codeEmbedsUsedToday(sql, now) + n;
+  writeMeta(sql, CODE_EMBED_META_KEY, JSON.stringify({ day: utcDayKey(now), count }), now);
+}
+
 export interface VectorQueueResult {
   bindings_missing: boolean;
+  /** True when pending file nodes were held back until the next UTC day by the daily budget. */
+  code_budget_exhausted?: boolean;
   indexed_memory_ids: string[];
   indexed_node_ids: string[];
   failed: number;
@@ -368,7 +428,14 @@ export async function processVectorQueue(args: {
 
   // 3. Pending file nodes (after applying the code-map policy).
   let nodeRows: NodeRow[] = [];
-  const remaining = args.maxItems - memRows.length;
+  const codeLimit = readDailyCodeEmbedLimit(env);
+  const codeLeft = Math.max(codeLimit - codeEmbedsUsedToday(sql, now), 0);
+  const remaining = Math.min(args.maxItems - memRows.length, codeLeft);
+  if (codeLeft === 0 && !args.memoryIds) {
+    // Budget spent: file nodes wait for the next UTC day (nextVectorDueAt honours the pause).
+    writeMeta(sql, CODE_EMBED_PAUSE_KEY, String(nextUtcMidnight(now)), now);
+    result.code_budget_exhausted = true;
+  }
   if (remaining > 0 && !args.memoryIds) {
     result.skipped_by_policy = applyCodeMapVectorPolicy(sql, readCodeMapVectorPolicy(env), args.flows);
     if (args.nodeIds) {
@@ -397,6 +464,8 @@ export async function processVectorQueue(args: {
   }
 
   if (memRows.length === 0 && nodeRows.length === 0) return result;
+
+  if (nodeRows.length > 0) recordCodeEmbeds(sql, now, nodeRows.length);
 
   // 4. Embed + upsert in batches.
   const texts = [...memRows.map(memoryEmbeddingText), ...nodeRows.map(codeMapEmbeddingText)];
@@ -497,7 +566,11 @@ export function nextVectorDueAt(sql: SqlStorage): number | null {
          UNION ALL
          SELECT 0 AS due FROM memory_items WHERE status != 'active' AND vector_indexed IN (0, 1)
          UNION ALL
-         SELECT MIN(vector_next_retry_at) AS due FROM code_nodes WHERE node_type = 'file' AND vector_indexed = 0
+         SELECT MAX(
+                  MIN(vector_next_retry_at),
+                  COALESCE((SELECT CAST(value AS INTEGER) FROM project_meta WHERE key = '${CODE_EMBED_PAUSE_KEY}'), 0)
+                ) AS due
+           FROM code_nodes WHERE node_type = 'file' AND vector_indexed = 0
          UNION ALL
          SELECT MIN(next_retry_at) AS due FROM vector_deletions
        )`

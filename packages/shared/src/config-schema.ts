@@ -33,7 +33,14 @@ export const FlowConfigSchema = z.object({
   /** Glob patterns removed from `paths`. `!pattern` entries in `paths` work too. */
   exclude: z.array(z.string().min(1)).optional(),
   /** Name of the agent skill that documents this flow (e.g. `loop-alan-para`); informational. */
-  skill: z.string().min(1).max(128).optional()
+  skill: z.string().min(1).max(128).optional(),
+  /** One-paragraph summary of the domain, in the team's own language (search context). */
+  summary: z.string().max(1200).optional(),
+  /**
+   * Words people use when they ask about this domain. The indexer adds them to every file of
+   * the flow, so a question in the team's language reaches code named in another one.
+   */
+  keywords: z.array(z.string().min(1).max(120)).max(80).optional()
 });
 export type FlowConfig = z.infer<typeof FlowConfigSchema>;
 
