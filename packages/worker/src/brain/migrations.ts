@@ -200,6 +200,16 @@ export const SCHEMA_MIGRATIONS: SchemaMigration[] = [
     // Lexical half of hybrid search moves from a JS scan over every row (no length normalisation,
     // every row billed as read) to FTS5/BM25 tables kept in sync by triggers; backfilled here.
     up: ({ sql }) => createLexicalIndexes(sql)
+  },
+  {
+    version: 15,
+    name: "task_pinned_goal",
+    // A session's main goal ("ana görev") lives on its task, apart from the handoff snapshot that
+    // every save_handoff rewrites; hooks read it back after context compaction on any machine.
+    up: ({ ensureCol }) => {
+      ensureCol("tasks", "pinned_goal", "TEXT");
+      ensureCol("tasks", "pinned_goal_updated_at", "INTEGER");
+    }
   }
 ];
 

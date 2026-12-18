@@ -1,4 +1,5 @@
 import { BrainMemory } from "./memory.js";
+import { checkSensitiveMemoryText } from "../memory/sensitive.js";
 import {
   type BrainEvent,
   type HandoffSnapshot,
@@ -677,6 +678,78 @@ export class BrainHandoff extends BrainMemory {
     if (cycle) {
       throw new Error(`Döngüsel bağımlılık tespit edildi: ${cycle.join(" -> ")}`);
     }
+  }
+
+  /** Max characters of a pinned goal (a main-goal record is a few KB; this bounds a bad client). */
+  static readonly PINNED_GOAL_MAX_CHARS = 40_000;
+
+  /**
+   * Pins the session's main goal on its task (creates the task if needed). Never touches the
+   * handoff snapshot, owner or status of an existing task.
+   */
+  async setPinnedGoal(input: {
+    projectId: string;
+    task_id: string;
+    goal: string;
+    session_id?: string;
+    title?: string;
+  }): Promise<{ ok: true; task_id: string; created: boolean; updated_at: number } | { ok: false; error: string }> {
+    this.ensureProjectId(input.projectId);
+    const goal = input.goal.trim();
+    if (!goal) return { ok: false, error: "goal boş olamaz" };
+    if (goal.length > BrainHandoff.PINNED_GOAL_MAX_CHARS) {
+      return { ok: false, error: `goal en çok ${BrainHandoff.PINNED_GOAL_MAX_CHARS} karakter olabilir` };
+    }
+    const sensitive = checkSensitiveMemoryText(goal, input.title);
+    if (sensitive) return { ok: false, error: sensitive };
+    const now = Date.now();
+    const title = (input.title?.trim() || goal.split("\n")[0]!.trim()).slice(0, 200);
+    const existing = this.ctx.storage.sql
+      .exec<{ task_id: string }>("SELECT task_id FROM tasks WHERE task_id = ?", input.task_id)
+      .toArray()[0];
+    if (existing) {
+      this.ctx.storage.sql.exec(
+        "UPDATE tasks SET pinned_goal = ?, pinned_goal_updated_at = ?, title = COALESCE(?, title) WHERE task_id = ?",
+        goal,
+        now,
+        input.title?.trim() ? title : null,
+        input.task_id
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO tasks (task_id, title, original_goal, owner_session_id, status, verbatim_tail_json, updated_at, pinned_goal, pinned_goal_updated_at)
+         VALUES (?, ?, ?, ?, 'in_progress', '[]', ?, ?, ?)`,
+        input.task_id,
+        title,
+        title,
+        input.session_id ?? null,
+        now,
+        goal,
+        now
+      );
+    }
+    return { ok: true, task_id: input.task_id, created: !existing, updated_at: now };
+  }
+
+  /** Read-only view of one task (no ownership change, no event). */
+  async getTask(input: {
+    projectId: string;
+    task_id: string;
+  }): Promise<{ task: TaskRecord; handoff_snapshot: HandoffSnapshot | null } | null> {
+    this.ensureProjectId(input.projectId);
+    const task = this.ctx.storage.sql
+      .exec<TaskRecord>("SELECT * FROM tasks WHERE task_id = ?", input.task_id)
+      .toArray()[0];
+    if (!task) return null;
+    let snapshot: HandoffSnapshot | null = null;
+    if (task.handoff_snapshot_json) {
+      try {
+        snapshot = HandoffSnapshotSchema.parse(JSON.parse(task.handoff_snapshot_json));
+      } catch {
+        snapshot = null;
+      }
+    }
+    return { task, handoff_snapshot: snapshot };
   }
 
   async setTaskDependencies(input: {

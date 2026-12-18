@@ -452,6 +452,20 @@ async function handleRestApi(
       return jsonResponse(res, res.ok ? 200 : 400);
     }
 
+    if (request.method === "PUT" && subPath.startsWith("tasks/") && subPath.endsWith("/goal")) {
+      const taskId = decodeParam(subPath.slice("tasks/".length, -"/goal".length));
+      const body = z
+        .object({ goal: z.string(), session_id: z.string().optional(), title: z.string().optional() })
+        .parse(await readJson(request));
+      const res = await stub.setPinnedGoal({ projectId, task_id: taskId, ...body });
+      return jsonResponse(res, res.ok ? 200 : 400);
+    }
+
+    if (request.method === "GET" && /^tasks\/[^/]+$/.test(subPath)) {
+      const res = await stub.getTask({ projectId, task_id: decodeParam(subPath.slice("tasks/".length)) });
+      return jsonResponse(res ?? { error: "görev bulunamadı" }, res ? 200 : 404);
+    }
+
     if (request.method === "PUT" && subPath.startsWith("tasks/") && subPath.endsWith("/dependencies")) {
       const taskId = decodeParam(subPath.slice("tasks/".length, -"/dependencies".length));
       const body = z

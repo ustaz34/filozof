@@ -120,6 +120,12 @@ export type TaskRecord = {
   patch_ref: string | null;
   depends_on_json: string | null;
   updated_at: number;
+  /**
+   * The session's main goal, pinned by its owner (`PUT /tasks/:id/goal`). Kept apart from the
+   * handoff snapshot on purpose: a later `save_handoff` rewrites `original_goal`, never this.
+   */
+  pinned_goal?: string | null;
+  pinned_goal_updated_at?: number | null;
 };
 
 export const ContractStatusSchema = z.enum(["proposed", "locked", "landed"]);
