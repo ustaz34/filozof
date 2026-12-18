@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { glossarySummaryAddition, loadGlossary } from "./glossary.js";
 import { StringDecoder } from "node:string_decoder";
 import ts from "typescript";
 import {
@@ -244,14 +245,15 @@ export function readSourceForIndex(
   }
 }
 
-function finalNodeHash(contentHash: string, importTargets: string[]): string {
+function finalNodeHash(contentHash: string, importTargets: string[], addition = ""): string {
   // Tables/endpoints/exports derive from the content (+ indexer version). Import edges also depend
   // on which files exist and on tsconfig: the resolved targets are hashed too, so a dependent whose
   // resolution changed (e.g. a missing import target appeared) is re-sent and the worker replaces
   // its outgoing edges. (Flow membership is not hashed: the worker re-evaluates configured flows
   // from the stored .agent-brain.json when answering impact queries.)
   return sha256Short(
-    `agent-brain-indexer/v${INDEXER_VERSION}\0${contentHash}\0${importTargets.join("\n")}`
+    `agent-brain-indexer/v${INDEXER_VERSION}\0${contentHash}\0${importTargets.join("\n")}` +
+      (addition ? `\0${addition}` : "")
   );
 }
 
@@ -1216,6 +1218,9 @@ export function scanProjectCodeGraph(options: {
   const indexedFiles = listed.files.filter(isIndexable);
   const indexedSet = new Set(indexedFiles);
   const resolver = new ModuleResolver(cwd, allFileSet, indexedSet);
+  const glossaryLoad = loadGlossary(cwd);
+  if (!glossaryLoad.ok) console.error(`[agent-brain] UYARI: ${glossaryLoad.error} (sözlüksüz dizinleniyor)`);
+  const glossary = glossaryLoad.ok ? glossaryLoad.glossary : null;
 
   const onlyMode = Boolean(onlyFiles && onlyFiles.length > 0);
   const requested = onlyMode ? Array.from(new Set(onlyFiles!.map(normalizeRepoPath))) : [];
@@ -1257,7 +1262,8 @@ export function scanProjectCodeGraph(options: {
     }
 
     const importTargets = resolveSpecifiers(resolver, relPath, specs, importStats);
-    const hash = finalNodeHash(read.contentHash, importTargets);
+    const addition = glossarySummaryAddition(relPath, glossary);
+    const hash = finalNodeHash(read.contentHash, importTargets, addition);
     nextCache[relPath] = { h: hash, c: read.contentHash, s: specs };
 
     if (!full && cached && cached.h === hash) return;
@@ -1265,6 +1271,7 @@ export function scanProjectCodeGraph(options: {
     if (!isSql && !facts) facts = extractModuleFacts(relPath, content);
     changedFiles++;
     const analyzed = analyzeFileContent(relPath, content, facts, importTargets, config);
+    if (addition) analyzed.summary = `${analyzed.summary} | ${addition}`;
     if (read.truncated) {
       analyzed.summary = `${analyzed.summary} | büyük dosya: yalnız ilk ${Math.round(
         ANALYZE_HEAD_BYTES / (1024 * 1024)
@@ -1303,7 +1310,7 @@ export function scanProjectCodeGraph(options: {
       const cached = previousCache[rel];
       if (!cached) continue;
       const targets = resolveSpecifiers(resolver, rel, cached.s, null);
-      if (finalNodeHash(cached.c, targets) !== cached.h) processFile(rel);
+      if (finalNodeHash(cached.c, targets, glossarySummaryAddition(rel, glossary)) !== cached.h) processFile(rel);
     }
   } else {
     for (const prevPath of Object.keys(previousCache)) {
