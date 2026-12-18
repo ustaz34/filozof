@@ -340,8 +340,8 @@ function renderLiveGraph(snap) {
       const y1 = a.y + a.h / 2;
       const x2 = b.x;
       const y2 = b.y + b.h / 2;
-      const stroke = e.danger ? "#ff2a2a" : "#555555";
-      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="1.2" />`;
+      const stroke = e.danger ? "#d92d20" : "#cfc8bc";
+      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="1.4" />`;
     })
     .join("");
 
@@ -351,17 +351,23 @@ function renderLiveGraph(snap) {
       if (!p) return "";
       const stroke =
         n.kind === "danger"
-          ? "#ff2a2a"
+          ? "#d92d20"
           : n.kind === "contract"
-            ? "#4af626"
+            ? "#ff6719"
             : n.kind === "session"
-              ? "#eaeaea"
-              : "#666666";
+              ? "#16a34a"
+              : "#d5cec2";
+      const fill =
+        n.kind === "danger"
+          ? "#fdecec"
+          : n.kind === "contract"
+            ? "#fff1ea"
+            : "#ffffff";
       const label = n.label.length > 28 ? `${n.label.slice(0, 27)}…` : n.label;
       return `<g class="graph-node" data-node-id="${esc(n.id)}">
-        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" fill="#141414" stroke="${stroke}" stroke-width="1" />
-        <text x="${p.x + 8}" y="${p.y + 16}" fill="#8a8a8a" font-size="9" font-family="monospace">${esc(n.kind.toUpperCase())}</text>
-        <text x="${p.x + 8}" y="${p.y + 32}" fill="#eaeaea" font-size="11" font-family="monospace">${esc(label)}</text>
+        <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.4" />
+        <text x="${p.x + 10}" y="${p.y + 16}" fill="#857e75" font-size="9" font-family="Plus Jakarta Sans, sans-serif" font-weight="600">${esc(n.kind.toUpperCase())}</text>
+        <text x="${p.x + 10}" y="${p.y + 32}" fill="#191817" font-size="11.5" font-family="JetBrains Mono, monospace">${esc(label)}</text>
       </g>`;
     })
     .join("");
