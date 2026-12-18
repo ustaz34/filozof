@@ -67,6 +67,10 @@ export function formatChannelNotification(
   if (!frame || !frame.data) return null;
 
   if (frame.type === "WAKE") {
+    // A wake aimed at ONE session (a session-addressed ask_agent message) is not for every channel:
+    // this bridge does not know which Claude session it serves, so it passes nothing on. That
+    // session gets the message through its hooks and its idle-session waker (agent-brain-wake.mjs).
+    if (typeof frame.data.session_id === "string") return null;
     const targetTask = typeof frame.data.task_id === "string" ? frame.data.task_id : undefined;
     if (opts.taskFilter && targetTask && targetTask !== opts.taskFilter) {
       return null;

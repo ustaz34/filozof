@@ -59,3 +59,12 @@ export function retentionSettings(env: Record<string, unknown>): RetentionSettin
     orphanPatchMs: envNumber(env, "RETENTION_ORPHAN_PATCH_DAYS", 3, 1, 3650) * DAY
   };
 }
+
+/**
+ * Idle-session waker, first poll of a session only: messages created within this long BEFORE the
+ * waker started still count (the turn that just ended may have been asked something after its
+ * last tool step); anything older is backlog the waker ignores (hooks still deliver it).
+ */
+export function wakeBacklogGraceMs(env: Record<string, unknown>): number {
+  return envNumber(env, "WAKE_BACKLOG_GRACE_SECONDS", 120, 0, 3600) * SECOND;
+}

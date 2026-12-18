@@ -344,7 +344,9 @@ describe("hook template (.claude/settings.json)", () => {
           assert.equal(h.type, "command");
           assert.equal(h.command, "node");
           assert.equal(typeof h.timeout, "number");
-          assert.equal((h.args as string[])[0], "${CLAUDE_PROJECT_DIR}/.claude/hooks/agent-brain-hook.mjs");
+          // The idle-session waker is the one hook with its own program (a long-lived background Stop hook).
+          const program = h.asyncRewake === true ? "agent-brain-wake.mjs" : "agent-brain-hook.mjs";
+          assert.equal((h.args as string[])[0], "${CLAUDE_PROJECT_DIR}/.claude/hooks/" + program);
         }
       }
     }

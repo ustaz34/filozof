@@ -697,15 +697,17 @@ export function buildProjectMcpServer(
     }
   );
 
-  // 21. ask_agent (v0.2.0 — Inter-Agent Q&A)
+  // 21. ask_agent (v0.2.0 — Inter-Agent Q&A; v0.3: to_session_id, task-less sender)
   server.registerTool(
     "ask_agent",
     {
       description:
-        "Başka bir görevde çalışan ajana doğrudan kısa soru gönderir; hedef ajanın bir sonraki hook veya MCP adımında (ve varsa daemon/webhook ile) iletilir.",
+        "Başka bir ajana doğrudan kısa soru gönderir. Hedef bir GÖREV (to_task_id) ya da TEK BİR OTURUM (to_session_id; oturum kimliklerini list_sessions verir, göreve bağlı olmayan oturumlara ulaşmanın yolu budur) olur; ikisi birlikte verilmez. " +
+        "from_task_id isteğe bağlıdır (görevsiz oturum yalnız session_id ile sorar). Soru hedefin bir sonraki hook veya MCP adımında iletilir; hedefte uyandırıcı kuruluysa (agent-brain init) boştaki oturum uyandırılır. Yanıt gönderen oturuma aynı yoldan gelir.",
       inputSchema: z.object({
-        from_task_id: z.string().min(1),
-        to_task_id: z.string().min(1),
+        from_task_id: z.string().min(1).optional(),
+        to_task_id: z.string().min(1).optional(),
+        to_session_id: z.string().min(1).optional(),
         question: z.string().min(1),
         session_id: z.string().optional()
       })
@@ -713,14 +715,40 @@ export function buildProjectMcpServer(
     async (args) => {
       const sid = sessionFor(args.session_id);
       if (!sid) return errorResult(SESSION_REQUIRED_MESSAGE);
-      const msg = await stub.askAgent({
+      const res = await stub.askAgentChecked({
         projectId,
         from_task_id: args.from_task_id,
         to_task_id: args.to_task_id,
+        to_session_id: args.to_session_id,
         question: args.question,
         session_id: sid
       });
-      return respond(msg, sid, args.from_task_id);
+      if (!res.ok) return errorResult(res.error);
+      // Flat record as before, plus where it went (a session target says whether it is idle).
+      return respond({ ...res.message, target: res.target }, sid, args.from_task_id);
+    }
+  );
+
+  // 21b. list_sessions: who can be written to
+  server.registerTool(
+    "list_sessions",
+    {
+      description:
+        "Kayıtlı oturumları (session_id, görev, makine, dal, durum, son sinyalin yaşı) listeler: ask_agent(to_session_id) için kime yazılacağını buradan bul. " +
+        "'idle' oturum boşta ya da kapalıdır; yine de yazılabilir (mesaj bir sonraki adımında teslim edilir). Alt ajan oturumları varsayılan olarak gizlidir.",
+      inputSchema: z.object({
+        status: z.enum(["active", "idle", "all"]).default("all"),
+        include_subagents: z.boolean().default(false),
+        limit: z.number().int().min(1).max(100).default(30)
+      })
+    },
+    async (args) => {
+      const res = await stub.listSessions({ projectId, ...args });
+      // machine_label / branch / task_id are agent-written: sanitized and marked as untrusted data.
+      return respond({
+        _trust: { trust: AGENT_CONTENT_TRUST, notice: AGENT_CONTENT_NOTICE },
+        ...(sanitizeDeep(res) as Record<string, unknown>)
+      });
     }
   );
 

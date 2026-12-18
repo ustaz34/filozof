@@ -283,6 +283,11 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
         assert.ok(hooksOfEvent.filter((h) => isOurs(h)).every((h) => typeof h.timeout === "number"));
       }
       assert.ok(settingsAgain.hooks.SessionStart!.flatMap((g) => g.hooks).some((h) => h.command === "node mevcut-kanca.mjs"));
+      // Uyandırıcı (Stop + asyncRewake): betik yazılır, kanca tektir ve ikinci init'te çoğalmaz
+      assert.ok(fs.existsSync(path.join(repoDir, ".claude", "hooks", "agent-brain-wake.mjs")));
+      const wakers = settingsAgain.hooks.Stop!.flatMap((g) => g.hooks).filter((h) => (h as { asyncRewake?: boolean }).asyncRewake === true);
+      assert.equal(wakers.length, 1, "uyandırıcı kancası çoğaldı ya da yok");
+      assert.deepEqual((wakers[0] as { args?: string[] }).args, ["${CLAUDE_PROJECT_DIR}/.claude/hooks/agent-brain-wake.mjs"]);
 
       // 2. `agent-brain doctor` passes all critical checks
       const docOk = await runCliAsync(["doctor"], {
@@ -292,6 +297,19 @@ describe("AgentBrain CLI — Global Profile, Lane Detection, Zero-Flag Init & Do
       assert.equal(docOk.status, 0, docOk.stderr || docOk.stdout);
       assert.ok(docOk.stdout.includes("[PASS]"));
       assert.ok(docOk.stdout.includes("Claude Routine"));
+      assert.match(docOk.stdout, /\[PASS\][^\n]*Uyandırıcı: Stop \+ asyncRewake kurulu/);
+
+      // uyandırıcı kancası elle silinirse doctor uyarır (kritik değil: çıkış 0), init geri getirir
+      const settingsFile = path.join(repoDir, ".claude", "settings.json");
+      const withoutWaker = JSON.parse(fs.readFileSync(settingsFile, "utf8")) as { hooks: Record<string, Array<{ hooks: Array<Record<string, unknown>> }>> };
+      withoutWaker.hooks.Stop = withoutWaker.hooks.Stop!.map((g) => ({ ...g, hooks: g.hooks.filter((h) => h.asyncRewake !== true) })).filter((g) => g.hooks.length > 0);
+      fs.writeFileSync(settingsFile, JSON.stringify(withoutWaker));
+      const docNoWaker = await runCliAsync(["doctor"], { cwd: repoDir, env });
+      assert.equal(docNoWaker.status, 0, docNoWaker.stderr || docNoWaker.stdout);
+      assert.match(docNoWaker.stdout, /\[WARN\][^\n]*Uyandırıcı: Stop kancasında asyncRewake uyandırıcısı yok/);
+      const initThird = await runCliAsync(["init", "--yes", "--skip-migrate"], { cwd: repoDir, env });
+      assert.equal(initThird.status, 0, initThird.stderr || initThird.stdout);
+      assert.equal(readSettings().hooks.Stop!.flatMap((g) => g.hooks).filter((h) => (h as { asyncRewake?: boolean }).asyncRewake === true).length, 1);
 
       // 3. `agent-brain doctor` fails with exit 1 when BRAIN_API_KEY is missing
       const envNoKey = { ...env };

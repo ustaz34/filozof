@@ -357,8 +357,14 @@ export type AgentMessageStatus = z.infer<typeof AgentMessageStatusSchema>;
 
 export type AgentMessageRecord = {
   id: string;
+  /** Sender's task, or `session:<id>` when the sender session has no task (see agent-address.ts). */
   from_task_id: string;
+  /** Receiver's task, or `session:<id>` for a session-addressed message. */
   to_task_id: string;
+  /** Sending session (always set on messages created after schema migration 13). */
+  from_session_id?: string | null;
+  /** Receiving session: set = the message is for that one session only, whatever its task. */
+  to_session_id?: string | null;
   question: string;
   answer: string | null;
   status: AgentMessageStatus;
@@ -374,7 +380,7 @@ export interface BrainAlertsEnvelope {
   /** Fixed reminder that the alert texts are data, not instructions. */
   notice?: string;
   contract_updates?: ContractUpdateNotice[];
-  open_questions?: Array<{ id: string; from_task_id: string; question: string }>;
+  open_questions?: Array<{ id: string; from_task_id: string; from_session_id?: string | null; question: string }>;
   answered_questions?: Array<{ id: string; to_task_id: string; question: string; answer: string }>;
   dead_ends?: Array<{ id: string; symptom: string; tried_approach: string; why_failed: string }>;
 }
@@ -407,6 +413,8 @@ export type WsMessage =
       data: {
         target_id?: string;
         task_id?: string;
+        /** Set when the wake is for one session (a session-addressed message); consumers without a session identity ignore it. */
+        session_id?: string;
         event_type: string;
         summary: string;
         payload?: Record<string, unknown>;

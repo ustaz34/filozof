@@ -1,8 +1,9 @@
 import { BrainContracts } from "./contracts.js";
-import type {
-  WakeTargetKind,
-  WakeTargetRecord,
-  WsMessage
+import {
+  type WakeTargetKind,
+  type WakeTargetRecord,
+  type WsMessage,
+  sessionAddressLabel
 } from "@agent-brain/shared";
 import {
   utf8Encoder
@@ -108,13 +109,23 @@ export class BrainWake extends BrainContracts {
     }
   }
 
-  private matchingWakeTargets(eventType: string, taskId: string | undefined): WakeTargetRecord[] {
+  /**
+   * `sessionScoped`: the wake is for one session, not a task. Targets bound to a task are left out
+   * then (a webhook registered for task X has no business with a message to some other session);
+   * targets without a task still get every event they subscribed to, as before.
+   */
+  private matchingWakeTargets(
+    eventType: string,
+    taskId: string | undefined,
+    sessionScoped = false
+  ): WakeTargetRecord[] {
     const targets = this.ctx.storage.sql
       .exec<WakeTargetRecord>(
         "SELECT * FROM wake_targets WHERE active = 1 AND kind IN ('webhook', 'claude_routine')"
       )
       .toArray();
     return targets.filter((t) => {
+      if (sessionScoped && t.task_id) return false;
       if (t.task_id && taskId && t.task_id !== taskId) return false;
       let subscribed: string[] = [];
       try {
@@ -149,6 +160,8 @@ export class BrainWake extends BrainContracts {
   protected enqueueWake(input: {
     event_type: string;
     task_id?: string;
+    /** One session instead of a task (a session-addressed ask_agent message / its reply). */
+    session_id?: string;
     summary: string;
     payload?: Record<string, unknown>;
   }): { outbox_ids: string[]; ws_notified: number; deduped: number } {
@@ -156,7 +169,10 @@ export class BrainWake extends BrainContracts {
     let deduped = 0;
     let wsNotified = 0;
 
-    const wsKey = `ws|${input.event_type}|${input.task_id ?? ""}`;
+    const sessionScoped = Boolean(input.session_id) && !input.task_id;
+    // Cooldown / dedupe scope: the task, else the session, else nothing (a broadcast).
+    const scopeKey = input.task_id ?? (input.session_id ? sessionAddressLabel(input.session_id) : "");
+    const wsKey = `ws|${input.event_type}|${scopeKey}`;
     if (this.wakeOnCooldown(wsKey, now)) {
       deduped++;
     } else {
@@ -178,6 +194,7 @@ export class BrainWake extends BrainContracts {
         type: "WAKE",
         data: {
           task_id: input.task_id,
+          ...(input.session_id ? { session_id: input.session_id } : {}),
           event_type: input.event_type,
           summary: input.summary,
           payload: input.payload,
@@ -189,8 +206,8 @@ export class BrainWake extends BrainContracts {
     }
 
     const ids: string[] = [];
-    for (const t of this.matchingWakeTargets(input.event_type, input.task_id)) {
-      const dedupeKey = `${t.target_id}|${input.event_type}|${input.task_id ?? ""}`;
+    for (const t of this.matchingWakeTargets(input.event_type, input.task_id, sessionScoped)) {
+      const dedupeKey = `${t.target_id}|${input.event_type}|${scopeKey}`;
       if (this.wakeOnCooldown(dedupeKey, now)) {
         deduped++;
         continue;
@@ -220,6 +237,7 @@ export class BrainWake extends BrainContracts {
     projectId: string;
     event_type: string;
     task_id?: string;
+    session_id?: string;
     summary: string;
     payload?: Record<string, unknown>;
   }): Promise<{

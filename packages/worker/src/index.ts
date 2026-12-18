@@ -142,6 +142,8 @@ function classifyRoute(method: string, subPath: string, url: URL): RouteAuthClas
     (method === "GET" && (subPath === "retention" || subPath === "config")) ||
     subPath === "snapshot" ||
     subPath === "radar" ||
+    // Session list is a read view like the radar; POST sessions (register) stays an agent route.
+    (method === "GET" && subPath === "sessions") ||
     subPath === "events" ||
     subPath === "contracts" ||
     subPath.startsWith("upgrades") ||
@@ -234,6 +236,19 @@ async function handleRestApi(
 
     if (request.method === "POST" && subPath === "maintenance/prune") {
       return jsonResponse({ ok: true, report: await stub.pruneStorage({ force: true }) });
+    }
+
+    if (request.method === "GET" && subPath === "sessions") {
+      const status = url.searchParams.get("status") ?? "all";
+      const limit = Number(url.searchParams.get("limit") ?? "30");
+      return jsonResponse(
+        await stub.listSessions({
+          projectId,
+          status: z.enum(["active", "idle", "all"]).parse(status),
+          include_subagents: url.searchParams.get("include_subagents") === "1",
+          limit: Number.isFinite(limit) ? limit : 30
+        })
+      );
     }
 
     if (request.method === "POST" && subPath === "sessions") {
@@ -661,13 +676,17 @@ async function handleRestApi(
     if (request.method === "POST" && subPath === "messages/ask") {
       const body = z
         .object({
-          from_task_id: z.string().min(1),
-          to_task_id: z.string().min(1),
+          from_task_id: z.string().min(1).optional(),
+          to_task_id: z.string().min(1).optional(),
+          to_session_id: z.string().min(1).optional(),
           question: z.string().min(1),
           session_id: z.string().optional()
         })
         .parse(await readJson(request));
-      return jsonResponse(await stub.askAgent({ projectId, ...body }));
+      const res = await stub.askAgentChecked({ projectId, ...body });
+      if (!res.ok) return jsonResponse(res, res.code === "unknown_session" ? 404 : 400);
+      // The message record as before, plus where it went.
+      return jsonResponse({ ...res.message, target: res.target });
     }
 
     if (request.method === "POST" && subPath === "messages/reply") {
@@ -1070,7 +1089,7 @@ async function routeRequest(request: Request, env: Env, ctx: ExecutionContext): 
         endpoints: {
           health: "/health",
           mcp: "/mcp/:projectId",
-          hooks: "/hooks/:projectId/{session-start|pre-edit|post-tool|stop}",
+          hooks: "/hooks/:projectId/{session-start|pre-edit|post-tool|stop|wake-check}",
           ws: "/ws/:projectId",
           api: "/api/:projectId/*"
         }

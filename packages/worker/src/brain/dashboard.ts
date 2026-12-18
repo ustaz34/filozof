@@ -74,6 +74,7 @@ export class ProjectBrainDO extends BrainLanding {
       alerts.open_questions = msgs.open_questions.map((q) => ({
         id: q.id,
         from_task_id: q.from_task_id,
+        ...(q.from_session_id ? { from_session_id: q.from_session_id } : {}),
         question: q.question
       }));
     }

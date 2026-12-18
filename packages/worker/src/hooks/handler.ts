@@ -1,6 +1,7 @@
 import {
   type AgentMessageRecord,
   agentEnvelopeOverheadBytes,
+  isSessionAddressLabel,
   sanitizeAgentText,
   wrapAgentContent,
   type ContractUpdateNotice,
@@ -108,8 +109,14 @@ function formatAgentMessagesContext(msgs: {
 }): string {
   const lines: string[] = [];
   for (const q of msgs.open_questions) {
+    // A sender without a task is already labelled `session:<id>`; otherwise add its session id,
+    // which is what ask_agent(to_session_id) needs to write back to that one session.
+    const fromSession =
+      q.from_session_id && !isSessionAddressLabel(q.from_task_id)
+        ? ` (oturum: ${sanitizeAgentText(q.from_session_id)})`
+        : "";
     lines.push(
-      `[GELEN SORU (${q.id}) — Gönderen: ${sanitizeAgentText(q.from_task_id)}] ${sanitizeAgentText(q.question)} (Yanıtlamak için reply_agent aracını çağır)`
+      `[GELEN SORU (${q.id}) — Gönderen: ${sanitizeAgentText(q.from_task_id)}${fromSession}] ${sanitizeAgentText(q.question)} (Yanıtlamak için reply_agent aracını çağır)`
     );
   }
   for (const a of msgs.answered_questions) {
@@ -158,6 +165,8 @@ interface HookPayload {
   raw_output?: string;
   /** Sent by the hook script after a Bash call: files whose content changed during that call. */
   changed_files?: unknown;
+  /** wake-check: the waker's cursor in worker time (ms); absent on its first poll. */
+  since?: number | null;
   tool_input?: HookToolInput;
   tool_response?: unknown;
 }
@@ -337,6 +346,7 @@ export async function handleHookRequest(
 
 const KNOWN_HOOK_ACTIONS = new Set([
   "session-start",
+  "wake-check",
   "subagent-start",
   "pre-edit",
   "post-tool",
@@ -348,7 +358,8 @@ const KNOWN_HOOK_ACTIONS = new Set([
 function sessionIdentityLines(sessionId: string, taskId: string | null | undefined): string[] {
   return [
     `Bu oturumun AgentBrain kimliği: session_id="${sanitizeAgentText(sessionId)}"${taskId ? `, task_id="${sanitizeAgentText(taskId)}"` : ""}.`,
-    "AgentBrain MCP araçları (claim_symbols, memory_save, save_handoff, resume_task, release_claims, override_claim, report_dead_end, ask_agent, wait_for_wake …) bu session_id değerini `session_id` (resume_task'ta `new_session_id`) parametresi olarak bekler; hook'lar aynı kimliği kullanır."
+    "AgentBrain MCP araçları (claim_symbols, memory_save, save_handoff, resume_task, release_claims, override_claim, report_dead_end, ask_agent, wait_for_wake …) bu session_id değerini `session_id` (resume_task'ta `new_session_id`) parametresi olarak bekler; hook'lar aynı kimliği kullanır.",
+    "Başka bir oturuma kısa soru göndermek için ask_agent(to_session_id=<oturum kimliği>) kullan (kimlikleri list_sessions verir); göreve yazmak için to_task_id."
   ];
 }
 
@@ -455,6 +466,19 @@ async function dispatchHook(
       recent_decisions: reg.recent_decisions,
       ...contextOutput(hookAction, additionalContext)
     });
+  }
+
+  // 1b. wake-check: the idle-session waker's poll (agent-brain-wake.mjs, Stop + asyncRewake).
+  // Read-only and cheap by design: it never consumes a message and never touches the heartbeat
+  // (a waker polling must not keep a dead session looking alive).
+  if (hookAction === "wake-check") {
+    const signals = await stub.peekWakeSignals({
+      projectId,
+      session_id: sessionId,
+      task_id: taskId,
+      since: typeof body.since === "number" ? body.since : null
+    });
+    return Response.json(signals);
   }
 
   // 2. PreToolUse (Edit/Write/MultiEdit/NotebookEdit): one DO RPC (#50).

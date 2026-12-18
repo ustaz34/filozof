@@ -47,6 +47,7 @@ import {
 } from "./claude-config.js";
 import { fetchHandoffPatch } from "./handoff-patch.js";
 import { AGENT_BRAIN_HOOK_SCRIPT, HOOK_SCRIPT_REL_PATH, agentBrainHooksConfig } from "./hook-script.js";
+import { AGENT_BRAIN_WAKE_SCRIPT, WAKE_SCRIPT_REL_PATH } from "./wake-script.js";
 import {
   type BeyinTaskCandidate,
   defaultBeyinDir,
@@ -485,6 +486,8 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   const hookScriptPath = path.join(cwd, HOOK_SCRIPT_REL_PATH);
   fs.mkdirSync(path.dirname(hookScriptPath), { recursive: true });
   fs.writeFileSync(hookScriptPath, AGENT_BRAIN_HOOK_SCRIPT, "utf8");
+  // Idle-session waker (Stop + asyncRewake): see wake-script.ts.
+  fs.writeFileSync(path.join(cwd, WAKE_SCRIPT_REL_PATH), AGENT_BRAIN_WAKE_SCRIPT, "utf8");
   fs.writeFileSync(
     claudeSettingsPath,
     JSON.stringify(mergedSettings, null, 2) + "\n",
@@ -514,6 +517,7 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   console.log(`  - ${agentBrainPath} (${config.lanes.map((l) => `${l.id}:${l.mode}`).join(", ")})`);
   console.log(`  - ${path.join(cwd, ".mcp.json")}`);
   console.log(`  - ${path.join(claudeDir, "settings.json")}`);
+  console.log(`  - ${path.join(cwd, WAKE_SCRIPT_REL_PATH)} (boştaki oturumu mesaj gelince uyandırır; kapatmak için AGENT_BRAIN_WAKE=0)`);
   for (const rf of updatedRuleFiles) {
     console.log(`  - ${rf} (yönetilen AgentBrain kural bloğu)`);
   }
@@ -1859,6 +1863,27 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
           warn(".claude/settings.json", `AgentBrain kancaları eksik (${commandEvents.join(", ")}); 'agent-brain init' ile güncelleyin`);
         } else {
           pass(".claude/settings.json", `AgentBrain komut kancaları: ${commandEvents.join(", ")}`);
+        }
+        // Idle-session waker: a Stop command hook with asyncRewake plus its script.
+        const stopGroups = Array.isArray(settingsHooks.Stop) ? settingsHooks.Stop : [];
+        const wakeHookInstalled = stopGroups.some(
+          (g) =>
+            Array.isArray(g?.hooks) &&
+            g.hooks.some(
+              (h) =>
+                isAgentBrainHook(h) &&
+                (h as { asyncRewake?: boolean }).asyncRewake === true &&
+                JSON.stringify((h as { args?: unknown }).args ?? []).includes("agent-brain-wake.mjs")
+            )
+        );
+        if (!wakeHookInstalled) {
+          warn("Uyandırıcı", "Stop kancasında asyncRewake uyandırıcısı yok: boştaki oturuma gelen soru bir sonraki araç adımına kadar beklemez; 'agent-brain init' ile ekleyin");
+        } else if (!fs.existsSync(path.join(cwd, WAKE_SCRIPT_REL_PATH))) {
+          fail("Uyandırıcı", `${WAKE_SCRIPT_REL_PATH} bulunamadı ('agent-brain init' yeniden yazar)`);
+        } else if (process.env.AGENT_BRAIN_WAKE === "0") {
+          warn("Uyandırıcı", "AGENT_BRAIN_WAKE=0: uyandırıcı bu ortamda kapalı");
+        } else {
+          pass("Uyandırıcı", "Stop + asyncRewake kurulu (kapatmak için AGENT_BRAIN_WAKE=0)");
         }
       } else if (hasUrlMatch && hasEnvAllow) {
         warn(

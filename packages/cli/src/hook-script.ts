@@ -16,6 +16,8 @@
 // The program is plain Node (>= 18: global fetch, AbortSignal.timeout) with no dependencies.
 // It must not contain the two-character sequence dollar + open brace (embedded in String.raw).
 
+import { agentBrainWakeHook } from "./wake-script.js";
+
 export const HOOK_SCRIPT_REL_PATH = ".claude/hooks/agent-brain-hook.mjs";
 
 /** Per-event timeouts in seconds, written into .claude/settings.json (`timeout`, #38). */
@@ -522,7 +524,9 @@ export function agentBrainHooksConfig(): Record<string, unknown[]> {
     SubagentStart: [group("subagent-start")],
     PreToolUse: [group("pre-edit", "Edit|MultiEdit|Write|NotebookEdit"), group("pre-bash", "Bash")],
     PostToolUse: [group("post-tool", "Edit|MultiEdit|Write|NotebookEdit|Bash")],
-    Stop: [group("stop")],
+    // Two Stop hooks: the synchronous turn-end heartbeat, and the idle-session waker that keeps
+    // polling in the background (asyncRewake; see wake-script.ts).
+    Stop: [group("stop"), { hooks: [agentBrainWakeHook()] }],
     SubagentStop: [group("subagent-stop")],
     SessionEnd: [group("session-end")]
   };

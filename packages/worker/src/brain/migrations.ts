@@ -175,6 +175,22 @@ export const SCHEMA_MIGRATIONS: SchemaMigration[] = [
         "UPDATE dynamic_extensions SET approved_body = schema_or_body, approved_at = updated_at WHERE review_status = 'approved' AND approved_body IS NULL"
       );
     }
+  },
+  {
+    version: 13,
+    name: "agent_messages_session_addressing",
+    // ask_agent can address ONE SESSION (most sessions have no task) and a session without a task
+    // can ask; the idle-session waker polls these tables every ~20 s, so every lookup it makes is
+    // indexed: unread messages per session, answers per asking session, and board events per
+    // target scope. The columns are added here, not in BRAIN_SQLITE_SCHEMA: an existing Durable
+    // Object runs that CREATE TABLE IF NOT EXISTS (without the columns) before any migration.
+    up: ({ sql, ensureCol }) => {
+      ensureCol("agent_messages", "from_session_id", "TEXT");
+      ensureCol("agent_messages", "to_session_id", "TEXT");
+      sql.exec("CREATE INDEX IF NOT EXISTS idx_agent_messages_to_session ON agent_messages(to_session_id, status)");
+      sql.exec("CREATE INDEX IF NOT EXISTS idx_agent_messages_from_session ON agent_messages(from_session_id, status)");
+      sql.exec("CREATE INDEX IF NOT EXISTS idx_events_scope_created ON events(target_scope, created_at)");
+    }
   }
 ];
 

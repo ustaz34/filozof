@@ -65,7 +65,7 @@ const AGENT_BRAIN_HOOK_URL = new RegExp(`/hooks/[^/]+/(${AGENT_BRAIN_HOOK_ENDPOI
 
 /**
  * Daha önce `agent-brain init` tarafından eklenmiş bir kanca mı? Yeni komut kancası
- * (`node …/.claude/hooks/agent-brain-hook.mjs <olay>`) ya da eski HTTP kancası (Worker URL'si
+ * (`node …/.claude/hooks/agent-brain-hook.mjs <olay>`, uyandırıcı `…/agent-brain-wake.mjs`) ya da eski HTTP kancası (Worker URL'si
  * değişmiş olsa da tanınır); ikisi de yeniden init'te çıkarılıp güncel grupla değiştirilir.
  */
 export function isAgentBrainHook(hook: unknown): boolean {
@@ -73,7 +73,7 @@ export function isAgentBrainHook(hook: unknown): boolean {
     const parts = [hook.command, ...(Array.isArray(hook.args) ? hook.args : [])].filter(
       (v): v is string => typeof v === "string"
     );
-    return parts.some((p) => p.includes("agent-brain-hook.mjs"));
+    return parts.some((p) => p.includes("agent-brain-hook.mjs") || p.includes("agent-brain-wake.mjs"));
   }
   if (!isObject(hook) || hook.type !== "http" || typeof hook.url !== "string") return false;
   if (!AGENT_BRAIN_HOOK_URL.test(hook.url)) return false;

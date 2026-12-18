@@ -10,6 +10,7 @@ import {
   type PreEditDecision,
   type RadarSummary,
   type SessionEnvironment,
+  type SessionListItem,
   type SessionRecord,
   type SymbolClaim,
   type TaskStatus,
@@ -134,6 +135,49 @@ export class BrainSessions extends BrainBase {
       code_map_sha: this.getMeta("code_map_sha"),
       generated_at: now
     };
+  }
+
+  /**
+   * Registered sessions with the ids ask_agent(to_session_id) needs. Unlike the radar (which lists
+   * only 'active' sessions) this keeps 'idle' ones: a session waiting for its user between turns
+   * turns 'idle' after one lease TTL without a heartbeat, and it can still be written to (the
+   * message reaches it on its next step, or at once when its waker runs). Newest heartbeat first;
+   * sub-agent sessions (`<session>~<agent>`) are left out unless asked for.
+   */
+  async listSessions(input?: {
+    projectId?: string;
+    status?: "active" | "idle" | "all";
+    include_subagents?: boolean;
+    limit?: number;
+  }): Promise<{ now: number; count: number; lease_ttl_sec: number; sessions: SessionListItem[] }> {
+    if (input?.projectId) this.ensureProjectId(input.projectId);
+    const now = Date.now();
+    const limit = Math.min(Math.max(Math.trunc(input?.limit ?? 30), 1), 100);
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (input?.status === "active" || input?.status === "idle") {
+      where.push("status = ?");
+      params.push(input.status);
+    }
+    if (!input?.include_subagents) where.push("session_id NOT LIKE '%~%'");
+    const rows = this.ctx.storage.sql
+      .exec<SessionRecord>(
+        `SELECT * FROM sessions ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY last_heartbeat DESC LIMIT ?`,
+        ...params,
+        limit
+      )
+      .toArray();
+    const sessions: SessionListItem[] = rows.map((r) => ({
+      session_id: r.session_id,
+      task_id: r.task_id,
+      machine_label: r.machine_label,
+      branch: r.branch,
+      environment: r.environment,
+      status: r.status,
+      last_heartbeat: r.last_heartbeat,
+      heartbeat_age_sec: Math.max(0, Math.round((now - r.last_heartbeat) / 1000))
+    }));
+    return { now, count: sessions.length, lease_ttl_sec: Math.round(this.getLeaseTtlMs() / 1000), sessions };
   }
 
   /** Unfinished tasks without a live owner (see RadarSummary.open_tasks). */
