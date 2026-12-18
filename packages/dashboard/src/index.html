@@ -13,15 +13,13 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div class="ambient-glow" aria-hidden="true"></div>
-
     <div class="app-frame">
-      <!-- SIDEBAR -->
+      <!-- SIDEBAR (Claude.ai style calm left rail) -->
       <aside class="sidebar">
         <div class="sidebar-top">
           <div class="brand-row">
             <div class="brand-mark" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
                 <path
                   d="M12 2.5V21.5M2.5 12H21.5M5.3 5.3L18.7 18.7M18.7 5.3L5.3 18.7"
                   stroke="currentColor"
@@ -36,36 +34,94 @@
             </div>
           </div>
 
+          <div class="nav-group-label">Çalışma Alanı</div>
           <nav class="side-nav tab-bar" role="tablist" aria-label="Görünümler">
-            <button type="button" class="tab-btn active" data-tab="telemetry">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6" />
-                <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6" />
-                <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6" />
-                <rect x="14" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6" />
+            <button
+              type="button"
+              class="tab-btn active"
+              data-tab="telemetry"
+              data-title="Genel Bakış"
+              data-subtitle="Aktif ajan oturumları, iniş kuyruğu ve canlı olay akışı."
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="3" y="3" width="7.5" height="7.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+                <rect x="13.5" y="3" width="7.5" height="7.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+                <rect x="3" y="13.5" width="7.5" height="7.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+                <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2" stroke="currentColor" stroke-width="1.5" />
               </svg>
               <span>Genel Bakış</span>
+              <span id="nav-count-sessions" class="nav-pill">0</span>
             </button>
-            <button type="button" class="tab-btn" data-tab="graph">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <circle cx="6" cy="12" r="2.5" stroke="currentColor" stroke-width="1.6" />
-                <circle cx="18" cy="6" r="2.5" stroke="currentColor" stroke-width="1.6" />
-                <circle cx="18" cy="18" r="2.5" stroke="currentColor" stroke-width="1.6" />
+
+            <button
+              type="button"
+              class="tab-btn"
+              data-tab="memory"
+              data-title="Ortak Hafıza"
+              data-subtitle="Tüm ajanların paylaştığı mimari kararlar, sözleşmeler ve tuzak notları."
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v15H6.5A2.5 2.5 0 0 0 4 21.5V6.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                <path d="M8 8.5h8M8 12h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <span>Ortak Hafıza</span>
+              <span id="nav-count-memory" class="nav-pill">0</span>
+            </button>
+
+            <button
+              type="button"
+              class="tab-btn"
+              data-tab="coordination"
+              data-title="Sözleşmeler & Görevler"
+              data-subtitle="Paralel çalışma sözleşmeleri, kalıcı görev devirleri ve sembol radarı."
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              </svg>
+              <span>Sözleşmeler &amp; Görevler</span>
+              <span id="nav-count-coord" class="nav-pill">0</span>
+            </button>
+
+            <button
+              type="button"
+              class="tab-btn"
+              data-tab="graph"
+              data-title="Canlı Harita"
+              data-subtitle="Oturumlar, sözleşmeler, dosyalar ve bağımlılıkların etkileşimli grafiği."
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="6" cy="12" r="2.5" stroke="currentColor" stroke-width="1.5" />
+                <circle cx="18" cy="6" r="2.5" stroke="currentColor" stroke-width="1.5" />
+                <circle cx="18" cy="18" r="2.5" stroke="currentColor" stroke-width="1.5" />
                 <path d="M8.3 10.9L15.7 7.1M8.3 13.1L15.7 16.9" stroke="currentColor" stroke-width="1.5" />
               </svg>
               <span>Canlı Harita</span>
             </button>
-            <button type="button" class="tab-btn" data-tab="evolution">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M12 3L19 7V13C19 17.2 15.9 20.1 12 21C8.1 20.1 5 17.2 5 13V7L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                <path d="M9.5 12.5L11.2 14.2L14.8 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+
+            <button
+              type="button"
+              class="tab-btn"
+              data-tab="evolution"
+              data-title="Öz-Evrim & Bağışıklık"
+              data-subtitle="Onay bekleyen çekirdek önerileri, uzantılar, dead-end kayıtları ve ajan soruları."
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 3L19 7V13C19 17.2 15.9 20.1 12 21C8.1 20.1 5 17.2 5 13V7L12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                <path d="M9.5 12.5L11.2 14.2L14.8 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
               <span>Öz-Evrim &amp; Bağışıklık</span>
+              <span id="nav-count-evo" class="nav-pill">0</span>
             </button>
           </nav>
+        </div>
 
-          <form id="connect-form" class="connect-card">
-            <div class="connect-title">Bağlantı</div>
+        <!-- BOTTOM CONNECTION & PROJECT SWITCHER -->
+        <div class="sidebar-bottom">
+          <form id="connect-form" class="connect-drawer">
+            <div class="connect-head">
+              <span>Proje Bağlantısı</span>
+              <button type="button" id="connect-close-btn" class="icon-btn" title="Kapat" aria-label="Kapat">×</button>
+            </div>
             <div class="field">
               <label for="project-input">Proje Kimliği</label>
               <input id="project-input" type="text" placeholder="loop" required />
@@ -74,186 +130,186 @@
               <label for="token-input">Yönetici Anahtarı</label>
               <input id="token-input" type="password" placeholder="DASHBOARD_TOKEN" required />
             </div>
-            <div class="connect-actions">
-              <button type="submit" class="btn btn-primary">Bağlan</button>
-              <button type="button" id="refresh-btn" class="btn">Yenile</button>
-            </div>
+            <button type="submit" class="btn btn-primary btn-full">Bağlan</button>
           </form>
-        </div>
 
-        <div class="sidebar-footer">
-          <div class="beacon-row">
-            <span id="ws-dot" class="ws-dot" data-state="offline"></span>
-            <span id="ws-status" class="status-text">OFFLINE</span>
-            <span id="last-sync" class="sync-time mono">--:--:--</span>
-          </div>
-          <div class="sha-row">
-            <span class="muted">main</span>
-            <span id="main-sha" class="mono sha-val">--------</span>
+          <div class="project-pill">
+            <div class="project-pill-top">
+              <div class="beacon-row">
+                <span id="ws-dot" class="ws-dot" data-state="offline"></span>
+                <strong id="active-project-label" class="project-name">Bağlı değil</strong>
+              </div>
+              <div class="pill-actions">
+                <button type="button" id="refresh-btn" class="icon-btn" title="Yenile" aria-label="Yenile">↻</button>
+                <button type="button" id="connect-toggle-btn" class="icon-btn" title="Bağlantı Ayarları" aria-label="Bağlantı Ayarları">⚙</button>
+              </div>
+            </div>
+            <div class="project-pill-meta">
+              <span id="ws-status" class="mono">OFFLINE</span>
+              <span class="dot-sep">·</span>
+              <span id="main-sha" class="mono">--------</span>
+              <span id="last-sync" class="sync-time mono">--:--:--</span>
+            </div>
           </div>
         </div>
       </aside>
 
       <!-- MAIN WORKSPACE -->
       <div class="workspace">
-        <section class="kpi-grid" aria-label="Özet Göstergeler">
-          <div class="kpi-box">
-            <span class="kpi-label">Aktif Oturumlar</span>
-            <strong id="kpi-sessions" class="kpi-num">0</strong>
+        <header class="page-header">
+          <div>
+            <h2 id="page-title">Genel Bakış</h2>
+            <p id="page-subtitle" class="page-sub">Aktif ajan oturumları, iniş kuyruğu ve canlı olay akışı.</p>
           </div>
-          <div class="kpi-box">
-            <span class="kpi-label">Sembol Radarı</span>
-            <strong id="kpi-claims" class="kpi-num">0</strong>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">İniş Kuyruğu</span>
-            <strong id="kpi-queue" class="kpi-num">0</strong>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">Aktif Hafıza</span>
-            <strong id="kpi-memories" class="kpi-num">0</strong>
-          </div>
-        </section>
+        </header>
 
-        <!-- TAB 1: TELEMETRY -->
-        <main id="tab-telemetry" class="blueprint-grid tab-panel active">
-          <!-- LEFT COLUMN -->
-          <section class="panel">
-            <div class="panel-head">
-              <h2>Aktif Oturumlar &amp; Sembol Radarı</h2>
-              <span class="meta-pill">Canlı</span>
+        <!-- TAB 1: OVERVIEW (Calm, focused live pulse) -->
+        <main id="tab-telemetry" class="view-stack tab-panel active">
+          <section class="kpi-grid" aria-label="Özet Göstergeler">
+            <div class="kpi-box">
+              <span class="kpi-label">Aktif Oturumlar</span>
+              <strong id="kpi-sessions" class="kpi-num">0</strong>
             </div>
-
-            <div class="subhead">Oturumlar</div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Oturum</th>
-                    <th>Ortam</th>
-                    <th>Dal</th>
-                    <th>Görev</th>
-                    <th>Durum</th>
-                  </tr>
-                </thead>
-                <tbody id="sessions-tbody">
-                  <tr><td colspan="5" class="muted">Bağlantı bekleniyor...</td></tr>
-                </tbody>
-              </table>
+            <div class="kpi-box">
+              <span class="kpi-label">Sembol Radarı</span>
+              <strong id="kpi-claims" class="kpi-num">0</strong>
             </div>
-
-            <div class="subhead">Sembol Bildirimleri</div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Seviye</th>
-                    <th>Dosya &amp; Sembol</th>
-                    <th>Oturum</th>
-                    <th>Niyet</th>
-                  </tr>
-                </thead>
-                <tbody id="claims-tbody">
-                  <tr><td colspan="4" class="muted">Aktif sembol bildirimi yok.</td></tr>
-                </tbody>
-              </table>
+            <div class="kpi-box">
+              <span class="kpi-label">İniş Kuyruğu</span>
+              <strong id="kpi-queue" class="kpi-num">0</strong>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">Aktif Hafıza</span>
+              <strong id="kpi-memories" class="kpi-num">0</strong>
             </div>
           </section>
 
-          <!-- RIGHT COLUMN -->
+          <div class="split-main">
+            <div class="col-stack">
+              <section class="panel">
+                <div class="panel-head">
+                  <h3>Aktif Oturumlar</h3>
+                  <span class="meta-pill">Canlı</span>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Oturum</th>
+                        <th>Ortam</th>
+                        <th>Dal</th>
+                        <th>Görev</th>
+                        <th>Durum</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sessions-tbody">
+                      <tr><td colspan="5" class="muted">Bağlantı bekleniyor...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-head">
+                  <h3>Paralel İniş Kuyruğu</h3>
+                  <span class="meta-pill">Trunk-Based</span>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Şerit</th>
+                        <th>Durum</th>
+                        <th>Oturum</th>
+                        <th>Base → Landed</th>
+                      </tr>
+                    </thead>
+                    <tbody id="queue-tbody">
+                      <tr><td colspan="4" class="muted">Kuyruk boş.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <section class="panel panel-tall">
+              <div class="panel-head">
+                <h3>Canlı Olay Akışı</h3>
+                <span class="meta-pill">Yayın</span>
+              </div>
+
+              <form id="event-form" class="composer-box">
+                <div class="composer-row">
+                  <select id="evt-type" aria-label="Olay Türü">
+                    <option value="INFO">INFO</option>
+                    <option value="INTERFACE_CHANGED">INTERFACE_CHANGED</option>
+                    <option value="CONTRACT_UPDATED">CONTRACT_UPDATED</option>
+                    <option value="DEPENDENCY_READY">DEPENDENCY_READY</option>
+                    <option value="BLOCKED">BLOCKED</option>
+                    <option value="HANDOFF">HANDOFF</option>
+                    <option value="LANDED">LANDED</option>
+                  </select>
+                  <input id="evt-scope" type="text" value="all" placeholder="hedef" />
+                </div>
+                <div class="composer-row">
+                  <input id="evt-summary" type="text" placeholder="Tüm ajanlara canlı mesaj veya olay yayınla..." required />
+                  <button type="submit" class="btn btn-primary">Yayınla</button>
+                </div>
+              </form>
+
+              <div id="events-list" class="stack-list stack-list-tall">
+                <div class="muted pad">Henüz olay yok.</div>
+              </div>
+            </section>
+          </div>
+        </main>
+
+        <!-- TAB 2: MEMORY VAULT (Dedicated Claude-like reading & search view) -->
+        <section id="tab-memory" class="view-narrow tab-panel">
           <section class="panel">
             <div class="panel-head">
-              <h2>İniş Kuyruğu &amp; Devir Kasası</h2>
-              <span class="meta-pill">Trunk-Based</span>
-            </div>
-
-            <div class="subhead">Paralel İniş Kuyruğu</div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Şerit</th>
-                    <th>Durum</th>
-                    <th>Oturum</th>
-                    <th>Base → Landed</th>
-                  </tr>
-                </thead>
-                <tbody id="queue-tbody">
-                  <tr><td colspan="4" class="muted">Kuyruk boş.</td></tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div class="subhead">Kalıcı Görevler &amp; Handoff</div>
-            <div id="tasks-list" class="stack-list">
-              <div class="muted pad">Kayıtlı görev yok.</div>
-            </div>
-          </section>
-
-          <!-- BOTTOM LEFT: MEMORY MANAGEMENT -->
-          <section class="panel">
-            <div class="panel-head">
-              <h2>Ortak Hafıza</h2>
+              <h3>Yeni Kural veya Karar Ekle</h3>
               <span class="meta-pill">Vectorize + SQLite</span>
             </div>
-
-            <form id="memory-form" class="inline-form">
-              <select id="mem-category" aria-label="Kategori">
-                <option value="architecture">architecture</option>
-                <option value="contract">contract</option>
-                <option value="pitfall">pitfall</option>
-                <option value="convention">convention</option>
-              </select>
-              <input id="mem-scope" type="text" value="global" placeholder="kapsam (ör. global, apps/web)" />
-              <input id="mem-content" type="text" placeholder="Yeni mimari karar, sözleşme veya tuzak notu..." required />
-              <button type="submit" class="btn btn-primary">Kaydet</button>
+            <form id="memory-form" class="composer-box">
+              <div class="composer-row">
+                <select id="mem-category" aria-label="Kategori">
+                  <option value="architecture">architecture</option>
+                  <option value="contract">contract</option>
+                  <option value="pitfall">pitfall</option>
+                  <option value="convention">convention</option>
+                </select>
+                <input id="mem-scope" type="text" value="global" placeholder="kapsam (ör. global, apps/web)" />
+              </div>
+              <div class="composer-row">
+                <input id="mem-content" type="text" placeholder="Tüm ajanların bilmesi gereken mimari karar, sözleşme veya tuzak..." required />
+                <button type="submit" class="btn btn-primary">Kaydet</button>
+              </div>
             </form>
+          </section>
 
-            <div class="search-bar">
-              <input id="mem-search-input" type="text" placeholder="Anlamsal veya anahtar kelime arama..." />
-              <button type="button" id="mem-search-btn" class="btn">Ara</button>
-              <button type="button" id="mem-clear-btn" class="btn">Tümü</button>
+          <section class="panel">
+            <div class="panel-head">
+              <h3>Kayıtlı Hafıza</h3>
+              <div class="search-inline">
+                <input id="mem-search-input" type="text" placeholder="Anlamsal veya anahtar kelime ara..." />
+                <button type="button" id="mem-search-btn" class="btn">Ara</button>
+                <button type="button" id="mem-clear-btn" class="btn">Tümü</button>
+              </div>
             </div>
-
-            <div id="memory-list" class="stack-list">
+            <div id="memory-list" class="stack-list stack-list-full">
               <div class="muted pad">Hafıza kaydı yok.</div>
             </div>
           </section>
+        </section>
 
-          <!-- BOTTOM RIGHT: LIVE EVENT STREAM -->
+        <!-- TAB 3: COORDINATION (Contracts, Tasks & Symbol Claims) -->
+        <section id="tab-coordination" class="view-stack tab-panel">
           <section class="panel">
             <div class="panel-head">
-              <h2>Canlı Olay Akışı</h2>
-              <span class="meta-pill">Yayın</span>
-            </div>
-
-            <form id="event-form" class="inline-form">
-              <select id="evt-type" aria-label="Olay Türü">
-                <option value="INFO">INFO</option>
-                <option value="INTERFACE_CHANGED">INTERFACE_CHANGED</option>
-                <option value="CONTRACT_UPDATED">CONTRACT_UPDATED</option>
-                <option value="DEPENDENCY_READY">DEPENDENCY_READY</option>
-                <option value="BLOCKED">BLOCKED</option>
-                <option value="HANDOFF">HANDOFF</option>
-                <option value="LANDED">LANDED</option>
-              </select>
-              <input id="evt-scope" type="text" value="all" placeholder="hedef kapsam" />
-              <input id="evt-summary" type="text" placeholder="Tüm ajanlara canlı olay yayınla..." required />
-              <button type="submit" class="btn btn-primary">Yayınla</button>
-            </form>
-
-            <div id="events-list" class="stack-list">
-              <div class="muted pad">Henüz olay yok.</div>
-            </div>
-          </section>
-
-          <!-- FULL WIDTH: CONTRACTS & DEPENDENCIES -->
-          <section class="panel panel-wide">
-            <div class="panel-head">
-              <h2>Sözleşmeler &amp; Bağımlılıklar</h2>
+              <h3>Sözleşmeler &amp; Bağımlılıklar</h3>
               <span id="contracts-count" class="meta-pill">0 sözleşme</span>
             </div>
-
             <div class="table-wrap">
               <table>
                 <thead>
@@ -273,22 +329,56 @@
               </table>
             </div>
           </section>
-        </main>
 
-        <!-- TAB 2: LIVE SVG GRAPH -->
+          <div class="two-col">
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Sembol Radarı</h3>
+                <span class="meta-pill">Anlık Sahiplik</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Seviye</th>
+                      <th>Dosya &amp; Sembol</th>
+                      <th>Oturum</th>
+                      <th>Niyet</th>
+                    </tr>
+                  </thead>
+                  <tbody id="claims-tbody">
+                    <tr><td colspan="4" class="muted">Aktif sembol bildirimi yok.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Kalıcı Görevler &amp; Devir</h3>
+                <span class="meta-pill">Handoff</span>
+              </div>
+              <div id="tasks-list" class="stack-list stack-list-tall">
+                <div class="muted pad">Kayıtlı görev yok.</div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- TAB 4: LIVE SVG GRAPH -->
         <section id="tab-graph" class="graph-layout tab-panel">
           <div class="panel">
             <div class="panel-head">
-              <h2>Canlı Bağlantı Haritası</h2>
+              <h3>Bağlantı Grafiği</h3>
               <span id="graph-stats" class="meta-pill mono">0 düğüm / 0 kenar</span>
             </div>
             <div class="graph-canvas-wrap">
-              <svg id="live-graph-svg" viewBox="0 0 960 540" preserveAspectRatio="xMidYMid meet"></svg>
+              <svg id="live-graph-svg" viewBox="0 0 960 560" preserveAspectRatio="xMidYMid meet"></svg>
             </div>
           </div>
           <aside class="panel">
             <div class="panel-head">
-              <h2>Düğüm Detayı</h2>
+              <h3>Düğüm Detayı</h3>
               <span class="meta-pill">Seçim</span>
             </div>
             <div id="graph-detail" class="pad stack-list">
@@ -297,35 +387,50 @@
           </aside>
         </section>
 
-        <!-- TAB 3: SELF-EVOLUTION, IMMUNITY & AGENT Q&A -->
-        <section id="tab-evolution" class="blueprint-grid tab-panel">
-          <div class="panel">
-            <div class="panel-head">
-              <h2>Öz-Evrim Önerileri</h2>
-              <span id="proposals-count" class="meta-pill">0 öneri</span>
-            </div>
-            <div id="proposals-list" class="stack-list">
-              <div class="muted pad">Kayıtlı çekirdek geliştirme önerisi yok.</div>
-            </div>
+        <!-- TAB 5: SELF-EVOLUTION, IMMUNITY & AGENT Q&A -->
+        <section id="tab-evolution" class="two-col tab-panel">
+          <div class="col-stack">
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Öz-Evrim Önerileri</h3>
+                <span id="proposals-count" class="meta-pill">0 öneri</span>
+              </div>
+              <div id="proposals-list" class="stack-list stack-list-tall">
+                <div class="muted pad">Kayıtlı çekirdek geliştirme önerisi yok.</div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Çalışma Zamanı Uzantıları</h3>
+                <span class="meta-pill">İnsan Onaylı</span>
+              </div>
+              <div id="extensions-list" class="stack-list">
+                <div class="muted pad">Kayıtlı dinamik uzantı yok.</div>
+              </div>
+            </section>
           </div>
 
-          <div class="panel">
-            <div class="panel-head">
-              <h2>Filo Bağışıklığı &amp; Soru Hattı</h2>
-              <span class="meta-pill">Canlı</span>
-            </div>
-            <div class="subhead">Aktif Dead-End Kayıtları</div>
-            <div id="dead-ends-list" class="stack-list">
-              <div class="muted pad">Aktif dead-end bildirimi yok.</div>
-            </div>
-            <div class="subhead">Ajanlar Arası Sorular</div>
-            <div id="messages-list" class="stack-list">
-              <div class="muted pad">Henüz ajanlar arası soru yok.</div>
-            </div>
-            <div class="subhead">Çalışma Zamanı Uzantıları</div>
-            <div id="extensions-list" class="stack-list">
-              <div class="muted pad">Kayıtlı dinamik uzantı yok.</div>
-            </div>
+          <div class="col-stack">
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Ajanlar Arası Sorular</h3>
+                <span class="meta-pill">ask_agent</span>
+              </div>
+              <div id="messages-list" class="stack-list">
+                <div class="muted pad">Henüz ajanlar arası soru yok.</div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h3>Filo Bağışıklığı (Dead-Ends)</h3>
+                <span class="meta-pill">Aktif Uyarılar</span>
+              </div>
+              <div id="dead-ends-list" class="stack-list">
+                <div class="muted pad">Aktif dead-end bildirimi yok.</div>
+              </div>
+            </section>
           </div>
         </section>
       </div>

@@ -42,7 +42,16 @@ const el = {
   proposalsList: document.getElementById("proposals-list"),
   deadEndsList: document.getElementById("dead-ends-list"),
   messagesList: document.getElementById("messages-list"),
-  extensionsList: document.getElementById("extensions-list")
+  extensionsList: document.getElementById("extensions-list"),
+  pageTitle: document.getElementById("page-title"),
+  pageSubtitle: document.getElementById("page-subtitle"),
+  activeProjectLabel: document.getElementById("active-project-label"),
+  connectToggleBtn: document.getElementById("connect-toggle-btn"),
+  connectCloseBtn: document.getElementById("connect-close-btn"),
+  navCountSessions: document.getElementById("nav-count-sessions"),
+  navCountMemory: document.getElementById("nav-count-memory"),
+  navCountCoord: document.getElementById("nav-count-coord"),
+  navCountEvo: document.getElementById("nav-count-evo")
 };
 
 let ws = null;
@@ -69,6 +78,13 @@ function getCreds() {
 function setWsState(online, label) {
   el.wsDot.dataset.state = online ? "online" : "offline";
   el.wsStatus.textContent = label;
+  const { projectId } = getCreds();
+  if (el.activeProjectLabel) {
+    el.activeProjectLabel.textContent = projectId || "Bağlı değil";
+  }
+  if (online && el.form) {
+    el.form.classList.add("is-collapsed");
+  }
 }
 
 async function apiFetch(method, subPath, body) {
@@ -102,6 +118,29 @@ function renderSnapshot(snap) {
   el.kpiClaims.textContent = String((snap.claims || []).length);
   el.kpiQueue.textContent = String(activeQueue.length);
   el.kpiMemories.textContent = String(activeMemories.length);
+
+  if (el.navCountSessions) {
+    el.navCountSessions.textContent = String(activeSessions.length);
+  }
+  if (el.navCountMemory) {
+    el.navCountMemory.textContent = String(activeMemories.length);
+  }
+  if (el.navCountCoord) {
+    el.navCountCoord.textContent = String(
+      (snap.contracts || []).length + (snap.tasks || []).length
+    );
+  }
+  if (el.navCountEvo) {
+    const evoCount =
+      (snap.upgrade_proposals || []).filter((p) => p.status === "proposed").length +
+      (snap.dead_ends || []).filter((d) => d.status === "active").length +
+      (snap.agent_messages || []).filter((m) => m.status === "open").length +
+      (snap.dynamic_extensions || []).filter(
+        (x) => x.kind !== "kv_state" && (x.review_status || "pending") === "pending"
+      ).length;
+    el.navCountEvo.textContent = String(evoCount);
+    el.navCountEvo.classList.toggle("has-alert", evoCount > 0);
+  }
 
   // Sessions
   if (!snap.sessions || snap.sessions.length === 0) {
@@ -695,8 +734,21 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.classList.add("active");
     const panel = document.getElementById(`tab-${tab}`);
     if (panel) panel.classList.add("active");
+    if (el.pageTitle) el.pageTitle.textContent = btn.getAttribute("data-title") || "Filozof";
+    if (el.pageSubtitle) el.pageSubtitle.textContent = btn.getAttribute("data-subtitle") || "";
   });
 });
+
+if (el.connectToggleBtn && el.form) {
+  el.connectToggleBtn.addEventListener("click", () => {
+    el.form.classList.toggle("is-collapsed");
+  });
+}
+if (el.connectCloseBtn && el.form) {
+  el.connectCloseBtn.addEventListener("click", () => {
+    el.form.classList.add("is-collapsed");
+  });
+}
 
 if (el.graphSvg) {
   el.graphSvg.addEventListener("click", (e) => {
