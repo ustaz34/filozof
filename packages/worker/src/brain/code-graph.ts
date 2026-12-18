@@ -20,8 +20,24 @@ import {
   VECTOR_INLINE_MAX_ITEMS,
   codeMapVectorCoverage,
   enqueueVectorDeletions,
+  isLowValuePath,
+  isTestPath,
   readCodeMapVectorPolicy
 } from "../memory/vector-queue.js";
+
+/**
+ * Ranking prior for code search: when nobody asked for tests or migrations/docs, the source file
+ * should come before its test and before the migration that mentions the same words (the test
+ * for "shopify webhook" otherwise beat the handler itself). A soft multiplier, not a filter: a test
+ * that is the only match still comes back.
+ */
+export function pathPrior(node: Pick<CodeNodeRecord, "node_type" | "path_or_name">, query: string): number {
+  if (node.node_type !== "file") return 1;
+  const q = query.toLowerCase();
+  if (isTestPath(node.path_or_name)) return /test|spec|sınama|sinama/.test(q) ? 1 : 0.8;
+  if (isLowValuePath(node.path_or_name)) return /migration|göç|goc|sql|doc|belge|arşiv|arsiv/.test(q) ? 1 : 0.9;
+  return 1;
+}
 
 /** Defaults for getImpactRadius (#28); callers may override per call. */
 export const IMPACT_HUB_DEGREE_THRESHOLD = 30;
@@ -446,7 +462,10 @@ export class BrainCodeGraph extends BrainWake {
     const best = Math.max(lists.length, 1) / (RRF_K + 1);
 
     const items = Array.from(fused.entries())
-      .map(([id, s]) => ({ node: rows.get(id)!, score: Math.round((s / best) * 1000) / 1000 }))
+      .map(([id, s]) => {
+        const node = rows.get(id)!;
+        return { node, score: Math.round((s / best) * pathPrior(node, input.query) * 1000) / 1000 };
+      })
       .sort((a, b) => b.score - a.score || b.node.updated_at - a.node.updated_at)
       .slice(0, limit)
       .map(({ node, score }) => {

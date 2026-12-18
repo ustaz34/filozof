@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { buildFtsPhrase, buildFtsQuery, reciprocalRankFusion } from "../src/memory/lexical.js";
+import { pathPrior } from "../src/brain/code-graph.js";
 import { FakeAi, FakeVectorize, injectVectorBindings, readRows } from "./helpers/fake-vector.js";
 
 function testConfig(projectId: string) {
@@ -27,6 +28,16 @@ describe("hybrid search: FTS5/BM25 + reciprocal rank fusion", () => {
     expect(buildFtsQuery("escrow_status")).toBe('"escrow"* OR "escr"* OR "status"* OR "stat"*');
     expect(buildFtsPhrase("escrow-transition")).toBe('"escrow transition"*');
     expect(buildFtsPhrase("tek")).toBeNull();
+  });
+
+  it("ranks the source file before its test and before migrations unless they were asked for", () => {
+    const f = (p: string) => ({ node_type: "file" as const, path_or_name: p });
+    expect(pathPrior(f("supabase/functions/shopify-webhook/index.ts"), "shopify webhook")).toBe(1);
+    expect(pathPrior(f("supabase/functions/shopify-webhook/index.test.ts"), "shopify webhook")).toBe(0.8);
+    expect(pathPrior(f("supabase/functions/shopify-webhook/index.test.ts"), "shopify webhook testi")).toBe(1);
+    expect(pathPrior(f("supabase/migrations/20261204_x.sql"), "hesap silme")).toBe(0.9);
+    expect(pathPrior(f("supabase/migrations/20261204_x.sql"), "hesap silme göçü")).toBe(1);
+    expect(pathPrior({ node_type: "flow", path_or_name: "veri-yasami" }, "x")).toBe(1);
   });
 
   it("fuses by rank: found by both lists beats found by one", () => {
