@@ -35,7 +35,7 @@ flowchart LR
 | `packages/shared` | Ortak TypeScript tipleri, `.agent-brain.json` ve `HandoffSnapshot` Zod şemaları, şerit sınıflandırıcı (`classifyChangedFiles`). |
 | `packages/worker` | Cloudflare Worker, `ProjectBrainDO` (SQLite + Alarms + WebSocket Hibernation), 30 Remote MCP aracı (`createMcpHandler` + `_brain_alerts` zarfı + `wait_for_wake`), HTTP Hooks, Claude Code Routines `/fire` uyandırıcı, Workers AI + Vectorize ortak hafıza & kod haritası. |
 | `packages/cli` | Evrensel CLI (`setup`, `init`, `doctor`, `worktree`, `status`, `index`, `handoff`, `resume`, `land`, `publish-skeleton`, `daemon`, `channel`, `wake-register`, `migrate-memory`, `migrate-tasks`, `config-sync`). |
-| `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" izleme, sıfır bağımlılıklı etkileşimli SVG Canlı Harita ve Öz-Evrim / Bağışıklık paneli. |
+| `packages/dashboard` | Hafif, canlı WebSocket "Mission Control" paneli (açık/koyu tema, Türkçe arayüz), sıfır bağımlılıklı etkileşimli SVG Canlı Harita ve Gelişim / Güvenlik paneli. Worker adresine `/?demo=1` ekleyince anahtar istemeden örnek veriyle açılır. |
 | `templates/` | Herhangi bir repoya kopyalanabilecek `.agent-brain.json`, `.mcp.json` ve `.claude/settings.json` şablonları. |
 
 ---
