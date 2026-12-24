@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Trunkmates dashboard</title>
+    <meta name="theme-color" content="#F6B72C" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#27313D" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/mark.svg" />
+    <link rel="preload" href="/bricolage.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <!-- data-view: the open tab. data-connection: none until the first snapshot has come. -->
+  <body data-view="overview" data-connection="none">
+    <header class="stage">
+      <div class="wrap topline">
+        <a class="brand" href="/"><img src="/mark.svg" alt="" width="40" height="40" /><span>Trunkmates</span></a>
+        <div class="version">v{{version}}</div>
+        <div class="connection">
+          <strong id="project-name"></strong>
+          <span id="ws-dot" data-state="offline"></span><span id="ws-status" role="status">Not connected</span>
+        </div>
+        <div class="controls">
+          <button type="button" id="lang-btn" title="Türkçe" aria-label="Türkçe">TR</button>
+          <button type="button" id="refresh-btn">Refresh</button>
+          <button type="button" id="connect-toggle-btn" aria-controls="connect-form">Connection</button>
+        </div>
+      </div>
+
+      <div class="wrap scene" id="scene">
+        <div data-for="overview">
+          <h1 id="headline">Connecting to the brain</h1>
+          <p id="subline"></p>
+        </div>
+        <h1 data-for="memory">What every agent reads before it starts</h1>
+        <h1 data-for="coordination">Who is on what, and what others may rely on</h1>
+        <h1 data-for="graph">Choose a box to see what the brain knows about it</h1>
+        <h1 data-for="evolution">What agents ask, and what waits for your word</h1>
+        <div class="herd" data-for="overview">
+          <svg id="herd-svg" aria-hidden="true"></svg>
+          <div class="commit" id="commit" title="The newest commit on the trunk"><i></i><span id="trunk-name">trunk</span><code id="main-sha"></code></div>
+        </div>
+      </div>
+
+      <form class="wrap connect" id="connect-form" hidden>
+        <div>
+          <h1>Connect to your brain</h1>
+          <p>The project id is in .agent-brain.json. The owner's key is the DASHBOARD_TOKEN you got when you set up the brain.</p>
+          <div class="fields">
+            <label>Project id<input id="project-input" type="text" placeholder="my-project" autocomplete="off" required /></label>
+            <label>Owner's key<input id="token-input" type="password" autocomplete="off" required /></label>
+            <button type="submit" class="btn">Connect</button>
+            <button type="button" id="connect-close-btn" class="quiet" hidden>Cancel</button>
+          </div>
+        </div>
+        <div class="herd"><svg id="lone-svg" aria-hidden="true"></svg></div>
+      </form>
+    </header>
+
+    <nav class="trunk" aria-label="Views">
+      <div class="wrap" role="tablist">
+        <button type="button" role="tab" id="to-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true">Overview</button>
+        <button type="button" role="tab" id="to-memory" data-tab="memory" aria-controls="tab-memory" aria-selected="false">Shared memory <b id="nav-memory"></b></button>
+        <button type="button" role="tab" id="to-coordination" data-tab="coordination" aria-controls="tab-coordination" aria-selected="false">Tasks and contracts <b id="nav-coordination"></b></button>
+        <button type="button" role="tab" id="to-graph" data-tab="graph" aria-controls="tab-graph" aria-selected="false">Live map</button>
+        <button type="button" role="tab" id="to-evolution" data-tab="evolution" aria-controls="tab-evolution" aria-selected="false">Questions and approvals <b id="nav-evolution" class="calls"></b></button>
+      </div>
+    </nav>
+
+    <main class="wrap">
+      <section id="tab-overview" class="view split" role="tabpanel" aria-labelledby="to-overview">
+        <div class="stack">
+          <section>
+            <h2>Sessions</h2>
+            <div class="sheet table" id="sessions"></div>
+          </section>
+          <section>
+            <h2>Landings</h2>
+            <div class="sheet" id="landings"></div>
+          </section>
+        </div>
+        <section>
+          <h2>Events</h2>
+          <div class="sheet">
+            <form id="event-form" class="composer">
+              <input id="evt-summary" type="text" placeholder="Tell all agents something" aria-label="Message" required />
+              <div class="line">
+                <select id="evt-type" aria-label="Event type">
+                  <option value="INFO">Note</option>
+                  <option value="INTERFACE_CHANGED">Interface changed</option>
+                  <option value="CONTRACT_UPDATED">Contract updated</option>
+                  <option value="DEPENDENCY_READY">Dependency ready</option>
+                  <option value="BLOCKED">Blocked</option>
+                  <option value="HANDOFF">Handoff</option>
+                  <option value="LANDED">Landed</option>
+                </select>
+                <input id="evt-scope" type="text" placeholder="everyone" aria-label="Who gets it" title="A lane or a session; empty for everyone" />
+                <button type="submit" class="btn">Send</button>
+              </div>
+            </form>
+            <div id="events" class="scroll"></div>
+          </div>
+        </section>
+      </section>
+
+      <section id="tab-memory" class="view split" role="tabpanel" aria-labelledby="to-memory" hidden>
+        <section>
+          <form id="memory-search" class="search">
+            <input id="mem-search-input" type="search" placeholder="Search by meaning or by word" aria-label="Search the memory" />
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div class="sheet" id="memories"></div>
+        </section>
+        <section>
+          <form id="memory-form" class="sheet composer">
+            <h2>Add a memory</h2>
+            <label>What every agent should know<textarea id="mem-content" rows="5" required></textarea></label>
+            <label>Kind<select id="mem-category">
+                <option value="architecture">Architecture</option>
+                <option value="contract">Contract</option>
+                <option value="pitfall">Pitfall</option>
+                <option value="convention">Convention</option>
+              </select></label>
+            <label>Where it holds<input id="mem-scope" type="text" placeholder="everywhere" title="A folder such as apps/web; empty for the whole project" /></label>
+            <button type="submit" class="btn">Save</button>
+          </form>
+        </section>
+      </section>
+
+      <section id="tab-coordination" class="view" role="tabpanel" aria-labelledby="to-coordination" hidden>
+        <div class="split">
+          <section>
+            <h2>Tasks</h2>
+            <div class="sheet scroll tall" id="tasks"></div>
+          </section>
+          <section>
+            <h2>Symbols held right now</h2>
+            <div class="sheet scroll tall" id="claims"></div>
+          </section>
+        </div>
+        <section>
+          <h2>Contracts</h2>
+          <div class="sheet table" id="contracts"></div>
+        </section>
+      </section>
+
+      <section id="tab-graph" class="view" role="tabpanel" aria-labelledby="to-graph" hidden>
+        <div class="split wide">
+          <div class="sheet graph"><svg id="live-graph-svg" role="group" aria-label="Live map"></svg></div>
+          <aside class="sheet detail" id="graph-detail" aria-live="polite"><p class="empty">Nothing is chosen yet.</p></aside>
+        </div>
+      </section>
+
+      <section id="tab-evolution" class="view" role="tabpanel" aria-labelledby="to-evolution" hidden>
+        <div class="split even">
+          <div class="stack">
+            <section>
+              <h2>Extensions</h2>
+              <div class="sheet" id="extensions"></div>
+            </section>
+            <section>
+              <h2>Upgrade proposals</h2>
+              <div class="sheet" id="proposals"></div>
+            </section>
+          </div>
+          <div class="stack">
+            <section>
+              <h2>Questions between agents</h2>
+              <div class="sheet scroll" id="messages"></div>
+            </section>
+            <section>
+              <h2>Dead ends</h2>
+              <div class="sheet scroll" id="dead-ends"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap" id="brain-status"></footer>
+    <div id="notice" role="status" hidden></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

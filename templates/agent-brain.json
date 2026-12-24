@@ -1,0 +1,55 @@
+{
+  "projectId": "my-awesome-app",
+  "defaultBranch": "main",
+  "workerUrl": "https://agent-brain-worker.<your-subdomain>.workers.dev",
+  "lanes": [
+    {
+      "id": "mobile",
+      "paths": ["apps/mobile/**"],
+      "testCommand": "pnpm --filter mobile typecheck && pnpm --filter mobile test",
+      "mode": "parallel"
+    },
+    {
+      "id": "web",
+      "paths": ["apps/web/**"],
+      "testCommand": "pnpm --filter web typecheck && pnpm --filter web test",
+      "mode": "parallel"
+    },
+    {
+      "id": "functions",
+      "paths": ["supabase/functions/**"],
+      "testCommand": "deno check supabase/functions/**/*.ts",
+      "mode": "parallel-per-subdir"
+    },
+    {
+      "id": "core",
+      "paths": [
+        "supabase/migrations/**",
+        "packages/shared/**",
+        "package.json",
+        "pnpm-lock.yaml"
+      ],
+      "testCommand": "pnpm typecheck",
+      "mode": "serial",
+      "invalidatesAllLanes": true
+    }
+  ],
+  "hotAppendOnlyFiles": [
+    "**/routes.ts",
+    "**/i18n/*.json"
+  ],
+  "leaseTtlSeconds": 900,
+  "landingTokenTtlSeconds": 60,
+  "memoryPolicy": {
+    "managedRuleFiles": ["CLAUDE.md"],
+    "nudgeOnLocalMemoryWrite": true,
+    "autoInjectSessionRule": true
+  },
+  "flows": [
+    {
+      "id": "auth-flow",
+      "description": "Kimlik doğrulama ve oturum yenileme akışı",
+      "paths": ["apps/*/auth/**", "supabase/functions/auth/**"]
+    }
+  ]
+}

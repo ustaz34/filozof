@@ -1,0 +1,25 @@
+{
+  "name": "trunkmates",
+  "version": "0.4.0",
+  "private": true,
+  "description": "One shared memory and one trunk for many coding agents, on your own Cloudflare account",
+  "license": "MIT",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @agent-brain/shared test && pnpm --filter @agent-brain/worker test && pnpm --filter @agent-brain/cli test && pnpm --filter @agent-brain/dashboard test",
+    "e2e": "node e2e/install.mjs",
+    "dev": "pnpm --filter @agent-brain/worker dev",
+    "deploy": "pnpm --filter @agent-brain/dashboard run build && pnpm --filter @agent-brain/worker run deploy",
+    "install:local": "pnpm build && node scripts/install-local.mjs"
+  },
+  "pnpm": {
+    "overrides": {
+      "@modelcontextprotocol/sdk": "^1.32.0"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

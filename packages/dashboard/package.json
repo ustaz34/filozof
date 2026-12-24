@@ -1,0 +1,12 @@
+{
+  "name": "@agent-brain/dashboard",
+  "version": "0.4.0",
+  "private": true,
+  "description": "The Trunkmates dashboard: a static page over WebSocket, served as Workers assets",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node -e \"process.exit(0)\"",
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

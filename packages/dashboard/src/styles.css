@@ -1,0 +1,1095 @@
+/* Flat like the picture it comes from: blocks of colour, no outlines, no shadows, no gradients.
+   Yellow is the open field and whatever happens this moment; slate is the trunk and the herd. */
+@font-face {
+  font-family: "Bricolage Grotesque";
+  src: url("/bricolage.woff2") format("woff2");
+  font-weight: 400 800;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --field: #f6b72c;
+  --hide: #27313d;
+  --bone: #ffffff;
+
+  --page: #e4e9ed;
+  --sheet: #ffffff;
+  --row: #eff2f5;
+  --ink: #27313d;
+  --quiet: #536476;
+  --alarm: #a92a17;
+  --alarm-soft: #fbe3de;
+
+  --stage: var(--field);
+  --on-stage: var(--hide);
+  --trunk: var(--hide);
+  --on-trunk: var(--bone);
+  --on-trunk-quiet: #b9c5d1;
+  --call: var(--field);
+  --on-call: var(--hide);
+  --thumb: #c3cdd6;
+
+  --skin: #27313d;
+  --skin-pale: #36434f;
+  --far: #1a222b;
+  --far-pale: #242e39;
+  --ear: #4a5a6d;
+  --ear-pale: #5f7186;
+  --nail: #7c8da1;
+  --tusk: #ffffff;
+
+  --round: 14px;
+  --code: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* By night the same two colours change places: the field is slate and the trunk is yellow. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #151b22;
+    --sheet: #1f2731;
+    --row: #2a3440;
+    --ink: #edf1f5;
+    --quiet: #a2b1c1;
+    --alarm: #ffa793;
+    --alarm-soft: #4a2a27;
+
+    --stage: #27313d;
+    --on-stage: #ffffff;
+    --trunk: var(--field);
+    --on-trunk: var(--hide);
+    --on-trunk-quiet: #5c4a1e;
+    --call: var(--hide);
+    --on-call: var(--bone);
+    --thumb: #44525f;
+
+    --skin: #8a9bae;
+    --skin-pale: #76889c;
+    --far: #55667a;
+    --far-pale: #4a5a6d;
+    --ear: #617287;
+    --ear-pale: #54657a;
+    --nail: #c3ceda;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 400 15px/1.5 "Bricolage Grotesque", system-ui, sans-serif;
+  font-optical-sizing: auto;
+  min-height: 100dvh;
+}
+
+h1,
+h2,
+p,
+dl,
+dd,
+ol {
+  margin: 0;
+  padding: 0;
+}
+
+h1 {
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  text-wrap: balance;
+}
+
+h2 {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+
+small,
+time {
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+code,
+pre {
+  font-family: var(--code);
+  font-size: 0.86em;
+}
+
+strong,
+code,
+p,
+dd,
+small {
+  overflow-wrap: anywhere;
+}
+
+.wrap {
+  width: 100%;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding-inline: clamp(16px, 4vw, 48px);
+}
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.stage :focus-visible {
+  outline-color: var(--on-stage);
+}
+
+.trunk :focus-visible {
+  outline-color: var(--on-trunk);
+  outline-offset: -5px;
+}
+
+/* The field ------------------------------------------------------------------------------------- */
+.stage {
+  background: var(--stage);
+  color: var(--on-stage);
+  position: relative;
+  z-index: 1;
+}
+
+.topline {
+  display: flex;
+  align-items: center;
+  gap: 12px 14px;
+  min-height: 72px;
+  flex-wrap: wrap;
+  padding-block: 14px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: inherit;
+  text-decoration: none;
+  font-size: 23px;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+}
+
+/* On its own yellow the tile of the mark would not end anywhere. */
+.brand img {
+  border-radius: 10px;
+  background: var(--bone);
+  outline: 3px solid var(--on-stage);
+  outline-offset: -1px;
+}
+
+.version {
+  font-size: 13px;
+  font-weight: 500;
+  align-self: center;
+  padding-top: 5px;
+}
+
+.connection {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.connection strong {
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection strong:empty {
+  display: none;
+}
+
+#ws-dot {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border-radius: 50%;
+  border: 2.5px solid currentcolor;
+}
+
+#ws-dot[data-state="online"] {
+  background: currentcolor;
+}
+
+.controls {
+  display: flex;
+  gap: 2px;
+  margin-right: -12px;
+}
+
+.controls button,
+.connect .quiet {
+  color: inherit;
+}
+
+.scene {
+  padding-top: 10px;
+}
+
+/* Every view has its sentence in the field; the herd stands on the first one. */
+.scene > h1 {
+  padding-bottom: 26px;
+}
+
+[data-view="overview"] .scene > :not([data-for="overview"]),
+[data-view="memory"] .scene > :not([data-for="memory"]),
+[data-view="coordination"] .scene > :not([data-for="coordination"]),
+[data-view="graph"] .scene > :not([data-for="graph"]),
+[data-view="evolution"] .scene > :not([data-for="evolution"]) {
+  display: none;
+}
+
+.scene h1,
+.connect h1 {
+  font-size: clamp(32px, 4.4vw, 54px);
+  letter-spacing: -0.04em;
+}
+
+.scene p,
+.connect p {
+  font-size: 18px;
+  font-weight: 500;
+  margin-top: 8px;
+  max-width: 62ch;
+}
+
+.herd {
+  position: relative;
+}
+
+/* The commit and its name stand to the right of the herd. */
+.scene .herd {
+  padding-right: 112px;
+}
+
+.herd svg {
+  display: block;
+  width: 100%;
+  height: 176px;
+  overflow: visible;
+}
+
+.herd text {
+  font-size: 13px;
+  font-weight: 600;
+  font-stretch: 82%;
+  fill: var(--on-stage);
+}
+
+.herd .rest {
+  font-size: 22px;
+  font-weight: 800;
+}
+
+.mate[data-session]:not([data-session=""]) {
+  cursor: pointer;
+}
+
+.skin {
+  fill: var(--skin);
+}
+.pale .skin {
+  fill: var(--skin-pale);
+}
+.far {
+  fill: var(--far);
+}
+.pale .far {
+  fill: var(--far-pale);
+}
+.ear {
+  fill: var(--ear);
+}
+.pale .ear {
+  fill: var(--ear-pale);
+}
+.nail {
+  fill: var(--nail);
+}
+.tusk {
+  fill: var(--tusk);
+}
+:is(.tail, .nose) {
+  fill: none;
+  stroke: var(--skin);
+  stroke-width: 7;
+  stroke-linecap: round;
+}
+.pale :is(.tail, .nose) {
+  stroke: var(--skin-pale);
+}
+
+.commit {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 112px;
+  padding: 0 0 12px 22px;
+  line-height: 1.25;
+  font-weight: 600;
+}
+
+.commit code {
+  display: block;
+  font-size: 15px;
+}
+
+.commit i {
+  position: absolute;
+  left: -15px;
+  bottom: -15px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--bone);
+  border: 8px solid var(--trunk);
+}
+
+/* Something has just landed. */
+.commit.new i {
+  animation: stamp 900ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+
+@keyframes stamp {
+  0% {
+    transform: translateY(-34px) scale(1.5);
+  }
+  45% {
+    transform: none;
+    box-shadow: 0 0 0 0 var(--trunk);
+  }
+  100% {
+    box-shadow: 0 0 0 26px transparent;
+  }
+}
+
+.connect {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: end;
+  padding-top: 10px;
+}
+
+.connect > div:first-child {
+  padding-bottom: 34px;
+}
+
+/* Before the first connection the page is the picture and the form. */
+[data-connection="none"],
+[data-connection="none"] .stage {
+  display: flex;
+  flex-direction: column;
+}
+
+[data-connection="none"] .stage {
+  flex: 1;
+}
+
+[data-connection="none"] .stage > .connect {
+  flex: 1;
+}
+
+[data-connection="none"] .connect > div:first-child {
+  align-self: center;
+}
+
+[data-connection="none"] .connect svg {
+  height: min(46dvh, 420px);
+}
+
+[data-connection="none"] :is(main, footer, #refresh-btn, #connect-toggle-btn) {
+  display: none;
+}
+
+[data-connection="none"] .trunk .wrap {
+  visibility: hidden;
+}
+
+.fields .quiet {
+  min-height: 42px;
+}
+
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-top: 22px;
+}
+
+.fields label {
+  flex: 1 1 190px;
+}
+
+.stage input {
+  background: var(--bone);
+  color: var(--hide);
+}
+
+/* The trunk --------------------------------------------------------------------------------------- */
+.trunk {
+  background: var(--trunk);
+  color: var(--on-trunk);
+}
+
+.trunk .wrap {
+  display: flex;
+  gap: 4px;
+  padding-top: 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.trunk button {
+  flex: none;
+  background: none;
+  color: inherit;
+  border-radius: 10px 10px 0 0;
+  padding: 10px 16px 12px;
+  font-weight: 600;
+}
+
+.trunk button:first-child {
+  margin-left: -16px;
+}
+
+.trunk button:hover {
+  text-decoration: none;
+  background: color-mix(in srgb, currentcolor 14%, transparent);
+}
+
+.trunk button[aria-selected="true"] {
+  background: var(--page);
+  color: var(--ink);
+}
+
+.trunk [aria-selected="true"]:first-child {
+  margin-left: 0;
+}
+
+.trunk b {
+  font-weight: 500;
+  color: var(--on-trunk-quiet);
+  margin-left: 3px;
+}
+
+.trunk [aria-selected="true"] b {
+  color: var(--quiet);
+}
+
+.trunk b.calls:not(:empty) {
+  background: var(--call);
+  color: var(--on-call);
+  border-radius: 99px;
+  padding: 1px 8px;
+  font-weight: 700;
+}
+
+/* The page ---------------------------------------------------------------------------------------- */
+main {
+  padding-block: 28px 20px;
+}
+
+.split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.split.even {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.split.wide {
+  grid-template-columns: minmax(0, 2.6fr) minmax(0, 1fr);
+}
+
+.view > .split + section {
+  margin-top: 28px;
+}
+
+.stack {
+  display: grid;
+  gap: 28px;
+}
+
+.sheet {
+  background: var(--sheet);
+  border-radius: var(--round);
+  overflow: hidden;
+}
+
+.scroll {
+  max-height: 560px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--thumb) transparent;
+}
+
+.scroll.tall {
+  max-height: 680px;
+}
+
+.empty {
+  padding: 18px 20px;
+  color: var(--quiet);
+}
+
+.item {
+  padding: 14px 20px 15px;
+}
+
+/* A gap of the page's colour, not a line. */
+.item + .item,
+.composer + .scroll > :first-child,
+tbody tr {
+  border-top: 2px solid var(--page);
+}
+
+.item > * + * {
+  margin-top: 6px;
+}
+
+.item > .ext-body,
+.item > .ext-body + *,
+.item > .line:not(:first-child) {
+  margin-top: 10px;
+}
+
+.past > :not(.line),
+.past .line > :not(button),
+tr.past td {
+  color: var(--quiet);
+}
+
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.line time,
+.line > :not(button) ~ .quiet {
+  margin-left: auto;
+}
+
+/* Its text, not its padding, ends with the other lines. */
+.line > :not(button) ~ .quiet {
+  margin-right: -10px;
+}
+
+.item dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 14px;
+}
+
+.item dt {
+  color: var(--quiet);
+  font-size: 13px;
+  padding-top: 2px;
+}
+
+.reply {
+  padding-left: 14px;
+  border-left: 4px solid var(--field);
+}
+
+.chip {
+  background: var(--row);
+  border-radius: 99px;
+  padding: 1px 10px 2px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip-now {
+  background: var(--field);
+  color: var(--hide);
+}
+
+.chip-bad {
+  background: var(--alarm-soft);
+  color: var(--alarm);
+}
+
+.past .line > .chip-now,
+.past .line > .chip-bad {
+  background: var(--row);
+}
+
+/* The text an approval is for: the whole of it. */
+.ext-body {
+  margin-bottom: 0;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--row);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+/* Tables */
+.table {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  text-align: left;
+  vertical-align: top;
+  padding: 11px 10px;
+}
+
+:is(th, td):first-child {
+  padding-left: 20px;
+}
+
+:is(th, td):last-child {
+  padding-right: 20px;
+}
+
+th {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--quiet);
+  padding-block: 12px 8px;
+}
+
+td small {
+  display: block;
+}
+
+#sessions td:last-child,
+#sessions th:last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+
+tr.found td {
+  animation: found 2.4s ease-out;
+}
+
+@keyframes found {
+  0%,
+  40% {
+    background: var(--field);
+    color: var(--hide);
+  }
+}
+
+/* The landings hang on the trunk: open above, set below. */
+.track {
+  list-style: none;
+  padding: 8px 20px 10px;
+}
+
+.stop {
+  position: relative;
+  padding: 10px 0 10px 34px;
+}
+
+.stop::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  background: var(--trunk);
+}
+
+.stop:first-child::before {
+  top: 21px;
+}
+
+.stop:last-child::before {
+  bottom: auto;
+  height: 22px;
+}
+
+.stop:only-child::before {
+  display: none;
+}
+
+.stop::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 12px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--bone);
+  border: 5px solid var(--trunk);
+}
+
+:is(.stop-waiting, .stop-waiting_dependency)::before {
+  background: repeating-linear-gradient(var(--trunk) 0 5px, transparent 5px 11px);
+}
+
+:is(.stop-waiting, .stop-waiting_dependency)::after {
+  background: var(--sheet);
+  border-width: 3px;
+}
+
+.stop-token_granted::after {
+  background: var(--field);
+  left: -2px;
+  top: 9px;
+  width: 26px;
+  height: 26px;
+}
+
+:is(.stop-reverify_required, .stop-aborted)::after {
+  background: var(--alarm);
+  border-color: var(--sheet);
+}
+
+/* Fields and buttons */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  border: 0;
+  border-radius: 9px;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  color: var(--ink);
+  padding: 7px 12px;
+  font-weight: 600;
+}
+
+/* Side by side they are one line. */
+.btn,
+input,
+select {
+  min-height: 42px;
+}
+
+.btn {
+  background: var(--trunk);
+  color: var(--on-trunk);
+  padding: 8px 16px;
+}
+
+.stage .btn {
+  background: var(--on-stage);
+  color: var(--stage);
+}
+
+.item .btn {
+  min-height: 34px;
+  padding-block: 5px;
+}
+
+.quiet {
+  padding: 5px 10px;
+  color: var(--quiet);
+}
+
+button:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+input,
+select,
+textarea {
+  width: 100%;
+  background: var(--row);
+  color: var(--ink);
+  padding: 9px 12px;
+}
+
+textarea {
+  display: block;
+  resize: vertical;
+}
+
+::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+
+label {
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+label :is(input, select, textarea) {
+  font-size: 15px;
+  font-weight: 400;
+}
+
+.composer {
+  display: grid;
+  gap: 10px;
+  padding: 16px 20px;
+}
+
+.composer h2 {
+  margin: 2px 0 4px;
+}
+
+.composer .line {
+  flex-wrap: nowrap;
+}
+
+.composer .btn {
+  flex: none;
+  justify-self: start;
+}
+
+.search {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.search input {
+  background: var(--sheet);
+}
+
+/* The map */
+.graph {
+  padding: 18px;
+  overflow-x: auto;
+}
+
+.graph svg {
+  display: block;
+  width: 100%;
+  min-width: 760px;
+}
+
+.node {
+  cursor: pointer;
+  outline: none;
+}
+
+.node rect {
+  fill: var(--row);
+}
+
+.node .kind {
+  font-size: 11.5px;
+  fill: var(--quiet);
+}
+
+.node .label {
+  font-size: 13px;
+  font-weight: 600;
+  font-stretch: 88%;
+  fill: var(--ink);
+}
+
+.node-session rect {
+  fill: var(--field);
+}
+
+.node-session :is(.kind, .label) {
+  fill: var(--hide);
+}
+
+.node-contract rect {
+  fill: var(--trunk);
+}
+
+.node-contract :is(.kind, .label) {
+  fill: var(--on-trunk);
+}
+
+.node-danger rect {
+  fill: var(--alarm-soft);
+}
+
+.node-danger :is(.kind, .label) {
+  fill: var(--alarm);
+}
+
+.node:is(.chosen, :hover, :focus-visible) rect {
+  stroke: var(--ink);
+  stroke-width: 3;
+}
+
+.edge {
+  fill: none;
+  stroke: var(--quiet);
+  stroke-width: 2;
+  opacity: 0.55;
+}
+
+.edge-danger {
+  stroke: var(--alarm);
+  opacity: 1;
+}
+
+.detail {
+  padding: 18px 20px;
+  max-height: 640px;
+  overflow: auto;
+}
+
+.detail .empty {
+  padding: 0;
+}
+
+.detail h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail dl {
+  margin-top: 14px;
+}
+
+.detail dd + dt {
+  margin-top: 10px;
+}
+
+.detail dt {
+  color: var(--quiet);
+  font-size: 13px;
+}
+
+.detail dd {
+  white-space: pre-wrap;
+}
+
+footer {
+  padding-block: 4px 32px;
+  color: var(--quiet);
+  font-size: 13px;
+}
+
+#notice {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 5;
+  width: max-content;
+  max-width: min(640px, calc(100vw - 32px));
+  background: var(--trunk);
+  color: var(--on-trunk);
+  border-radius: 12px;
+  padding: 12px 18px;
+  font-weight: 600;
+}
+
+#notice.bad {
+  background: #a92a17;
+  color: #ffffff;
+}
+
+/* Narrow ------------------------------------------------------------------------------------------ */
+@media (max-width: 960px) {
+  .split,
+  .split.even,
+  .split.wide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .topline {
+    row-gap: 4px;
+  }
+  .brand {
+    flex: 1 0 100%;
+  }
+  .connection {
+    flex: 1 1 120px;
+    margin-left: 0;
+  }
+  .controls button {
+    padding-inline: 9px;
+  }
+  .controls {
+    margin-right: -9px;
+  }
+  /* The name of a session is the end of its branch already. */
+  #sessions :is(th, td):nth-child(2) {
+    display: none;
+  }
+  .version {
+    display: none;
+  }
+  .scene .herd {
+    padding-right: 82px;
+  }
+  .commit {
+    width: 82px;
+  }
+  .commit code {
+    font-size: 13px;
+  }
+  .herd svg {
+    height: 142px;
+  }
+  .connect {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .connect > div:first-child {
+    padding-bottom: 0;
+  }
+  .composer .line {
+    flex-wrap: wrap;
+  }
+  .composer .line > :is(select, input) {
+    flex: 1 1 120px;
+    width: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}

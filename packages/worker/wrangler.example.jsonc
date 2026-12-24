@@ -1,0 +1,59 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Kendi Cloudflare hesabınız için bu dosyayı `wrangler.jsonc` olarak kopyalayıp
+  // `name` ve `index_name` alanlarını dilediğiniz gibi özelleştirebilirsiniz.
+  "name": "agent-brain-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "../dashboard/dist",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/mcp/*",
+      "/hooks/*",
+      "/api/*",
+      "/ws/*",
+      "/health"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROJECT_BRAIN",
+        "class_name": "ProjectBrainDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ProjectBrainDO"]
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "vectorize": [
+    {
+      "binding": "MEMORY_INDEX",
+      "index_name": "agent-brain-memory"
+    }
+  ]
+  // Opsiyonel: kod haritası vektör politikası (varsayılan "budget", 3500 dosya vektörü).
+  // Ücretsiz planda hesap başına 5 milyon vektör boyutu saklanır = 1024 boyutlu bge-m3 ile 4.882 vektör
+  // (https://developers.cloudflare.com/workers/platform/pricing/#vectorize). Bütçeye sığmayan dosyalar
+  // yalnız kelime aramasıyla bulunur. Ücretli planda "all" kullanın.
+  // "vars": { "VECTOR_CODE_MAP_MODE": "budget", "VECTOR_CODE_MAP_BUDGET": "3500" },
+  // Opsiyonel: Hesabınızda R2 aktifleştirilmişse aşağıdaki bloğu açabilirsiniz.
+  // Açık değilse ProjectBrainDO otomatik olarak sıkıştırılmış (gzip) SQLite fallback kullanır.
+  // "r2_buckets": [
+  //   { "binding": "ARTIFACTS_BUCKET", "bucket_name": "agent-brain-artifacts" }
+  // ]
+}
